@@ -101,11 +101,12 @@ pub fn apply_reload(server: &Server) {
     generator::set_mob_spawning(cfg.interior.mob_spawning);
     log_mob_spawning_notice(cfg.interior.mob_spawning);
 
-    if let Some(world) = server.get_world_by_name(&started_name) {
+    if let Some(world) = crate::worlds::by_key(server, &started_name) {
         apply_world_settings(&world);
     }
 }
 
+// UPSTREAM W1: custom worlds are not reloaded and the generator is not remembered (missing)
 fn ensure_world(server: &Server, from_on_load: bool) -> bool {
     let name = world_name();
 
@@ -134,7 +135,7 @@ fn ensure_world(server: &Server, from_on_load: bool) -> bool {
     apply_world_settings(&world);
 
     // Verify the world is fetchable by name (plan B1).
-    let Some(verified) = server.get_world_by_name(&name) else {
+    let Some(verified) = crate::worlds::by_key(server, &name) else {
         warn!(
             "Interior world '{name}' was not fetchable after create_world (from_on_load={from_on_load}); will retry in {ENSURE_RETRY_INTERVAL_TICKS} ticks"
         );

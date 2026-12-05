@@ -193,7 +193,8 @@ fn entry_from_value(
     let world = fallback
         .and_then(|f| f.get("world"))
         .and_then(Value::as_str)
-        .unwrap_or(default_world);
+        .map_or_else(|| default_world.to_owned(), crate::world_key::canonical);
+    let world = world.as_str();
     let recovery = SpectatorRecovery::new(
         kind,
         jar,
@@ -269,7 +270,7 @@ mod tests {
             0.0,
             -90.5,
             12.25,
-            "world",
+            "world|minecraft:overworld",
             -3.5,
             70.0,
             101.25,
@@ -376,5 +377,20 @@ mod tests {
         assert!(decode("{", "w").is_err());
         assert!(decode("[]", "w").is_err());
         assert!(decode(r#"{"version": 2, "players": {}}"#, "w").is_err());
+    }
+
+    #[test]
+    fn legacy_fallback_world_means_the_overworld_and_the_default_follows_the_key() {
+        let jar = JarId::from_u128(3);
+        let text = format!(
+            r#"{{"version":1,"players":{{"{p}":{{"kind":"INSPECT_JAR","jar":"{jar}","carrier":"{p}","game-mode":"SURVIVAL","fallback":{{"world":"world","x":1,"y":2,"z":3}}}},
+              "{q}":{{"kind":"INSPECT_JAR","jar":"{jar}","carrier":"{p}","game-mode":"SURVIVAL"}}}}}}"#,
+            p = pid(1),
+            q = pid(2),
+        );
+        let d = decode(&text, "world|minecraft:the_nether").unwrap();
+        assert_eq!(d.recoveries.get(&pid(1)).unwrap().fallback_world(), "world|minecraft:overworld");
+        // no fallback stored: the caller's default (already a key) is used unchanged
+        assert_eq!(d.recoveries.get(&pid(2)).unwrap().fallback_world(), "world|minecraft:the_nether");
     }
 }

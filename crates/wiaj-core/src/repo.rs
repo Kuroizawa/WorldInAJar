@@ -1308,8 +1308,8 @@ fn parse_jar_record(value: &Value) -> Result<JarRecord, String> {
     let world = obj
         .get("world")
         .and_then(Value::as_str)
-        .ok_or_else(|| "missing required string field 'world'".to_owned())?
-        .to_owned();
+        .ok_or_else(|| "missing required string field 'world'".to_owned())
+        .map(crate::world_key::canonical)?;
 
     let x = parse_i32_field(obj, "x")?.unwrap_or(0);
     let y = parse_i32_field(obj, "y")?.unwrap_or(0);
@@ -1583,7 +1583,7 @@ mod tests {
     fn epoch_test_repo() -> (JarRepository, JarId) {
         let mut repo = JarRepository::empty();
         let id = JarId::from_u128(0xe90c);
-        repo.create(id, Some(pid(1)), "world", 1, 64, 2, Face::East, 32, &JarAssembly::single())
+        repo.create(id, Some(pid(1)), "world|minecraft:overworld", 1, 64, 2, Face::East, 32, &JarAssembly::single())
             .unwrap();
         (repo, id)
     }
@@ -1601,7 +1601,7 @@ mod tests {
         assert_eq!(rec.epoch(), 2);
         // Every `with_*` / pickup / move keeps the epoch.
         assert_eq!(rec.picked_up().unwrap().epoch(), 2);
-        assert_eq!(rec.moved_to("world", 5, 64, 5, None).unwrap().epoch(), 2);
+        assert_eq!(rec.moved_to("world|minecraft:overworld", 5, 64, 5, None).unwrap().epoch(), 2);
         assert_eq!(rec.with_name(Some("x".to_owned())).unwrap().epoch(), 2);
         assert_eq!(rec.with_last_holder(Some(pid(4))).unwrap().epoch(), 2);
         assert_eq!(rec.without_portal().unwrap().epoch(), 2);
@@ -1648,7 +1648,7 @@ mod tests {
             .create(
                 JarId::parse("5b0c2d0e-6a51-4f0b-9c3e-2f6a1d7e8b90").unwrap(),
                 Some(pid(1)),
-                "world",
+                "world|minecraft:overworld",
                 104,
                 71,
                 -238,
@@ -1715,7 +1715,7 @@ mod tests {
         assert_eq!(loaded.repo.with_portals().count(), 2);
         assert_eq!(loaded.repo.to_json(), json);
         assert_eq!(
-            loaded.repo.placed_at("world", 104, 71, -238).map(JarRecord::id),
+            loaded.repo.placed_at("world|minecraft:overworld", 104, 71, -238).map(JarRecord::id),
             Some(r1.id())
         );
         assert_eq!(
@@ -1723,7 +1723,7 @@ mod tests {
             Some(64)
         );
         assert!(loaded.repo.placed_at("world_the_end", 5, 80, -10).is_none());
-        assert_eq!(loaded.repo.jars_in_world("world").count(), 1);
+        assert_eq!(loaded.repo.jars_in_world("world|minecraft:overworld").count(), 1);
     }
 
     #[test]
@@ -1758,7 +1758,7 @@ mod tests {
             "jars": [
                 {
                     "id": "5b0c2d0e-6a51-4f0b-9c3e-2f6a1d7e8b90",
-                    "world": "world",
+                    "world": "world|minecraft:overworld",
                     "cell": 4,
                     "scale": 32,
                     "parts": [[0, 0, 0, 1, 1, 1]],
@@ -1767,13 +1767,13 @@ mod tests {
                 },
                 {
                     "id": "9a1e7c44-3d2b-4c7e-8f10-b6d5a4c3e2f1",
-                    "world": "world",
+                    "world": "world|minecraft:overworld",
                     "cell": 10,
                     "parts": [[0, 0, 0, 1, 1, 1]]
                 },
                 {
                     "id": "not-a-uuid",
-                    "world": "world",
+                    "world": "world|minecraft:overworld",
                     "cell": 7,
                     "scale": 32,
                     "parts": [[0, 0, 0, 1, 1, 1]]
@@ -1804,7 +1804,7 @@ mod tests {
             .create(
                 jid(1),
                 Some(pid(1)),
-                "world",
+                "world|minecraft:overworld",
                 0,
                 64,
                 0,
@@ -1863,7 +1863,7 @@ mod tests {
             .create(
                 jid(1),
                 None,
-                "world",
+                "world|minecraft:overworld",
                 0,
                 64,
                 0,
@@ -1879,7 +1879,7 @@ mod tests {
             .create_carried(
                 jid(1),
                 None,
-                "world",
+                "world|minecraft:overworld",
                 0,
                 64,
                 0,
@@ -1898,7 +1898,7 @@ mod tests {
             .create(
                 jid(2),
                 None,
-                "world",
+                "world|minecraft:overworld",
                 0,
                 64,
                 0,
@@ -1914,7 +1914,7 @@ mod tests {
         assert!(repo
             .replace_in_new_cell(
                 &ok,
-                "world",
+                "world|minecraft:overworld",
                 0,
                 64,
                 0,
@@ -1941,7 +1941,7 @@ mod tests {
             .create(
                 jid(7),
                 Some(pid(11)),
-                "world",
+                "world|minecraft:overworld",
                 10,
                 64,
                 10,
@@ -1958,7 +1958,7 @@ mod tests {
         let replaced = repo
             .replace_in_new_cell(
                 &old,
-                "world",
+                "world|minecraft:overworld",
                 10,
                 64,
                 10,
@@ -1988,7 +1988,7 @@ mod tests {
             .create(
                 jid(1),
                 None,
-                "world",
+                "world|minecraft:overworld",
                 0,
                 64,
                 0,
@@ -2011,7 +2011,7 @@ mod tests {
             "next_cell": 1,
             "jars": [{
                 "id": "5b0c2d0e-6a51-4f0b-9c3e-2f6a1d7e8b90",
-                "world": "world",
+                "world": "world|minecraft:overworld",
                 "cell": 0,
                 "scale": 32,
                 "parts": [[0, 0, 0, 1, 1, 1]],
@@ -2048,7 +2048,7 @@ mod tests {
 
         let mut rng = XorShift64(0x9e37_79b9_7f4a_7c15);
         let mut repo = JarRepository::empty();
-        let worlds = ["world", "nether"];
+        let worlds = ["world|minecraft:overworld", "nether"];
         let mut next_id: u128 = 1;
         let mut active_ids: Vec<JarId> = Vec::new();
 
@@ -2238,7 +2238,7 @@ mod tests {
         let j2 = JarId::from_u128(2);
 
         let r1 = repo
-            .create(j1, None, "world", 0, 64, 0, Face::North, 32, &JarAssembly::single())
+            .create(j1, None, "world|minecraft:overworld", 0, 64, 0, Face::North, 32, &JarAssembly::single())
             .unwrap();
         assert_eq!(r1.cell(), 0);
         assert_eq!(repo.by_cell(0).map(JarRecord::id), Some(j1));
@@ -2248,7 +2248,7 @@ mod tests {
             .create_carried(
                 j2,
                 None,
-                "world",
+                "world|minecraft:overworld",
                 0,
                 64,
                 0,
@@ -2267,7 +2267,7 @@ mod tests {
         let r1_new = repo
             .replace_in_new_cell(
                 &r1,
-                "world",
+                "world|minecraft:overworld",
                 5,
                 64,
                 5,
@@ -2335,7 +2335,7 @@ mod tests {
         let a = JarId::from_u128(1);
         let b = JarId::from_u128(2);
         let two = JarAssembly::rectangle(2, 1).unwrap();
-        repo.create(a, None, "world", 10, 64, 10, Face::North, 32, &two).unwrap();
+        repo.create(a, None, "world|minecraft:overworld", 10, 64, 10, Face::North, 32, &two).unwrap();
         repo.create(b, None, "nether", 10, 64, 10, Face::South, 32, &JarAssembly::single()).unwrap();
         assert!(repo.has_placed_jars());
 
@@ -2343,7 +2343,7 @@ mod tests {
         let hits: Vec<JarId> = repo.placed_at_any_world(10, 64, 10).iter().map(|r| r.id()).collect();
         assert_eq!(hits.len(), 2);
         assert!(hits.contains(&a) && hits.contains(&b));
-        // Second cell of the 2x1 jar exists only in "world".
+        // Second cell of the 2x1 jar exists only in "world|minecraft:overworld".
         let hits = repo.placed_at_any_world(11, 64, 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id(), a);
@@ -2363,8 +2363,8 @@ mod tests {
         let mut repo = JarRepository::empty();
         let near = JarId::from_u128(1);
         let far = JarId::from_u128(2);
-        repo.create(near, None, "world", 100, 64, 100, Face::North, 32, &JarAssembly::single()).unwrap();
-        repo.create(far, None, "world", 400, 64, 400, Face::North, 32, &JarAssembly::single()).unwrap();
+        repo.create(near, None, "world|minecraft:overworld", 100, 64, 100, Face::North, 32, &JarAssembly::single()).unwrap();
+        repo.create(far, None, "world|minecraft:overworld", 400, 64, 400, Face::North, 32, &JarAssembly::single()).unwrap();
         assert_eq!(repo.placed_near_any_world([110, 70, 105], 16, 64), vec![near]);
         assert!(repo.placed_near_any_world([110, 70, 105], 16, 1).is_empty(), "world over the cap is skipped");
         assert!(repo.placed_near_any_world([110, 70, 105], -1, 64).is_empty());
@@ -2376,8 +2376,8 @@ mod tests {
         let mut repo = JarRepository::empty();
         let a = jid(1);
         let b = jid(2);
-        repo.create(a, None, "world", 0, 64, 0, Face::North, 32, &JarAssembly::single()).unwrap();
-        repo.create_carried(b, None, "world", 0, 64, 0, None, 0, 0, 0, 32, &JarAssembly::single())
+        repo.create(a, None, "world|minecraft:overworld", 0, 64, 0, Face::North, 32, &JarAssembly::single()).unwrap();
+        repo.create_carried(b, None, "world|minecraft:overworld", 0, 64, 0, None, 0, 0, 0, 32, &JarAssembly::single())
             .unwrap();
         let _ = repo.take_dirty();
         assert!(!repo.doom_add(jid(99), 100), "unknown jar cannot be doomed");
@@ -2413,12 +2413,12 @@ mod tests {
         let mut repo = JarRepository::empty();
         let a = jid(7);
         let old = repo
-            .create(a, Some(pid(1)), "world", 10, 64, 10, Face::North, 32, &JarAssembly::single())
+            .create(a, Some(pid(1)), "world|minecraft:overworld", 10, 64, 10, Face::North, 32, &JarAssembly::single())
             .unwrap();
         repo.rename(a, Some("Keep"));
         let wide = JarAssembly::cuboid(2, 1, 1).unwrap();
         let new = repo
-            .replace_in_new_cell(&old, "world", 9, 64, 10, Some(Face::North), 1, 0, 0, &wide, true)
+            .replace_in_new_cell(&old, "world|minecraft:overworld", 9, 64, 10, Some(Face::North), 1, 0, 0, &wide, true)
             .unwrap();
         assert_eq!(new.id(), a);
         assert_ne!(new.cell(), old.cell());
@@ -2430,8 +2430,8 @@ mod tests {
         repo.put(old.clone());
         assert_eq!(repo.by_cell(old.cell()).map(JarRecord::id), Some(a));
         assert!(repo.by_cell(new.cell()).is_none());
-        assert_eq!(repo.placed_at("world", 10, 64, 10).map(JarRecord::id), Some(a));
-        assert!(repo.placed_at("world", 9, 64, 10).is_none());
+        assert_eq!(repo.placed_at("world|minecraft:overworld", 10, 64, 10).map(JarRecord::id), Some(a));
+        assert!(repo.placed_at("world|minecraft:overworld", 9, 64, 10).is_none());
     }
 
     // ---- Plan 07: portal spatial index and sightings -------------------------------------
@@ -2446,13 +2446,13 @@ mod tests {
         let mut repo = JarRepository::empty();
         assert!(!repo.has_placed_portals());
         let single = JarAssembly::single();
-        let rec = make_placed(&mut repo, 1, "world", 10, 20, &single);
+        let rec = make_placed(&mut repo, 1, "world|minecraft:overworld", 10, 20, &single);
         assert!(repo.has_placed_portals());
         assert!(repo.portal_index_is_consistent());
         // box x [8.5,13.5]... -> chunk 0; z [18.5,..] -> chunk 1 (z 16..31)
-        let ids = repo.portal_jars_in_chunk("world", 0, 1);
+        let ids = repo.portal_jars_in_chunk("world|minecraft:overworld", 0, 1);
         assert_eq!(ids, vec![jid(1)]);
-        assert!(repo.portal_jars_in_chunk("world", 5, 5).is_empty());
+        assert!(repo.portal_jars_in_chunk("world|minecraft:overworld", 5, 5).is_empty());
         assert!(repo.portal_jars_in_chunk("other", 0, 1).is_empty());
 
         // picked up: leaves the index
@@ -2462,11 +2462,11 @@ mod tests {
         assert!(repo.portal_index_is_consistent());
 
         // placed again elsewhere (different chunk)
-        let moved = carried.moved_to("world", 200, 64, -40, Some(Face::South)).expect("moved");
+        let moved = carried.moved_to("world|minecraft:overworld", 200, 64, -40, Some(Face::South)).expect("moved");
         repo.put(moved.clone());
         assert!(repo.portal_index_is_consistent());
-        assert!(repo.portal_jars_in_chunk("world", 0, 1).is_empty());
-        assert!(!repo.portal_jars_in_chunk("world", 12, -3).is_empty());
+        assert!(repo.portal_jars_in_chunk("world|minecraft:overworld", 0, 1).is_empty());
+        assert!(!repo.portal_jars_in_chunk("world|minecraft:overworld", 12, -3).is_empty());
 
         // portal removed -> out of the index
         let no_portal = moved.without_portal().expect("without portal");
@@ -2489,17 +2489,17 @@ mod tests {
         let mut repo = JarRepository::empty();
         // A 6-wide jar near a chunk border overlaps several chunks on X and Z.
         let wide = JarAssembly::cuboid(6, 1, 6).expect("cuboid");
-        make_placed(&mut repo, 1, "world", 14, 14, &wide);
+        make_placed(&mut repo, 1, "world|minecraft:overworld", 14, 14, &wide);
         make_placed(&mut repo, 2, "nether", 14, 14, &JarAssembly::single());
         assert!(repo.portal_index_is_consistent());
         // x [14-1.5-.., 14+6+1.5] = [9.5+..]: covers chunks -? .. 1 on both axes
-        let a = repo.portal_jars_in_chunk("world", 0, 0);
-        let b = repo.portal_jars_in_chunk("world", 1, 1);
+        let a = repo.portal_jars_in_chunk("world|minecraft:overworld", 0, 0);
+        let b = repo.portal_jars_in_chunk("world|minecraft:overworld", 1, 1);
         assert_eq!(a, vec![jid(1)]);
         assert_eq!(b, vec![jid(1)]);
         assert_eq!(repo.portal_jars_in_chunk("nether", 0, 0), vec![jid(2)]);
         repo.remove(jid(1));
-        assert!(repo.portal_jars_in_chunk("world", 0, 0).is_empty());
+        assert!(repo.portal_jars_in_chunk("world|minecraft:overworld", 0, 0).is_empty());
         assert!(repo.portal_index_is_consistent());
         assert!(repo.has_placed_portals());
     }
@@ -2507,29 +2507,29 @@ mod tests {
     #[test]
     fn portal_index_two_jars_share_a_chunk() {
         let mut repo = JarRepository::empty();
-        make_placed(&mut repo, 1, "world", 2, 2, &JarAssembly::single());
-        make_placed(&mut repo, 2, "world", 6, 6, &JarAssembly::single());
-        let mut ids = repo.portal_jars_in_chunk("world", 0, 0);
+        make_placed(&mut repo, 1, "world|minecraft:overworld", 2, 2, &JarAssembly::single());
+        make_placed(&mut repo, 2, "world|minecraft:overworld", 6, 6, &JarAssembly::single());
+        let mut ids = repo.portal_jars_in_chunk("world|minecraft:overworld", 0, 0);
         ids.sort();
         assert_eq!(ids, vec![jid(1), jid(2)]);
         repo.remove(jid(1));
-        assert_eq!(repo.portal_jars_in_chunk("world", 0, 0), vec![jid(2)]);
+        assert_eq!(repo.portal_jars_in_chunk("world|minecraft:overworld", 0, 0), vec![jid(2)]);
         assert!(repo.portal_index_is_consistent());
     }
 
     #[test]
     fn portal_index_is_rebuilt_on_load() {
         let mut repo = JarRepository::empty();
-        make_placed(&mut repo, 1, "world", 10, 20, &JarAssembly::single());
+        make_placed(&mut repo, 1, "world|minecraft:overworld", 10, 20, &JarAssembly::single());
         let loaded = JarRepository::from_json(&repo.to_json()).expect("load").repo;
         assert!(loaded.portal_index_is_consistent());
-        assert_eq!(loaded.portal_jars_in_chunk("world", 0, 1), vec![jid(1)]);
+        assert_eq!(loaded.portal_jars_in_chunk("world|minecraft:overworld", 0, 1), vec![jid(1)]);
     }
 
     #[test]
     fn sightings_roundtrip_in_jars_json_and_follow_record_lifetime() {
         let mut repo = JarRepository::empty();
-        make_placed(&mut repo, 1, "world", 10, 20, &JarAssembly::single());
+        make_placed(&mut repo, 1, "world|minecraft:overworld", 10, 20, &JarAssembly::single());
         let _ = repo.take_dirty();
         // unknown jar ignored
         assert!(!repo.record_sighting(jid(99), Holder::Unknown, 5));
@@ -2557,7 +2557,7 @@ mod tests {
     #[test]
     fn invalid_sightings_do_not_poison_the_load() {
         let mut repo = JarRepository::empty();
-        make_placed(&mut repo, 1, "world", 10, 20, &JarAssembly::single());
+        make_placed(&mut repo, 1, "world|minecraft:overworld", 10, 20, &JarAssembly::single());
         let mut v: Value = serde_json::from_str(&repo.to_json()).expect("json");
         v["sightings"] = serde_json::json!([{"jar": "x"}]);
         let outcome = JarRepository::from_json(&v.to_string()).expect("load");
@@ -2573,13 +2573,13 @@ mod tests {
         let single = JarAssembly::single();
         // Not placed yet (carried): never indexed.
         assert!(repo.viewer_index_is_consistent());
-        let rec = make_placed(&mut repo, 1, "world", 10, 20, &single);
+        let rec = make_placed(&mut repo, 1, "world|minecraft:overworld", 10, 20, &single);
         assert!(repo.viewer_index_is_consistent());
         // centre (10.5, 20.5), radius 6 -> x/z in [4.5, 16.5] -> chunks x 0..=1, z 0..=1.
         for (cx, cz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-            assert_eq!(repo.viewer_jars_in_chunk("world", cx, cz), &[jid(1)], "chunk {cx} {cz}");
+            assert_eq!(repo.viewer_jars_in_chunk("world|minecraft:overworld", cx, cz), &[jid(1)], "chunk {cx} {cz}");
         }
-        assert!(repo.viewer_jars_in_chunk("world", 2, 1).is_empty());
+        assert!(repo.viewer_jars_in_chunk("world|minecraft:overworld", 2, 1).is_empty());
         assert!(repo.viewer_jars_in_chunk("other", 0, 0).is_empty());
 
         // a player anywhere inside the exact box stands in an indexed chunk
@@ -2588,39 +2588,76 @@ mod tests {
             for dz in [-6.0, 0.0, 6.0] {
                 let (px, pz) = (c[0] + dx, c[2] + dz);
                 let (cx, cz) = ((px / 16.0).floor() as i32, (pz / 16.0).floor() as i32);
-                assert!(repo.viewer_jars_in_chunk("world", cx, cz).contains(&jid(1)));
+                assert!(repo.viewer_jars_in_chunk("world|minecraft:overworld", cx, cz).contains(&jid(1)));
             }
         }
 
         // radius change rebuilds
         repo.set_viewer_radius(40.0);
         assert!(repo.viewer_index_is_consistent());
-        assert!(!repo.viewer_jars_in_chunk("world", -2, 0).is_empty());
+        assert!(!repo.viewer_jars_in_chunk("world|minecraft:overworld", -2, 0).is_empty());
         repo.set_viewer_radius(6.0);
         assert!(repo.viewer_index_is_consistent());
-        assert!(repo.viewer_jars_in_chunk("world", -2, 0).is_empty());
+        assert!(repo.viewer_jars_in_chunk("world|minecraft:overworld", -2, 0).is_empty());
         repo.set_viewer_radius(f64::NAN);
         assert!(repo.viewer_index_is_consistent());
 
         // picked up: leaves the index; placed elsewhere: moves
         let carried = rec.picked_up().expect("picked up");
         repo.put(carried.clone());
-        assert!(repo.viewer_jars_in_chunk("world", 0, 0).is_empty());
+        assert!(repo.viewer_jars_in_chunk("world|minecraft:overworld", 0, 0).is_empty());
         assert!(repo.viewer_index_is_consistent());
-        let moved = carried.moved_to("world", 200, 64, -40, Some(Face::South)).expect("moved");
+        let moved = carried.moved_to("world|minecraft:overworld", 200, 64, -40, Some(Face::South)).expect("moved");
         repo.put(moved);
         assert!(repo.viewer_index_is_consistent());
-        assert!(!repo.viewer_jars_in_chunk("world", 12, -3).is_empty());
+        assert!(!repo.viewer_jars_in_chunk("world|minecraft:overworld", 12, -3).is_empty());
 
         // a jar without a portal is indexed too; removal clears it
-        let second = repo.create(jid(2), None, "world", 300, 64, 300, Face::North, 16, &single).expect("second");
+        let second = repo.create(jid(2), None, "world|minecraft:overworld", 300, 64, 300, Face::North, 16, &single).expect("second");
         repo.put(second.without_portal().expect("no portal"));
         assert!(repo.viewer_index_is_consistent());
-        assert!(!repo.viewer_jars_in_chunk("world", 18, 18).is_empty());
+        assert!(!repo.viewer_jars_in_chunk("world|minecraft:overworld", 18, 18).is_empty());
         let _ = repo.remove(jid(2));
         let _ = repo.remove(jid(1));
         assert!(repo.viewer_index_is_consistent());
-        assert!(repo.viewer_jars_in_chunk("world", 18, 18).is_empty());
+        assert!(repo.viewer_jars_in_chunk("world|minecraft:overworld", 18, 18).is_empty());
     }
 
+
+    // Plan 13 B: a jars.json written before world keys existed stores the bare shared name; it
+    // means the overworld, is migrated in memory and rewritten in the key form by the next save.
+    #[test]
+    fn legacy_bare_world_names_load_as_the_overworld_and_migrate_on_save() {
+        let legacy = r#"{
+            "version": 1,
+            "next_cell": 3,
+            "jars": [
+                {"id": "5b0c2d0e-6a51-4f0b-9c3e-2f6a1d7e8b90", "world": "world", "x": 5, "y": 64, "z": 6,
+                 "cell": 1, "scale": 32, "parts": [[0, 0, 0, 1, 1, 1]], "placed": true},
+                {"id": "9a1e7c44-3d2b-4c7e-8f10-b6d5a4c3e2f1", "world": "world|minecraft:the_nether", "x": 5, "y": 64, "z": 6,
+                 "cell": 2, "scale": 32, "parts": [[0, 0, 0, 1, 1, 1]], "placed": true}
+            ]
+        }"#;
+        let loaded = JarRepository::from_json(legacy).unwrap();
+        assert!(loaded.skipped.is_empty());
+        // the legacy jar is in the overworld, the keyed one in the nether, at the same coordinates
+        let ow = loaded.repo.placed_at("world|minecraft:overworld", 5, 64, 6).unwrap();
+        assert_eq!(ow.world(), "world|minecraft:overworld");
+        let ne = loaded.repo.placed_at("world|minecraft:the_nether", 5, 64, 6).unwrap();
+        assert_ne!(ow.id(), ne.id());
+        assert!(loaded.repo.placed_at("world", 5, 64, 6).is_none());
+        // the next save writes the key form and loads back to the same repository
+        let saved = loaded.repo.to_json();
+        assert!(saved.contains("\"world|minecraft:overworld\""));
+        assert!(!saved.contains("\"world\": \"world\"") && !saved.contains("\"world\":\"world\""));
+        let again = JarRepository::from_json(&saved).unwrap();
+        assert_eq!(again.repo.to_json(), saved);
+    }
+
+    // Plan 13 B: a file that does not parse is an error and nothing of it is interpreted.
+    #[test]
+    fn unparseable_legacy_file_is_an_error_not_a_partial_migration() {
+        assert!(JarRepository::from_json(r#"{"version": 1, "jars": [{"world": "world""#).is_err());
+        assert!(JarRepository::from_json("world").is_err());
+    }
 }

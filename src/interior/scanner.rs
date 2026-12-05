@@ -141,7 +141,7 @@ struct InteriorBlockPlaceHandler;
 impl EventHandler<BlockPlaceEvent> for InteriorBlockPlaceHandler {
     fn handle(&self, _server: Server, event: EventData<BlockPlaceEvent>) -> EventData<BlockPlaceEvent> {
         if !event.cancelled {
-            let world_name = event.player.get_world().get_name();
+            let world_name = crate::worlds::key_of(&event.player.get_world());
             if world_name == world::world_name() {
                 mark_block_hot(event.block_pos);
             }
@@ -156,7 +156,7 @@ impl EventHandler<BlockBreakEvent> for InteriorBlockBreakHandler {
     fn handle(&self, _server: Server, event: EventData<BlockBreakEvent>) -> EventData<BlockBreakEvent> {
         if !event.cancelled
             && let Some(ref player) = event.player
-            && player.get_world().get_name() == world::world_name()
+            && crate::worlds::key_of(&player.get_world()) == world::world_name()
         {
             mark_block_hot(event.block_pos);
         }
@@ -259,6 +259,12 @@ impl TickScan {
     }
 }
 
+/// Delay added to the next round-robin pass for every complete pass that found no change.
+const QUIET_STEP_TICKS: u64 = 10;
+/// Longest wait between two round-robin passes of a quiet interior (2 s).
+const QUIET_MAX_DELAY_TICKS: u64 = 40;
+
+// UPSTREAM C6: no bulk block read: per-block get_block_state_id scans (missing)
 /// Tick phase: incrementally scans occupied jar interiors into their snapshots under the shared
 /// wall-clock budget (Plan 04 D1–D7, Workflow R4).
 ///
@@ -287,7 +293,7 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
     }
 
     let interior_world_name = world::world_name();
-    let Some(interior_world) = server.get_world_by_name(&interior_world_name) else {
+    let Some(interior_world) = crate::worlds::by_key(server, &interior_world_name) else {
         state::with_scanner(|s| s.last_tick_reads = 0);
         return;
     };
@@ -372,6 +378,7 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
 
         // Resume the section in progress, else pop the next hot section, else advance the
         // round-robin cursor across all_keys.
+        let now = state::current_tick();
         let current = state::with_scanner(|s| {
             let cursor = s.cursors.entry(jar_id).or_default();
             if let Some(partial) = cursor.partial.take() {
@@ -379,10 +386,28 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
             }
             let (key, hot) = if let Some(hot_key) = cursor.hot.pop_front() {
                 cursor.hot_set.remove(&hot_key);
+                // An edit: the interior is not quiet, scan at full speed again.
+                cursor.quiet_passes = 0;
+                cursor.next_pass_tick = 0;
                 (hot_key, true)
             } else {
+                // Quiet backoff (plan 13 F): after complete passes that found nothing new the
+                // next pass waits, up to QUIET_MAX_DELAY_TICKS. Changes the players make arrive
+                // as hot sections immediately; only changes of the world itself (fluids,
+                // pistons, falling blocks) wait for the next pass.
+                if cursor.next_pass_tick > now {
+                    return None;
+                }
                 let idx = cursor.section_idx % all_keys.len();
                 cursor.section_idx = idx.saturating_add(1) % all_keys.len();
+                if cursor.section_idx == 0 {
+                    cursor.quiet_passes = if cursor.pass_changed { 0 } else { cursor.quiet_passes.saturating_add(1) };
+                    cursor.pass_changed = false;
+                    let delay = u64::from(cursor.quiet_passes)
+                        .saturating_mul(QUIET_STEP_TICKS)
+                        .min(QUIET_MAX_DELAY_TICKS);
+                    cursor.next_pass_tick = now.saturating_add(delay);
+                }
                 (*all_keys.get(idx)?, false)
             };
             Some((
@@ -481,7 +506,7 @@ pub fn final_pass_for_jar(server: &Server, jar_id: JarId) {
 
 fn run_final_pass(server: &Server, jar_id: JarId) {
     let interior_world_name = world::world_name();
-    let Some(interior_world) = server.get_world_by_name(&interior_world_name) else {
+    let Some(interior_world) = crate::worlds::by_key(server, &interior_world_name) else {
         return;
     };
 
@@ -785,6 +810,7 @@ fn finish_section(
     .unwrap_or(false);
 
     if changed {
+        state::with_scanner(|s| s.cursors.entry(jar_id).or_default().pass_changed = true);
         preview_hooks::section_changed(jar_id, sec_key);
     }
 

@@ -1,0 +1,89 @@
+# plugins: gourdperms
+# Soft GourdPerms integration (plan 13 C), verified for real: GourdPerms (built from
+# .reference/gourd-perms by scripts/bot-test.sh) is loaded next to the plugin and a NON-OP bot is
+# denied, then granted, plugin permissions with `/gp user <bot> permission set <node> <bool>`:
+#   no grant            -> /jar give, /jar list, /jar reload: "You do not have permission."
+#   WorldInAJar:give    -> /jar give works, /jar list is still denied
+#   WorldInAJar:admin   -> implies list and reload (and give)
+#   WorldInAJar:enter=false -> right-click entering is refused with the Java message,
+#   unset               -> entering works again (default allow).
+# Defaults checked on the way: create and enter are allowed for everybody.
+
+wait 1s
+# Build the work area as an op, then drop the op level: from here on the bot is a plain player.
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+console deop {bot}
+wait 10t
+
+# --- not op, nothing granted: the op-only commands are refused (verbatim message)
+mark
+cmd jar give {bot}
+expect_chat "You do not have permission."
+cmd jar list
+expect_chat "You do not have permission."
+cmd jar reload
+expect_chat "You do not have permission."
+expect_no_inv "World in a Jar"
+
+# --- defaults: /jar create is allowed for everybody
+cmd jar create
+expect_chat "Created a blank World Jar."
+expect_inv "World in a Jar"
+
+# --- grant WorldInAJar:give -> /jar give works, /jar list stays denied
+console gp user {bot} permission set "\"WorldInAJar:give\"" true
+wait 5t
+mark
+cmd jar give {bot}
+expect_chat "Gave a World Jar to {bot}."
+cmd jar list
+expect_chat "You do not have permission."
+
+# --- grant WorldInAJar:admin -> implies list and reload
+console gp user {bot} permission set "\"WorldInAJar:admin\"" true
+wait 5t
+mark
+cmd jar list
+expect_chat "World jars ("
+cmd jar reload
+expect_chat "configuration and records reloaded"
+expect_no_chat "You do not have permission." 1s
+
+# --- everything revoked again (no deny node: admin and give removed)
+console gp user {bot} permission unset "\"WorldInAJar:admin\""
+console gp user {bot} permission unset "\"WorldInAJar:give\""
+wait 5t
+
+# --- place a jar, then revoke WorldInAJar:enter
+hotbar_find "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+console gp user {bot} permission set "\"WorldInAJar:enter\"" false
+wait 5t
+mark
+use_on ~0 ~ ~-2 south
+expect_chat "You do not have permission to enter jars."
+expect_no_world_change 2s
+
+# --- unset again: the default (allow) applies and the bot enters
+console gp user {bot} permission unset "\"WorldInAJar:enter\""
+wait 5t
+mark
+use_on ~0 ~ ~-2 south
+expect_world_change
+expect_far $outside 64
+cmd jar exit
+expect_world_change
+expect_near $outside 3
+expect_connected

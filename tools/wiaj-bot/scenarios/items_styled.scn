@@ -1,0 +1,16 @@
+# Plan 13 D6 (UPSTREAM I7): do styled item names and lore survive on the master server? A stick
+# named "§aStyled Name" with the lore "§cStyled Lore" (text::legacy components) is given by
+# `jar selftest styled_item`; the bot reads the item components the server sends and reports the
+# style color of the name and of the lore.
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd jar selftest styled_item
+expect_log "SELFTEST INFO styled_item: placed=true"
+wait 5t
+expect_inv "stick x1 name=\"Styled Name\" lore=[Styled Lore] name_color="
+expect_inv "lore_color="
+# the jar item itself carries Java's plain (unstyled) name and lore: no color, parity with Java
+cmd jar create
+expect_inv "name=\"World in a Jar\""
+expect_no_inv "World in a Jar\" lore=[Place to create a miniature world | Footprint: 1x1x1, parts: 1] name_color="

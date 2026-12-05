@@ -1,0 +1,246 @@
+# World in a Jar for Pumpkin MC
+
+*A whole persistent world, small enough to carry.*
+
+World in a Jar lets players craft glass jars that contain real, persistent, enterable miniature
+worlds. Place a jar and its interior appears inside the glass as a live miniature scene. Step
+through its portal to build, store items and share the space at full size, then pick the jar up
+without losing anything inside. This is the Rust/WebAssembly port of the Paper plugin of the same
+name for [Pumpkin MC](https://github.com/Pumpkin-MC/Pumpkin).
+
+Version **1.0.0**.
+
+## Requirements
+
+- A Pumpkin server built from **commit `baf84cb` or newer** (current `master` / nightly builds;
+  the version string reads `0.2.2+26.3-26.63` or later). The plugin is compiled against the
+  plugin API of tag `0.2.2+26.3-26.60` (WIT v0.1, `wasm32-wasip2`), which such a server loads.
+  Older builds crash the server when a client presses TAB on a plugin command, and lack the item
+  and chunk fixes the plugin relies on.
+- Minecraft Java Edition 26.3 clients (protocol 777). Bedrock players can play, but see no
+  previews (the previews are Java packets).
+- No other plugin is required. [GourdPerms](https://codeberg.org/stormyyy/GourdPerms) is
+  optional (see *Permissions*). Distant Horizons: *planned: integration with a DH support
+  plugin*.
+
+## Install
+
+1. Stop the server.
+2. Copy `world_in_a_jar-1.0.0.wasm` into the server's `plugins/` folder.
+3. Start the server. The plugin approves its two file permissions (`fs.read.data`,
+   `fs.write.data`) when `ask_permission_confirmation = false` in `pumpkin.toml` (the default
+   setup), or asks once. On the first start it creates `plugins/data/WorldInAJar/config.toml`,
+   `jars.json` and the interior world `world_in_a_jar`.
+
+**Back up `plugins/data/WorldInAJar/` and the interior world (`world/world_in_a_jar/`) together**
+while the server is stopped. The cell numbers in `jars.json` say where each jar's interior lives,
+so never keep only one of the two. Do not edit `jars.json` while the server runs.
+
+## Quick start
+
+1. **Craft** a jar: seven glass blocks (`G G / G G / GGG`). The crafting result first shows a
+   stand-in item (a knowledge book) and turns into the real *World in a Jar* within a few ticks.
+   Operators and everybody with `WorldInAJar:create` can also use `/jar create`.
+2. **Place** it like a block. Its portal is the side that faces you.
+3. **Right-click the portal side** to enter; **right-click the matching wall inside** (or use
+   `/jar exit`) to leave. Walking into the portal works too.
+4. **Build** inside. The edges are an unbreakable glass-like boundary.
+5. **Break any glass block** of the jar to pick the whole jar up. The item keeps everything you
+   built; its lore lists who is inside.
+
+More things to do:
+
+| Action | Result |
+|---|---|
+| Sneak + right-click a placed jar with another jar | attach it on the clicked face (combine) |
+| Sneak + break one glass cell of a combined jar | detach that part as its own jar |
+| 2×2 glass panes | a *Jar Portal Side*; right-click an exposed side to install a portal there, sneak + right-click an installed portal with an empty hand to remove it |
+| Shift + right-click a jar item in your inventory | inspect its interior in spectator mode (fly out of the bounds to return) |
+| Press 1–9 or F while hovering a carried jar in an inventory | send that slot's items into the jar |
+| Rename a jar in an anvil | the name appears in `/jar list`, `/jar admin enter` and `/jar back` |
+| `/jar back` | menu of the jars you held for `jar.last-holder-minutes`; click one to recall it |
+
+Items, mobs and players that walk through a portal arrive on the other side; a hopper touching the
+inside of a portal receives items first.
+
+## Commands
+
+`/jar`, aliases `/worldinajar` and `/wiaj`.
+
+| Command | Permission | |
+|---|---|---|
+| `/jar create` | `WorldInAJar:create` | give yourself a blank World Jar |
+| `/jar give <player>` | `WorldInAJar:give` | give a blank jar to an online player |
+| `/jar list` | `WorldInAJar:list` | list every jar (owner, state, world and position, cell, scale, size, portal) |
+| `/jar reload` | `WorldInAJar:reload` | reload `config.toml` and `jars.json` |
+| `/jar exit` | `WorldInAJar:exit` | leave the jar you are in, or end an inspection |
+| `/jar back` | `WorldInAJar:back` | the recall menu |
+| `/jar admin info` | `WorldInAJar:admin` | details of the jar you are inside |
+| `/jar admin enter <id or name>` | `WorldInAJar:admin` | force-enter a jar by UUID or anvil name |
+| `/jar admin exit` | `WorldInAJar:admin` | force-leave the interior world |
+| `/jar selftest` | `WorldInAJar:admin` | built-in self test (console output `SELFTEST OK/FAIL ...`) |
+
+## Permissions
+
+All nodes live in the plugin's namespace `WorldInAJar:` and are registered with these defaults:
+
+| Node | Default | Grants |
+|---|---|---|
+| `WorldInAJar:command` | everyone | use `/jar` at all |
+| `WorldInAJar:enter` | everyone | enter placed jars, inspect carried jars |
+| `WorldInAJar:exit` | everyone | `/jar exit` |
+| `WorldInAJar:back` | everyone | `/jar back` |
+| `WorldInAJar:create` | everyone | `/jar create` |
+| `WorldInAJar:give` | operators (level 2) | `/jar give` |
+| `WorldInAJar:list` | operators | `/jar list` |
+| `WorldInAJar:reload` | operators | `/jar reload` |
+| `WorldInAJar:admin` | operators | `/jar admin …`, `/jar selftest`, and also `give`, `list`, `reload` |
+
+The console may do everything. The plugin does not depend on any permission plugin; Pumpkin's
+own permission store is used.
+
+### With GourdPerms
+
+[GourdPerms](https://codeberg.org/stormyyy/GourdPerms) only forwards its settings to Pumpkin, so
+it works without the plugin knowing about it (verified by the `gourd_perms` bot scenario, which
+runs a non-op player against a real GourdPerms 1.4.1). GourdPerms' command takes the node as a
+*quotable* argument, so **put the node in double quotes** (a colon is not allowed in a bare word):
+
+```
+/gp user Steve permission set "WorldInAJar:give" true       # may use /jar give
+/gp user Steve permission set "WorldInAJar:list" true       # may use /jar list
+/gp user Steve permission set "WorldInAJar:reload" true     # may use /jar reload
+/gp user Steve permission set "WorldInAJar:admin" true      # admin commands, and give/list/reload
+/gp user Steve permission set "WorldInAJar:enter" false     # may not enter jars (shows "You do not have permission to enter jars.")
+/gp user Steve permission unset "WorldInAJar:enter"         # back to the default (allowed)
+/gp group builders permission set "WorldInAJar:create" false
+```
+
+Install GourdPerms by dropping its `.wasm` next to this plugin. On the very first start of a
+server GourdPerms logs one `No such file or directory` error while it reads its not yet written
+`config.toml`; that is GourdPerms itself and harmless. A permission set through GourdPerms is
+applied when the player's data is loaded; a node set while the player is online applies at once.
+
+## Configuration
+
+`plugins/data/WorldInAJar/config.toml` (TOML; the key structure of the Java `config.yml`).
+Unknown keys and invalid values are reported in the log and replaced by the default; a file that
+cannot be parsed at all is left untouched and the previous configuration stays. **`/jar reload`**
+re-reads the file; everything marked *live* applies at once, *new* applies to jars/cells created
+afterwards, *restart* needs a server restart.
+
+| Key | Default | Applies | Meaning |
+|---|---|---|---|
+| `entity-preview` | `"manequeen"` | – | Accepted and ignored: there is one preview backend (`"mannequin"` and `"protocol"` are accepted with a warning). |
+| `jar.scale` | `32` | new | Edge length of a new jar's interior in blocks (the item clamps 16–256). Existing jars keep theirs. Previewed *entities* are limited by the game's scale attribute to 1/16–16. |
+| `jar.max-combined-size` | `9` | live | Largest width/height/depth, in glass blocks, of a combined jar. |
+| `jar.last-holder-minutes` | `5` | live | Minutes a player must continuously hold a jar to become its recall holder (`/jar back`). |
+| `isolation.teleports` | `true` | live | Block teleports that cross the jar boundary (commands, pearls, other plugins); outside→inside is redirected to the real jar, inside→outside is cancelled. |
+| `isolation.respawns` | `true` | live | Deaths inside a jar respawn inside it; a bed inside sets a per-jar respawn point. |
+| `transfer.mobs` | `true` | live | Mobs that walk through a portal are re-created on the other side. |
+| `transfer.mob-blacklist` | villager, wandering trader, ender dragon, wither | live | Mob types that never go through. |
+| `interior.world` | `"world_in_a_jar"` | restart | Name of the shared interior world. |
+| `interior.base-y` | `64` | fixed | Base height of cells. |
+| `interior.cell-gap` | `528` | fixed | Spacing between cell squares (see the comment in the file). |
+| `interior.allocation-stride` | `320` | fixed | Fixed space reserved per cell; keep it ≥ `jar.scale × jar.max-combined-size`. |
+| `interior.mob-spawning` | `true` | new | `false` generates *new* interior chunks with the void biome (no natural spawns). |
+| `interior.combination-blocks-per-tick`, `interior.combination-max-millis-per-tick` | `2048`, `2.0` | – | Accepted and ignored (combination work uses `performance.max-millis-per-tick`). |
+| `preview.update-ticks` | `5` | live | Interval of viewer visibility and entity reconciliation (movement is synced every tick). |
+| `preview.block-update-ticks` | `1` | live | Minimum ticks between two resamples of a miniature. |
+| `preview.block-refresh-ticks` | `100` | – | Accepted and ignored. |
+| `preview.exterior.enabled` | `true` | live | Show a jar's interior to players outside. |
+| `preview.exterior.viewer-distance` | `6.0` | live | Range at which outside players get the miniature. |
+| `preview.exterior.max-blocks` / `max-player-markers` / `max-entities` | `2048` / `16` / `64` | live | Caps of the miniature per jar. |
+| `preview.interior.enabled` | `true` | live | Show the outside world to occupants. |
+| `preview.interior.outside-radius` | `12` | live | 3-D radius of outside blocks drawn. |
+| `preview.interior.max-blocks` / `max-player-markers` / `max-entities` | `4096` / `16` / `64` | live | Caps of the scene seen from inside. |
+| `preview.interior.show-players` | `true` | live | Show nearby outside players as giant figures. |
+| `preview.interior.occlusion.enabled` / `eye-spacing` / `max-eye-points` | `true` / `15` / `128` | live | Hide outside blocks nobody can see from inside the jar. |
+| `preview.markers.heads` | `true` | – | Accepted and ignored. |
+| `preview.markers.skins` | `true` | live | Send viewers the real skin of marked players. |
+| `performance.max-millis-per-tick` | `2.0` | live | Wall-clock budget per server tick for all background work of the plugin. |
+| `performance.packets-per-tick` | `512` | live | Preview packets per tick across all viewers. |
+| `performance.snapshot-reads-per-tick` | `16384` | live | Upper cap of interior block reads per tick. |
+| `performance.snapshot-cache-mb` | `64` | live | Memory of the interior snapshot cache (LRU). |
+| `performance.outside-cache-mb` | `32` | live | Memory of the cache of the outside world around placed jars. |
+| `performance.viewer-scan-ticks` | `5` | – | Accepted and ignored. |
+| `[distant-horizons]` | – | – | Accepted and ignored with a warning (*planned: integration with a DH support plugin*). |
+
+## Differences from the Paper plugin
+
+What a player or admin will notice (details and the reasons are in
+[`docs/port/PARITY.md`](docs/port/PARITY.md); everything not listed behaves like the Java plugin):
+
+- **Permission names**: `WorldInAJar:enter` instead of `worldinajar.enter`, and so on.
+- **Crafting** shows a stand-in item (knowledge book / debug stick) for a moment before it turns
+  into the jar / portal side: Pumpkin recipes cannot output custom items.
+- **Carried-jar insertion with the cursor** is replaced by hovering the jar and pressing 1–9 or F.
+- **Mobs through portals** are re-created on the other side with everything the API exposes
+  (name, health, equipment, age, colours, owner, profession); villager trades, wolf/cat variants,
+  potion effects and the UUID are lost. Players and items cross unchanged.
+- **Previews**: the miniature and the outside view are drawn from the plugin's own snapshots
+  instead of the live world; occupants and mobs are shown as scaled mannequins/mobs (real
+  entities that the plugin manages and sweeps), not packet-only copies. Sleeping bodies of
+  spectators are only marked. The outside view of an unloaded area is the last cached picture.
+- **Interior weather and mob spawning**: Pumpkin shares game rules, spawn point and weather rules
+  between worlds, so the interior has per-player clear weather instead of a world rule, and
+  `interior.mob-spawning = false` applies to chunks generated afterwards.
+- **Explosions and pistons** do not tell the plugin which blocks they touch: jar glass is
+  repaired by a periodic integrity sweep instead of being protected up front.
+- **Teleport / respawn isolation** works by undoing a teleport on the next tick (and a corrective
+  teleport after a respawn) instead of cancelling it before it happens.
+- **Walking through portals** is detected by polling positions once per tick (no move events).
+- **`/jar back`** has pagination (more than 54 jars) and also removes the glass of a placed jar
+  that sits in an unloaded chunk.
+- **Anvil renames** are picked up within a second of the item being seen, not instantly.
+- **Worlds**: the overworld, nether and end of the default level share one folder name in
+  Pumpkin; jars are stored with a *world key* (`world|minecraft:overworld`, …). Jars from before
+  1.0 (stored as plain `world`) are the overworld's. Jars work in all three dimensions.
+- **Interior content** is kept as snapshots that are refreshed while somebody is inside; changes
+  the world makes by itself (fluids, pistons, falling blocks) reach the snapshot within about two
+  seconds, edits by players at once.
+- **Config**: `entity-preview`, `block-refresh-ticks`, `heads`, `viewer-scan-ticks` and the two
+  `combination-*` keys are accepted and ignored.
+
+## Known limits
+
+- Things that need a real client were checked with a headless test client only: the look of the
+  miniature, the skins of mannequins, the camera lock of spectating, and every Distant Horizons
+  interaction. See `docs/TESTING.md` for the manual checklists.
+- The lore of jar items lying in a chest or on the ground is refreshed when the item is picked
+  up or enters an inventory (Pumpkin's inventory-open event does not say which inventory opens).
+- Pumpkin cannot load chunks for a plugin: work on a jar nobody is near waits until its chunks are
+  loaded (it is queued and survives restarts).
+- A trapped plugin (a bug) is unloaded by Pumpkin until the next restart; the plugin is written
+  without panics to avoid this.
+- No `/reload` support for plugin recipes (Pumpkin wipes them); restart instead.
+- Distant Horizons: *planned: integration with a DH support plugin*; the `[distant-horizons]`
+  config section is ignored for now.
+
+## Building from source
+
+```
+scripts/dev.sh test       # unit tests of the pure crate (crates/wiaj-core)
+scripts/dev.sh build      # release wasm: target/wasm32-wasip2/release/world_in_a_jar.wasm
+scripts/dev.sh release    # tests + build + release/world_in_a_jar-<version>.wasm
+```
+
+Needs Rust ≥ 1.99 with the `wasm32-wasip2` target. The plugin crate pins the Pumpkin plugin API
+(git tag `0.2.2+26.3-26.60`); `.cargo/config.toml` sets the target. Always build with `--release`
+(the scripts do).
+
+## Testing
+
+- `scripts/dev.sh test` – 480 unit tests of the pure logic.
+- `SMOKE_COMMANDS=$'jar selftest' scripts/dev.sh smoke 15` – boots `run/pumpkin` headless, runs the
+  console selftest (host calls that need no player) and fails on any plugin error.
+- `scripts/bot-test.sh` – plays 30 in-game scenarios with a headless bot client against a
+  throwaway server (join, place, enter, combine, break, walk through portals, spectate, recall,
+  relog, GourdPerms…); see [`docs/BOT_TESTING.md`](docs/BOT_TESTING.md).
+- `docs/TESTING.md` – the manual checklists for what the bot cannot see.
+- `docs/PERFORMANCE.md` – measured per-tick cost of the plugin.
+
+## License
+
+No license file is shipped: the Java plugin this is ported from declares none, and this port does
+not invent one. All rights remain with the author until a license is chosen.

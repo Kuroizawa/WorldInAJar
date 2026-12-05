@@ -54,11 +54,14 @@ pub fn format_block_state(name: &str, properties: &[(String, String)]) -> String
     out
 }
 
+/// `(block_name, [(key, value)])` of a parsed block state string.
+pub type ParsedBlockState<'a> = (&'a str, Vec<(&'a str, &'a str)>);
+
 /// Parses a block state string (`"minecraft:stone"` or `"minecraft:oak_stairs[facing=east,half=bottom]"`).
 ///
 /// Returns `(block_name, properties)` where `block_name` is non-empty and each property has a
 /// non-empty key and value.
-pub fn parse_block_state(raw: &str) -> Result<(&str, Vec<(&str, &str)>), CoreError> {
+pub fn parse_block_state(raw: &str) -> Result<ParsedBlockState<'_>, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CoreError::Parse("empty block state string".to_owned()));

@@ -87,7 +87,7 @@ pub fn check_idle(server: &Server) -> Result<(), String> {
         PlayerSnapshot {
             id: PlayerId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_0091),
             name: "far".to_owned(),
-            world_name: "world".to_owned(),
+            world_name: "world|minecraft:overworld".to_owned(),
             pos: [5_000_000.5, 70.0, 5_000_000.5],
             yaw: 0.0,
             pitch: 0.0,
@@ -95,7 +95,7 @@ pub fn check_idle(server: &Server) -> Result<(), String> {
         PlayerSnapshot {
             id: PlayerId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_0092),
             name: "far2".to_owned(),
-            world_name: "world".to_owned(),
+            world_name: "world|minecraft:overworld".to_owned(),
             pos: [-5_000_000.5, 70.0, 12.5],
             yaw: 0.0,
             pitch: 0.0,
@@ -233,7 +233,7 @@ pub fn check_incremental() -> Result<(), String> {
     let rec = JarRecord::new(
         jar,
         None,
-        "world",
+        "world|minecraft:overworld",
         10,
         64,
         20,

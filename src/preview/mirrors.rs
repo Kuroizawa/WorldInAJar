@@ -55,10 +55,15 @@ use crate::{deferred, storage};
 
 /// File the live mirrors are listed in.
 pub const REGISTRY_FILE: &str = "mirrors.json";
+/// `(entity id, UUID)` of one mirror entity of a world.
+type MirrorRef = (u32, (u64, u64));
+
 /// Ticks between debounced registry saves.
 const SAVE_DEBOUNCE_TICKS: u64 = 20;
 /// Furthest anchor player a handle query may use (blocks).
 const MAX_ANCHOR_DISTANCE: f64 = 280.0;
+/// Mirrors created per tick.
+const MAX_CREATES_PER_TICK: u32 = 1;
 /// Margin added to the query box around the targets.
 const QUERY_MARGIN: f64 = 3.0;
 /// A source whose mirror would stand farther than this from every viewer is not mirrored: the
@@ -163,6 +168,9 @@ pub struct MirrorState {
     registry: Registry,
     rr_cursor: usize,
     last_reconcile: u64,
+    /// Tick of the last mirror creation and how many were made in it (plan 13 F: one per tick).
+    create_tick: u64,
+    created_in_tick: u32,
     last_sweep: u64,
     last_save: u64,
     skin_sent: HashMap<(u32, PlayerId), SkinSchedule>,
@@ -233,21 +241,9 @@ fn calls(n: u64) {
 /// `on_load`: reads the registry; every entry is an orphan of the previous run (a clean shutdown
 /// removes its mirrors and empties the registry) and becomes a deferred `RemoveEntity`.
 pub fn init() {
-    let loaded = match storage::read_text(REGISTRY_FILE) {
-        Ok(None) => Registry::new(),
-        Ok(Some(text)) => match Registry::from_json(&text) {
-            Ok(r) => r,
-            Err(err) => {
-                let moved = storage::quarantine(REGISTRY_FILE)
-                    .unwrap_or_else(|q| format!("{REGISTRY_FILE} (quarantine failed: {q})"));
-                error!("{REGISTRY_FILE} is corrupt and was moved to {moved}: {err}; leftover mirrors are swept instead");
-                Registry::new()
-            }
-        },
-        Err(err) => {
-            error!("Failed to read {REGISTRY_FILE}: {err}");
-            Registry::new()
-        }
+    let loaded = match storage::read_checked(REGISTRY_FILE, "leftover mirrors are swept instead", Registry::from_json) {
+        storage::Read::Loaded(r) => r,
+        storage::Read::Missing | storage::Read::Corrupt { .. } | storage::Read::Unreadable(_) => Registry::new(),
     };
     let queued = queue_orphans(loaded).len();
     if queued > 0 {
@@ -354,12 +350,12 @@ pub fn on_unload(server: &Server) {
             )
         })
         .unwrap_or_default();
-    let mut by_world: HashMap<String, Vec<(u32, (u64, u64))>> = HashMap::new(); // world -> (entity id, UUID)
+    let mut by_world: HashMap<String, Vec<MirrorRef>> = HashMap::new(); // world -> (entity id, UUID)
     for (w, id, uuid) in all.into_iter().chain(sleepers) {
         by_world.entry(w).or_default().push((id, uuid));
     }
     for (world_name, ids) in by_world {
-        let Some(world) = server.get_world_by_name(&world_name) else {
+        let Some(world) = crate::worlds::by_key(server, &world_name) else {
             continue;
         };
         let want: HashSet<u32> = ids.iter().map(|(i, _)| *i).collect();
@@ -767,7 +763,7 @@ fn query_entities(
         return Vec::new();
     }
     *cap_calls = cap_calls.saturating_add(2);
-    let Some(world) = server.get_world_by_name(world_name) else {
+    let Some(world) = crate::worlds::by_key(server, world_name) else {
         return Vec::new();
     };
     let lo = [center[0] - half[0], center[1] - half[1], center[2] - half[2]];
@@ -844,7 +840,7 @@ fn spawn_npc(
     tag: &str,
     cap_calls: &mut u64,
 ) -> Option<Entity> {
-    let world = server.get_world_by_name(world_name)?;
+    let world = crate::worlds::by_key(server, world_name)?;
     let entity = world.spawn_entity(etype, (pos[0], pos[1], pos[2]));
     entity.set_string(TAG_NAMESPACE, TAG_KEY, tag);
     entity.set_has_gravity(false);
@@ -1045,7 +1041,7 @@ fn remove_mirrors(server: &Server, players: &[PlayerSnapshot], keys: &[MirrorKey
         // fresh spawn) must not stay behind: look for it in the whole world list once.
         let missing: HashSet<u32> = targets.iter().map(|(i, _)| *i).filter(|i| !gone.contains(i)).collect();
         if !missing.is_empty()
-            && let Some(world) = server.get_world_by_name(w)
+            && let Some(world) = crate::worlds::by_key(server, w)
         {
             *cap_calls = cap_calls.saturating_add(2);
             for e in world.get_entities() {
@@ -1273,6 +1269,26 @@ pub fn start_demo(server: &Server) -> Result<(), String> {
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// At most one mirror is created per tick (a creation is a spawn plus a dozen property calls, a
+/// few milliseconds); a source that has to wait is picked up by the reconcile of the next tick.
+fn may_create(now: u64) -> bool {
+    state::with_mirrors(|m| {
+        if m.create_tick != now {
+            m.create_tick = now;
+            m.created_in_tick = 0;
+        }
+        if m.created_in_tick >= MAX_CREATES_PER_TICK {
+            // run the reconcile again next tick
+            m.last_reconcile = 0;
+            return false;
+        }
+        m.created_in_tick += 1;
+        true
+    })
+    .unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn step_activity(
     server: &Server,
     act: &Activity,
@@ -1336,13 +1352,14 @@ fn step_activity(
         let existing: HashSet<MirrorKey> =
             state::with_mirrors(|m| m.mirrors.keys().copied().collect()).unwrap_or_default();
         for s in &want_players {
-            if !existing.contains(&s.key) {
+            if !existing.contains(&s.key) && may_create(now) {
                 create_mirror(server, act, s, None, now, cap_calls);
             }
         }
         for &i in &want_mobs {
             if let Some((_, e)) = ent_srcs.get(i)
                 && !existing.contains(&e.src.key)
+                && may_create(now)
             {
                 create_mirror(server, act, &e.src, Some(&e.entity), now, cap_calls);
             }
@@ -1419,7 +1436,7 @@ fn apply_moves(server: &Server, players: &[PlayerSnapshot], jobs: Vec<MoveJob>, 
                 continue;
             };
             // `teleport` consumes the world handle: fetch a fresh one per mirror.
-            let Some(world) = server.get_world_by_name(&world_name) else {
+            let Some(world) = crate::worlds::by_key(server, &world_name) else {
                 continue;
             };
             entity.teleport((job.want.pos[0], job.want.pos[1], job.want.pos[2]), world);
@@ -1562,6 +1579,7 @@ fn refresh_props(server: &Server, acts: &[Activity], players: &[PlayerSnapshot],
 // Skins (per-viewer metadata packets)
 // ---------------------------------------------------------------------------------------------
 
+// UPSTREAM E3: mannequin skin: own metadata packet (core now has a profile; command route untested)
 fn send_profile(java: &JavaPlayer, entity_id: u32, name: &str, player: PlayerId, skin: &Skin) -> bool {
     let Ok(id) = i32::try_from(entity_id) else {
         return false;
@@ -1867,13 +1885,13 @@ pub fn selftest_cycle(server: &Server) -> Result<(u64, u64), String> {
     use wiaj_core::face::Face;
     use wiaj_core::record::JarRecord;
 
-    let world = server.get_world_by_name("world").ok_or("no overworld")?;
+    let world = crate::worlds::by_key(server, "world").ok_or("no overworld")?;
     let jar = JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_00c1);
     let assembly = JarAssembly::single();
     let rec = JarRecord::new(
         jar,
         None,
-        "world",
+        wiaj_core::world_key::canonical("world"),
         6000,
         200,
         6000,
@@ -1974,7 +1992,7 @@ pub fn selftest_cycle(server: &Server) -> Result<(u64, u64), String> {
         };
         let job = MoveJob {
             key,
-            world: "world".to_owned(),
+            world: wiaj_core::world_key::canonical("world"),
             entity_id: mid,
             want: map_pose(&act, moved),
             from: want.pos,
@@ -2013,7 +2031,7 @@ pub fn selftest_cycle(server: &Server) -> Result<(u64, u64), String> {
     }
     state::with_mirrors(|m| {
         m.mirrors.remove(&key);
-        let stale: Vec<(u64, u64)> = m.registry.iter().filter(|e| e.world == "world" && e.pos[0] > 5900.0 && e.pos[0] < 6100.0).map(|e| e.uuid).collect();
+        let stale: Vec<(u64, u64)> = m.registry.iter().filter(|e| e.world == wiaj_core::world_key::canonical("world") && e.pos[0] > 5900.0 && e.pos[0] < 6100.0).map(|e| e.uuid).collect();
         for u in stale {
             m.registry.remove(u);
         }

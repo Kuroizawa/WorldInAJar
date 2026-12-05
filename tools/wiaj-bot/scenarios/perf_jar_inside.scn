@@ -1,0 +1,44 @@
+# Plan 13 F: one player inside a jar with a small build (the interior scanner and the preview
+# sample run), standing still and then walking around, 20 s each window.
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-12 ~-1 ~-12 ~12 ~-1 ~12 minecraft:stone
+wait 5t
+cmd fill ~-12 ~ ~-12 ~12 ~5 ~12 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 20t
+cmd fill ~-4 ~ ~-4 ~4 ~4 ~4 minecraft:gold_block hollow
+wait 10t
+cmd fill ~-1 ~ ~-1 ~1 ~2 ~1 minecraft:glass
+wait 3s
+mark
+console jar selftest phases
+expect_log "phase_times"
+wait 20s
+mark
+console jar selftest phases
+expect_log "phase_times"
+expect_no_log "exceeds budget"
+save_pos arrival
+walk $arrival:2,0,0 0.1
+walk $arrival:-2,0,0 0.1
+walk $arrival:2,0,0 0.1
+walk $arrival:-2,0,0 0.1
+wait 3s
+mark
+console jar selftest phases
+expect_log "phase_times"
+expect_connected

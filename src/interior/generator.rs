@@ -48,6 +48,13 @@ static INTERIOR_MAX_Y: AtomicI32 = AtomicI32::new(320);
 /// `interior.mob-spawning` mirrored lock-free for the generator (Plan 07 D5).
 static MOB_SPAWNING: AtomicBool = AtomicBool::new(true);
 
+/// Whether chunks generated now keep their biome (natural spawns) or get the void biome.
+#[must_use]
+pub fn mob_spawning() -> bool {
+    MOB_SPAWNING.load(Ordering::Relaxed)
+}
+
+// UPSTREAM E4: natural spawns fire no event: void biome instead (missing)
 /// Updates whether newly generated interior chunks may spawn mobs (`interior.mob-spawning`).
 ///
 /// When `false`, chunks generated **from now on** get the `the_void` biome (empty spawn lists,

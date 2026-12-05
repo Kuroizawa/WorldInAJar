@@ -319,8 +319,7 @@ fn remove_indexed_copy(server: &Server, jar: JarId, next_epoch: u32) -> (u32, u3
     };
     match sighting.holder {
         Holder::Container { world: world_name, pos } => {
-            let loaded = server
-                .get_world_by_name(&world_name)
+            let loaded = crate::worlds::by_key(server, &world_name)
                 .filter(|w| w.get_chunk(pos[0] >> 4, pos[2] >> 4).is_some());
             match loaded {
                 Some(w) => {
@@ -351,8 +350,7 @@ fn remove_indexed_copy(server: &Server, jar: JarId, next_epoch: u32) -> (u32, u3
             pos,
             entity: Some(uuid),
         } => {
-            let loaded = server
-                .get_world_by_name(&world_name)
+            let loaded = crate::worlds::by_key(server, &world_name)
                 .filter(|w| w.get_chunk(floor_chunk(pos[0]), floor_chunk(pos[2])).is_some());
             match loaded {
                 Some(w) => (u32::from(remove_item_entity(&w, uuid)), 0),
@@ -465,7 +463,7 @@ pub fn apply_remove_entity(world: &World, uuid_hex: &str, attempts: u32) -> Defe
 /// by a deferred `ClearBlocksIf { only_if: glass }`. Non-glass blocks are never touched.
 fn clear_footprint(server: &Server, rec: &JarRecord) {
     let cells = footprint_cells(rec.outside_origin(), rec.assembly());
-    match server.get_world_by_name(rec.world()) {
+    match crate::worlds::by_key(server, rec.world()) {
         Some(w) => listener::break_::clear_glass_positions(&w, rec.world(), cells),
         None => {
             let mut by_chunk: std::collections::BTreeMap<(i32, i32), Vec<[i32; 3]>> =
@@ -495,7 +493,7 @@ fn clear_footprint(server: &Server, rec: &JarRecord) {
 /// soon as that chunk is processed (a persisted `DropItem`), so it is never lost.
 fn defer_drop(player: &Player, jar: JarId, stack: ItemStack) {
     let p = player.get_position();
-    let world_name = player.get_world().get_name();
+    let world_name = crate::worlds::key_of(&player.get_world());
     let pos = [p.0, p.1, p.2];
     let blob = items::item_stack_to_blob(&stack);
     deferred::push(&world_name, Action::DropItem { pos, item: blob });

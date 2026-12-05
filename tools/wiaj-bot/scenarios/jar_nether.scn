@@ -1,0 +1,105 @@
+# World identity (plan 13 B): the overworld, the nether and the end of the default level all
+# report the world name "world". Jars are keyed by (name, dimension):
+#   a jar in the nether and a jar in the overworld at the SAME coordinates are two jars;
+#   leaving the nether jar returns to the nether (not the overworld), leaving the overworld jar
+#   returns to the overworld; breaking one does not touch the other.
+# The interior world is an overworld-type world, so `expect_dimension` tells where the bot is:
+# overworld inside, the_nether after leaving the nether jar.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+
+# --- a work area in the nether at x=40, y=100, z=40
+cmd execute in minecraft:the_nether run tp {bot} 40 100 40
+expect_world_change 10s
+expect_dimension minecraft:the_nether
+wait 40t
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos nether_spot
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+cmd jar admin info
+expect_no_chat "Not placed"
+
+# --- the same coordinates in the overworld: a second jar
+cmd execute in minecraft:overworld run tp {bot} 40 100 40
+expect_world_change 10s
+expect_dimension minecraft:overworld
+wait 40t
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos overworld_spot
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+
+# --- two different jars, one per dimension, at the same coordinates
+# (the list order is not fixed: one /jar list per expectation)
+mark
+cmd jar list
+expect_chat "outside=world:40,100,38"
+mark
+cmd jar list
+expect_chat "outside=world_nether:40,100,38"
+
+# --- enter and leave the overworld jar: back in the overworld
+mark
+use_on ~0 ~ ~-2 south
+expect_world_change
+expect_far $overworld_spot 64
+cmd jar admin info
+expect_chat "placed at world 40,100,38"
+cmd jar exit
+expect_world_change
+expect_dimension minecraft:overworld
+expect_near $overworld_spot 3
+
+# --- the same in the nether: leaving the jar returns to the nether, not to the overworld
+cmd execute in minecraft:the_nether run tp {bot} 40 100 40
+expect_world_change 10s
+expect_dimension minecraft:the_nether
+wait 40t
+move ~0.5 ~ ~0.5
+mark
+use_on ~0 ~ ~-2 south
+expect_world_change
+expect_dimension minecraft:overworld
+expect_far $nether_spot 30   # (the first cell lies near the origin, 44 blocks from here)
+cmd jar admin info
+expect_chat "placed at world_nether 40,100,38"
+wait 10t
+cmd jar exit
+expect_world_change
+expect_dimension minecraft:the_nether
+expect_near $nether_spot 3
+
+# --- break the nether jar: the jar item drops in the nether, the overworld jar stays
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_inv "World in a Jar"
+mark
+cmd jar list
+expect_chat "state=placed outside=world:40,100,38"
+mark
+cmd jar list
+expect_chat "state=item outside=world_nether:40,100,38"
+expect_connected

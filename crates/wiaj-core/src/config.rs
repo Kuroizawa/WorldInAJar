@@ -64,8 +64,9 @@ cell-gap = 528
 # Keep this at least jar.scale * jar.max-combined-size.
 allocation-stride = 320
 mob-spawning = true
-# Combination world edits stay on the server thread but are distributed across ticks.
-# The runner stops when either limit is reached, whichever happens first.
+# Accepted for compatibility with the Java config and ignored on Pumpkin: a combination copies
+# snapshots and writes them when the new cell's chunks are generated, sliced by the shared tick
+# budget (performance.max-millis-per-tick).
 combination-blocks-per-tick = 2048
 combination-max-millis-per-tick = 2.0
 
@@ -140,7 +141,7 @@ snapshot-cache-mb = 64
 # Maximum memory in MiB for the in-memory cache of the outside world around placed jars (the
 # persisted copy that lets the interior view draw the outside while its chunks are unloaded).
 outside-cache-mb = 32
-# Interval in ticks between viewer-proximity scans.
+# Accepted and ignored: viewers are matched on every preview.update-ticks pass.
 viewer-scan-ticks = 5
 "#;
 

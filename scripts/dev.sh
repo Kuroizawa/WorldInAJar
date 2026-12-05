@@ -4,9 +4,12 @@
 #   scripts/dev.sh build         - release build of the wasm plugin
 #   scripts/dev.sh deploy        - build + copy the wasm into run/plugins/
 #   scripts/dev.sh smoke [secs]  - deploy, boot the server headless, feed console commands
-#                                  from $SMOKE_COMMANDS (newline separated), stop, and fail
-#                                  if the log contains plugin errors/panics.
+#                                  from $SMOKE_COMMANDS (newline separated), wait, feed
+#                                  $SMOKE_LATE_COMMANDS, stop, and fail if the log contains
+#                                  plugin errors/panics.
 #   scripts/dev.sh run           - deploy + run the server interactively (needs a TTY)
+#   scripts/dev.sh release       - unit tests, release build, then release/world_in_a_jar-<version>.wasm
+#                                  (and a copy in release/pumpkin/versions/); both are git-ignored
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUN="$ROOT/run"
@@ -32,7 +35,9 @@ case "$cmd" in
     cd "$RUN"
     log="$RUN/smoke.log"
     # Console commands are read from stdin; give the server time to boot first.
-    ( sleep 4; printf '%s\n' "${SMOKE_COMMANDS:-}"; sleep "$secs"; printf 'stop\n'; sleep 5 ) \
+    # $SMOKE_LATE_COMMANDS run after the wait, just before `stop` (e.g. a second `jar selftest phases`
+    # to measure the window in between).
+    ( sleep 4; printf '%s\n' "${SMOKE_COMMANDS:-}"; sleep "$secs"; printf '%s\n' "${SMOKE_LATE_COMMANDS:-}"; sleep 1; printf 'stop\n'; sleep 5 ) \
       | timeout -s INT $((secs + 30)) ./pumpkin > "$log" 2>&1 || true
     sed -i 's/\x1b\[[0-9;]*m//g' "$log"
     grep -E 'WorldInAJar|world_in_a_jar|wiaj' "$log" || true
@@ -41,6 +46,19 @@ case "$cmd" in
       echo "SMOKE FAIL: errors in run/smoke.log"; exit 1
     fi
     echo "SMOKE OK (full log: run/smoke.log)"
+    ;;
+  release)
+    cd "$ROOT"
+    version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+    [ -n "$version" ] || { echo "no version in Cargo.toml"; exit 1; }
+    "$0" test
+    cargo build --release
+    [ -f "$WASM" ] || { echo "RELEASE FAILED: no $WASM"; exit 1; }
+    mkdir -p release/pumpkin/versions
+    cp "$WASM" "release/world_in_a_jar-$version.wasm"
+    cp "$WASM" "release/pumpkin/versions/world_in_a_jar-$version.wasm"
+    [ -f "release/pumpkin/versions/v$version.txt" ] || echo "warning: release/pumpkin/versions/v$version.txt (the release notes) is missing"
+    echo "RELEASE OK: release/world_in_a_jar-$version.wasm ($(stat -c %s "release/world_in_a_jar-$version.wasm") bytes, sha256 $(sha256sum "release/world_in_a_jar-$version.wasm" | cut -d' ' -f1))"
     ;;
   run)
     "$0" deploy

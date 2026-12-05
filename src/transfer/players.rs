@@ -67,6 +67,7 @@ struct InteriorInfo {
     door: InteriorDoor,
 }
 
+// UPSTREAM V9: no cheap player move event: per-tick position polling (missing)
 /// Tick phase: polls walk-through candidates every tick.
 pub fn tick_walkthrough(server: &Server, _budget: &mut Budget) {
     let has_sessions = state::with_sessions(|s| !s.is_empty()).unwrap_or(false);
@@ -398,7 +399,7 @@ fn transfer_outside(
             return;
         };
         stats.host_calls = stats.host_calls.saturating_add(1);
-        if server.get_world_by_name(rec.world()).is_none() {
+        if crate::worlds::by_key(server, rec.world()).is_none() {
             warn!("walk-through exit of jar {jar_id}: the jar's outside world is not loaded");
             return;
         }

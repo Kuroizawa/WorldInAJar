@@ -231,7 +231,7 @@ impl Registry {
                     uuid,
                     RegistryEntry {
                         uuid,
-                        world: e.world,
+                        world: crate::world_key::canonical(&e.world),
                         pos: e.pos,
                     },
                 );
@@ -342,7 +342,7 @@ mod tests {
         assert!(r.is_empty() && !r.take_dirty());
         let a = (1, 2);
         let b = (3, 4);
-        r.upsert(a, "world", [10.5, 64.0, -3.5]);
+        r.upsert(a, "world|minecraft:overworld", [10.5, 64.0, -3.5]);
         r.upsert(b, "wiaj_interior", [-100.0, 70.0, 5000.0]);
         assert_eq!(r.len(), 2);
         assert!(r.take_dirty() && !r.take_dirty());
@@ -359,7 +359,7 @@ mod tests {
         assert!(!back.clone().take_dirty());
         let mut orphans = back.clone().drain();
         orphans.sort_by_key(|e| e.uuid);
-        assert_eq!(orphans[0].world, "world");
+        assert_eq!(orphans[0].world, "world|minecraft:overworld");
         assert_eq!(orphans[0].pos, [30.0, 64.0, -3.0]);
         assert_eq!(orphans[1].uuid, b);
         let mut d = back;
@@ -428,5 +428,13 @@ mod tests {
         assert!(in_box([0.0, 0.0, 0.0], [0.0; 3], [1.0; 3]));
         assert!(!in_box([1.0, 0.5, 0.5], [0.0; 3], [1.0; 3]));
         assert!(!in_box([f64::NAN, 0.5, 0.5], [0.0; 3], [1.0; 3]));
+    }
+
+    #[test]
+    fn legacy_bare_world_of_a_registry_entry_means_the_overworld() {
+        let legacy = r#"{"version":1,"mirrors":[{"uuid":"00000000000000010000000000000002","world":"world","pos":[1,2,3]}]}"#;
+        let mut r = Registry::from_json(legacy).unwrap();
+        let orphans = r.drain();
+        assert_eq!(orphans.first().map(|e| e.world.as_str()), Some("world|minecraft:overworld"));
     }
 }

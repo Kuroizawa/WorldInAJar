@@ -162,3 +162,86 @@ impl CommandHandler for LegacyHandler {
         Ok(1)
     }
 }
+
+/// `/jar selftest restore_giveup`: the restore of the player's session gave up (bot scenario
+/// `session_restore_gone`): a session of a missing jar with the fallback 12 blocks east of the
+/// player is created and the give-up path runs, which must move the player there with a message.
+pub struct RestoreGiveUpHandler;
+
+impl CommandHandler for RestoreGiveUpHandler {
+    fn handle(
+        &self,
+        sender: CommandSender,
+        server: Server,
+        _args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+            text::send_sender(&sender, msg::NO_PERMISSION);
+            return Ok(1);
+        }
+        let Some(player) = sender.as_player() else {
+            tracing::info!("SELFTEST SKIP restore_giveup (needs a player)");
+            return Ok(1);
+        };
+        let id = crate::state::player_id_from_uuid(player.get_id());
+        let (x, y, z) = player.get_position();
+        let world = crate::worlds::key_of(&player.get_world());
+        crate::state::with_sessions(|s| {
+            s.insert(
+                id,
+                wiaj_core::sessions::Session {
+                    jar: wiaj_core::ids::JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_0f01),
+                    pos: [x, y, z],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    pending_until: None,
+                },
+            );
+            s.set_fallback(id, wiaj_core::sessions::Fallback { world, pos: [x + 12.0, y, z] });
+        });
+        crate::interior::service::give_up_restore(&server, &player, id);
+        let left = crate::state::with_sessions(|s| s.get(id).is_some()).unwrap_or(true);
+        if left {
+            tracing::error!("SELFTEST FAIL restore_giveup: the session was not removed");
+        } else {
+            tracing::info!("SELFTEST OK restore_giveup");
+        }
+        Ok(1)
+    }
+}
+
+/// `/jar selftest styled_item`: gives the player a stick whose name and lore carry real colors
+/// (`§a` / `§c` through `text::legacy`), for the bot scenario that checks whether styling survives
+/// in the item components the server sends (plan 13 D6, UPSTREAM I7).
+pub struct StyledItemHandler;
+
+impl CommandHandler for StyledItemHandler {
+    fn handle(
+        &self,
+        sender: CommandSender,
+        server: Server,
+        _args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+            text::send_sender(&sender, msg::NO_PERMISSION);
+            return Ok(1);
+        }
+        let Some(player) = sender.as_player() else {
+            tracing::info!("SELFTEST SKIP styled_item (needs a player)");
+            return Ok(1);
+        };
+        let stack = pumpkin_plugin_api::ItemStack::new("minecraft:stick", 1);
+        stack.set_custom_name(Some(text::legacy("§aStyled Name")));
+        stack.set_lore(vec![text::legacy("§cStyled Lore")]);
+        let mut placed = false;
+        for slot in 0u8..36 {
+            if player.get_inventory_item(slot).is_none() {
+                player.set_inventory_item(slot, Some(stack));
+                placed = true;
+                break;
+            }
+        }
+        tracing::info!("SELFTEST INFO styled_item: placed={placed}");
+        Ok(1)
+    }
+}

@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn range_fits_in_i32_and_never_goes_negative() {
-        assert!(VIRTUAL_ID_BASE > 0);
+        const { assert!(VIRTUAL_ID_BASE > 0) };
         assert!(i64::from(i32::MAX) - i64::from(VIRTUAL_ID_BASE) > 100_000_000);
     }
 }

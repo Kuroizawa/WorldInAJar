@@ -116,7 +116,7 @@ pub fn chunk_touches(geo: &CellGeo, cx: i32, cz: i32) -> bool {
     geo.assembly.cells().iter().any(|c| {
         let cell_x0 = i64::from(geo.min[0]) + i64::from(c.x) * s;
         let cell_z0 = i64::from(geo.min[2]) + i64::from(c.z) * s;
-        cell_x0 <= x1 && cell_x0 + s - 1 >= x0 && cell_z0 <= z1 && cell_z0 + s - 1 >= z0
+        cell_x0 <= x1 && cell_x0 + s > x0 && cell_z0 <= z1 && cell_z0 + s > z0
     })
 }
 

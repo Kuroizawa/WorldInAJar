@@ -35,7 +35,7 @@ pub fn run_shell(server: &Server, player: &pumpkin_plugin_api::Player) {
         fail("shell_live", "the player is not inside a jar");
         return;
     };
-    let Some(world) = server.get_world_by_name(&interior::world_name()) else {
+    let Some(world) = crate::worlds::by_key(server, &interior::world_name()) else {
         fail("shell_live", "interior world unavailable");
         return;
     };
@@ -124,7 +124,7 @@ pub fn run_content(server: &Server, player: &pumpkin_plugin_api::Player) {
         fail("content_live", "the player is not inside a jar");
         return;
     };
-    let Some(world) = server.get_world_by_name(&interior::world_name()) else {
+    let Some(world) = crate::worlds::by_key(server, &interior::world_name()) else {
         fail("content_live", "interior world unavailable");
         return;
     };
@@ -201,7 +201,7 @@ pub fn run_marker(server: &Server, spec: &str) {
         fail("marker", "x y z must be integers");
         return;
     };
-    let Some(world) = server.get_world_by_name(&interior::world_name()) else {
+    let Some(world) = crate::worlds::by_key(server, &interior::world_name()) else {
         fail("marker", "interior world unavailable");
         return;
     };
@@ -247,7 +247,7 @@ pub fn check_materialize_map_file() -> Result<(), String> {
     if !back.fits(&geo) || back.done_count() != 2 {
         return Err(format!("reloaded map differs (done={})", back.done_count()));
     }
-    if MaterialMap::decode(&bytes[..bytes.len().saturating_sub(1)]).is_ok() {
+    if MaterialMap::decode(bytes.get(..bytes.len().saturating_sub(1)).unwrap_or(&[])).is_ok() {
         return Err("a truncated map file was accepted".to_owned());
     }
     Ok(())

@@ -717,7 +717,7 @@ mod tests {
     fn eye_points_cover_the_jar_and_respect_the_budget() {
         let eyes = PreviewOcclusion::eye_points(&JarAssembly::single(), 32, 5, 128);
 
-        assert!(!eyes.is_empty() && eyes.len() % 3 == 0);
+        assert!(!eyes.is_empty() && eyes.len().is_multiple_of(3));
         assert!(eyes.len() / 3 <= 128);
         assert_eq!(eyes.len() / 3, 99);
         let mut minimum = 1.0_f64;
@@ -742,7 +742,7 @@ mod tests {
         let eyes = PreviewOcclusion::eye_points(&assembly, 32, 5, 4096);
         assert_eq!(eyes.len() / 3, 415);
 
-        for chunk in eyes.chunks_exact(3) {
+        for chunk in eyes.as_chunks::<3>().0 {
             assert!(assembly.contains(
                 chunk[0].floor() as i32,
                 chunk[1].floor() as i32,

@@ -64,6 +64,7 @@ pub fn source_slot(button: i32) -> Option<u8> {
     }
 }
 
+// UPSTREAM G1: cursor item cannot be written: hover + hotbar key gesture (v0.2 set-cursor-item)
 impl EventHandler<InventoryClickEvent> for SlotInsert {
     fn handle(&self, server: Server, mut event: EventData<InventoryClickEvent>) -> EventData<InventoryClickEvent> {
         if event.cancelled || event.window_type.is_some() {

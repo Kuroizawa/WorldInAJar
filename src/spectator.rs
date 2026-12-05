@@ -392,7 +392,7 @@ pub fn try_start(server: &Server, player: &Player, jar: &JarRecord) -> Spectator
     }
     // 9.
     let cpos = carrier_player.get_position();
-    let cworld = carrier_player.get_world().get_name();
+    let cworld = crate::worlds::key_of(&carrier_player.get_world());
     if !policy::teleport(
         server,
         player,
@@ -465,7 +465,7 @@ pub fn inspect(server: &Server, player: &Player, jar: &JarRecord) -> SpectatorSt
     // 4.
     let body = player.get_position();
     let (yaw, pitch) = (player.get_yaw(), player.get_pitch());
-    let body_world = player.get_world().get_name();
+    let body_world = crate::worlds::key_of(&player.get_world());
     let mode = core_mode(player.get_gamemode());
     let Ok(recovery) = SpectatorRecovery::new(
         Kind::InspectJar,
@@ -629,7 +629,7 @@ pub fn restore_with(server: &Server, pid: PlayerId, recovery: &SpectatorRecovery
             ([e[0], e[1], e[2]], e[3] as f32, e[4] as f32)
         };
         Destination { world: world::world_name(), pos, yaw, pitch }
-    } else if server.get_world_by_name(recovery.fallback_world()).is_some() {
+    } else if crate::worlds::by_key(server, recovery.fallback_world()).is_some() {
         Destination {
             world: recovery.fallback_world().to_owned(),
             pos: [recovery.fallback_x(), recovery.fallback_y(), recovery.fallback_z()],
@@ -861,7 +861,7 @@ fn tick_active(server: &Server, pid: PlayerId, now: u64, cost: &mut Cost, carrie
             cost.calls += 4; // handle, world (2), position
             // The entry teleport is detached: until the player really is in the interior world
             // there is nothing to measure (a generous wait, then the entry counts as failed).
-            if player.get_world().get_name() != world::world_name() {
+            if crate::worlds::key_of(&player.get_world()) != world::world_name() {
                 let waited_until = validation.unwrap_or(0).saturating_add(INSPECT_ENTRY_WAIT_TICKS);
                 if now >= waited_until {
                     cost.heavy = true;
@@ -955,8 +955,8 @@ fn repair(server: &Server, player: &Player, pid: PlayerId, recovery: &SpectatorR
         return;
     };
     cost.calls += 4;
-    let carrier_world = carrier_player.get_world().get_name();
-    if carrier_world != player.get_world().get_name() {
+    let carrier_world = crate::worlds::key_of(&carrier_player.get_world());
+    if carrier_world != crate::worlds::key_of(&player.get_world()) {
         let p = carrier_player.get_position();
         policy::teleport(
             server,

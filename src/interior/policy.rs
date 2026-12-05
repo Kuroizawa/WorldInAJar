@@ -27,7 +27,7 @@ pub fn teleport(
     yaw: f32,
     pitch: f32,
 ) -> bool {
-    let Some(target_world) = server.get_world_by_name(world_name) else {
+    let Some(target_world) = crate::worlds::by_key(server, world_name) else {
         return false;
     };
 

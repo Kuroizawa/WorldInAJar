@@ -99,6 +99,7 @@ fn uuid_of(id: i32) -> Uuid {
     Uuid { high, low }
 }
 
+// UPSTREAM E6: no per-player entity visibility: client-only packets (missing)
 /// The *Add Entity* + *Set Entity Data* packets of entity `id` (used by the send phase and the
 /// `preview_wire_golden` selftest).
 #[must_use]
@@ -124,6 +125,7 @@ pub fn spawn_packets(id: i32, data: &EntityData, variant: u8) -> [ClientboundPac
     ]
 }
 
+// UPSTREAM P2: entity metadata as hand-written bytes (missing)
 /// The *Set Entity Data* packet of an in-place update.
 #[must_use]
 pub fn meta_packet(id: i32, data: &EntityData, variant: u8) -> ClientboundPacket {
@@ -137,6 +139,7 @@ pub fn meta_packet(id: i32, data: &EntityData, variant: u8) -> ClientboundPacket
     })
 }
 
+// UPSTREAM P1: teleport/attributes/equipment packets are dropped by the host (v0.2 send-raw-packet)
 fn send(java: &JavaPlayer, packet: &ClientboundPacket) {
     java.send_packet(packet);
 }
@@ -162,6 +165,7 @@ pub fn flush_all(server: &Server) {
     send_pass(server, u32::MAX);
 }
 
+// UPSTREAM P3: packet sends are non-blocking, >64 MB pending disconnects: per-tick packet budget
 /// Sends at most `packets` queued packets (see [`tick_send`]).
 fn send_pass(server: &Server, packets: u32) {
     if !state::with_preview(|p| p.layer.has_queued()).unwrap_or(false) {

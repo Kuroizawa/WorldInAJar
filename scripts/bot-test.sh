@@ -15,6 +15,8 @@
 #     `# file: <name>=<path>` header lines copy a fixture (path relative to the scenario's
 #     directory) to plugins/data/WorldInAJar/<name> before the server starts (e.g. a pre-seeded
 #     jars.json; the fixtures of plan 12 name the default bot, BOT_NAME=WiajBot).
+#     `# plugins: path/to/extra.wasm` header lines (or $BOT_PLUGINS) copy additional plugins next to
+#     ours (`# plugins: gourdperms` builds GourdPerms from .reference/gourd-perms).
 #   env: BOT_PORT (default 25600), BOT_NAME (default WiajBot), BOT_RUST_LOG (server log filter,
 #        default "info,pumpkin_wasm_host_common=debug" so the plugin's debug lines are visible)
 #
@@ -45,7 +47,7 @@ for a in "$@"; do
   case "$a" in
     --no-build) build=0 ;;
     -v) verbose=(-v) ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
     *) scenarios+=("$a") ;;
   esac
 done
@@ -81,18 +83,38 @@ stop_server() {
 port_busy() { ss -Hltn "sport = :$1" 2>/dev/null | grep -q .; }
 
 # ---------------------------------------------------------------- build
+# A failing build is fatal and loud: the whole cargo output goes to target/bot-*-build.log, its
+# tail is printed and the script exits with status 2 (nothing is run against a stale binary).
+build_or_die() {  # build_or_die <label> <log> <command...>
+  local label="$1" log="$2"; shift 2
+  if ! "$@" > "$log" 2>&1; then
+    echo "BUILD FAILED: $label (full log: ${log#"$ROOT"/})"
+    grep -v -e 'future version of Rust' -e 'future-incompat' "$log" | tail -40
+    exit 2
+  fi
+  echo "   $label: ok ($(grep -E '^warning: `' "$log" | tail -1 | sed 's/^warning: //' || true))"
+}
 if [ "$build" = 1 ]; then
   echo "== building plugin from the working tree (private copy: target/bot-src)"
-  mkdir -p "$SRC_COPY"
+  mkdir -p "$SRC_COPY" "$PLUGIN_TARGET" "$BOT_TARGET"
+  # Sync by content, without preserving modification times: a changed file gets a fresh mtime
+  # (cargo's fingerprint sees it as newer than the last build, also after a revert to an older
+  # file), an unchanged file keeps its old one (no needless rebuild).
   # (files deleted in the working tree but still tracked are skipped: rsync would fail on them)
   ( cd "$ROOT" && git ls-files -co --exclude-standard -z \
-      | grep -zv -e '^playtest/' -e '^run/' -e '^tools/' -e '^target/' \
+      | grep -zv -e '^playtest/' -e '^run/' -e '^tools/' -e '^target/' -e '^release/' \
       | while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done \
-      | rsync -a --delete --from0 --files-from=- ./ "$SRC_COPY/" )
-  ( cd "$SRC_COPY" && CARGO_TARGET_DIR="$PLUGIN_TARGET" cargo build --release 2>&1 | tail -3 )
+      | rsync -rlc --delete --from0 --files-from=- ./ "$SRC_COPY/" ) \
+    || { echo "BUILD FAILED: could not copy the working tree to target/bot-src"; exit 2; }
+  rm -f "$WASM"
+  build_or_die "plugin" "$ROOT/target/bot-plugin-build.log" \
+    bash -c "cd '$SRC_COPY' && CARGO_TARGET_DIR='$PLUGIN_TARGET' cargo build --release"
+  [ -f "$WASM" ] || { echo "BUILD FAILED: cargo succeeded but produced no $WASM"; exit 2; }
   echo "== building wiaj-bot"
-  ( cd "$ROOT/tools/wiaj-bot" && CARGO_TARGET_DIR="$BOT_TARGET" \
-      cargo build --release --target "$HOST_TRIPLE" 2>&1 | grep -v -e 'future version of Rust' -e 'future-incompat' | tail -3 )
+  rm -f "$BOT_BIN"
+  build_or_die "wiaj-bot" "$ROOT/target/bot-bot-build.log" \
+    bash -c "cd '$ROOT/tools/wiaj-bot' && CARGO_TARGET_DIR='$BOT_TARGET' cargo build --release --target '$HOST_TRIPLE'"
+  [ -x "$BOT_BIN" ] || { echo "BUILD FAILED: cargo succeeded but produced no $BOT_BIN"; exit 2; }
 fi
 [ -f "$WASM" ] || { echo "no plugin wasm at $WASM (run without --no-build)"; exit 2; }
 [ -x "$BOT_BIN" ] || { echo "no bot binary at $BOT_BIN (run without --no-build)"; exit 2; }
@@ -127,11 +149,49 @@ write_scenario_files() {
   done
 }
 
+# `# plugins: <path.wasm>[ <path.wasm>...]` header (or $BOT_PLUGINS, space separated): extra plugin
+# files copied next to ours before the server starts. A relative path is relative to the
+# repository root; a missing file is a loud failure. The word `gourdperms` stands for the
+# GourdPerms plugin built from .reference/gourd-perms (see build_gourdperms).
+GOURD_TARGET="$ROOT/target/gourd-perms"
+GOURD_WASM="$GOURD_TARGET/build/wasm32-wasip2/release/GourdPerms.wasm"
+
+# Builds GourdPerms from a copy of .reference/gourd-perms (that directory is never written to)
+# into target/gourd-perms/ (own Cargo project, own target dir) unless the wasm is up to date.
+build_gourdperms() {
+  local src="$ROOT/.reference/gourd-perms"
+  [ -f "$src/Cargo.toml" ] || { echo "GourdPerms sources missing: $src"; exit 2; }
+  if [ -f "$GOURD_WASM" ] && [ -z "$(find "$src/src" "$src/Cargo.toml" "$src/Cargo.lock" -newer "$GOURD_WASM" -print -quit)" ]; then
+    return 0
+  fi
+  echo "== building GourdPerms (target/gourd-perms)"
+  rm -rf "$GOURD_TARGET/src-copy"; mkdir -p "$GOURD_TARGET/src-copy"
+  cp -r "$src/Cargo.toml" "$src/Cargo.lock" "$src/src" "$GOURD_TARGET/src-copy/"
+  # (the copy lives below this repository: an empty [workspace] keeps cargo from adopting it)
+  printf '\n[workspace]\n' >> "$GOURD_TARGET/src-copy/Cargo.toml"
+  build_or_die "GourdPerms" "$GOURD_TARGET/build.log" \
+    bash -c "cd '$GOURD_TARGET/src-copy' && CARGO_TARGET_DIR='$GOURD_TARGET/build' cargo build --release --target wasm32-wasip2"
+  [ -f "$GOURD_WASM" ] || { echo "BUILD FAILED: no $GOURD_WASM"; exit 2; }
+}
+
+copy_scenario_plugins() {
+  local scn="$1" list p
+  list="$({ grep -E '^#[[:space:]]*plugins:' "$scn" || true; } | sed -E 's/^#[[:space:]]*plugins:[[:space:]]*//') ${BOT_PLUGINS:-}"
+  for p in $list; do
+    if [ "$p" = gourdperms ]; then build_gourdperms; p="$GOURD_WASM"; fi
+    case "$p" in /*) ;; *) p="$ROOT/$p" ;; esac
+    [ -f "$p" ] || { echo "scenario plugin not found: $p"; exit 2; }
+    cp "$p" "$OUT/plugins/$(basename "$p")"
+    echo "   scenario plugin -> plugins/$(basename "$p")"
+  done
+}
+
 prepare_server() {
   rm -rf "$OUT/world" "$OUT/plugins" "$OUT/data" "$OUT/logs" "$OUT/server.log" "$OUT/console"
   mkdir -p "$OUT/plugins" "$RESULTS"
   if ! cmp -s "$ROOT/run/pumpkin" "$OUT/pumpkin" 2>/dev/null; then cp "$ROOT/run/pumpkin" "$OUT/pumpkin"; fi
   cp "$WASM" "$OUT/plugins/world_in_a_jar.wasm"
+  copy_scenario_plugins "$1"
   write_scenario_config "$1"
   write_scenario_files "$1"
   # Section-aware rewrite of run/pumpkin.toml.
@@ -213,9 +273,11 @@ for scn in "${scenarios[@]}"; do
   # Plugin errors are failures even when every assertion passed.
   # (The host warnings "Failed to send packet batch / flush packets ... Writing packet failed:
   # Broken pipe (os error 32)" are expected when a scenario quits right after a join; they are
-  # not a plugin problem.)
+  # not a plugin problem. GourdPerms logs "No such file or directory" once on its very first
+  # start, when it reads a config.toml it has not written yet: its own message, filtered too.)
   if grep -E -i 'panicked|wasm trap|wasm backtrace|store failed| ERROR ' "$OUT/server.log" \
-      | grep -v 'Writing packet failed: Broken pipe' > "$RESULTS/$base.errors" \
+      | grep -v 'Writing packet failed: Broken pipe' \
+      | grep -v 'No such file or directory.*plugin.target=GourdPerms::config' > "$RESULTS/$base.errors" \
       && [ -s "$RESULTS/$base.errors" ]; then
     echo "FAIL server log has errors (target/bot-server/results/$base.errors):"
     cut -c1-240 "$RESULTS/$base.errors" | head -10

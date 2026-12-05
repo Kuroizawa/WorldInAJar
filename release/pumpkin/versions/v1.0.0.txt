@@ -1,0 +1,21 @@
+# World In A Jar 1.0.0
+
+First release for Pumpkin MC: the Paper plugin World In A Jar 1.2.1, ported to a Rust/WebAssembly
+plugin.
+
+## Highlights
+
+- Everything of the Paper plugin: persistent jars, enter/exit by portal, combine and detach,
+  live two-way previews, carried jars, spectating, `/jar back` recall, isolation.
+- Jars in the overworld, the nether and the end.
+- Permission nodes `WorldInAJar:<node>`; works with and without GourdPerms.
+- Corrupt data files are quarantined instead of overwritten.
+- Measured tick cost: well below 1 ms per tick on average with several jars and two players
+  (see docs/PERFORMANCE.md in the source repository).
+
+## Requirements
+
+- Pumpkin MC built from commit baf84cb or newer (master / nightly)
+- Minecraft Java Edition 26.3
+
+Planned: Distant Horizons integration with a DH support plugin.

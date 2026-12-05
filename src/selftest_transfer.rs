@@ -72,7 +72,7 @@ fn first_world_name(server: &Server) -> Result<String, String> {
         .get_all_worlds()
         .into_iter()
         .next()
-        .map(|w| w.get_name())
+        .map(|w| crate::worlds::key_of(&w))
         .ok_or_else(|| "the server has no world".to_owned())
 }
 
@@ -82,7 +82,7 @@ pub fn check_transfer_geometry() -> Result<(), String> {
     let layout = world::active_layout();
     let single = JarAssembly::single();
     for door in Face::HORIZONTAL {
-        let rec = record(JarId::from_u128(ID_WALK), CELL_WALK, Some(door), &single, true, "world")?;
+        let rec = record(JarId::from_u128(ID_WALK), CELL_WALK, Some(door), &single, true, "world|minecraft:overworld")?;
         let cell = CellLayout::cell(rec.cell(), layout.stride, layout.gap, layout.base_y);
         let d = InteriorDoor {
             door,
@@ -121,7 +121,7 @@ pub fn check_portal_spatial_index() -> Result<(), String> {
         let id = JarId::from_u128(0x5e1f_0000 + i);
         let x = i32::try_from(i).map_err(|e| e.to_string())? * 13 - 40;
         let asm = if i % 3 == 0 { &wide } else { &JarAssembly::single() };
-        let world = if i % 2 == 0 { "world" } else { "other" };
+        let world = if i % 2 == 0 { "world|minecraft:overworld" } else { "other" };
         repo.create(id, None, world, x, 64, x / 2, Face::from_yaw(i as f32 * 90.0), SCALE, asm)
             .map_err(|e| e.to_string())?;
         ids.push(id);
@@ -142,7 +142,7 @@ pub fn check_portal_spatial_index() -> Result<(), String> {
                 repo.remove(*id);
             }
             _ => {
-                repo.put(rec.moved_to("world", 500, 70, 500, Some(Face::East)).map_err(|e| e.to_string())?);
+                repo.put(rec.moved_to("world|minecraft:overworld", 500, 70, 500, Some(Face::East)).map_err(|e| e.to_string())?);
             }
         }
         if !repo.portal_index_is_consistent() {
@@ -163,7 +163,7 @@ pub fn check_portal_spatial_index() -> Result<(), String> {
 pub fn check_carrier_index_roundtrip() -> Result<(), String> {
     let mut repo = JarRepository::empty();
     let id = JarId::from_u128(0x5e1f_1000);
-    repo.create(id, None, "world", 0, 64, 0, Face::North, SCALE, &JarAssembly::single())
+    repo.create(id, None, "world|minecraft:overworld", 0, 64, 0, Face::North, SCALE, &JarAssembly::single())
         .map_err(|e| e.to_string())?;
     let p = PlayerId::from_u128(PLAYER_A);
     if !repo.record_sighting(id, Holder::Player(p), 100) {
@@ -172,7 +172,7 @@ pub fn check_carrier_index_roundtrip() -> Result<(), String> {
     if repo.record_sighting(id, Holder::Unknown, 150) {
         return Err("Unknown replaced a young concrete holder".to_owned());
     }
-    if !repo.record_sighting(id, Holder::Container { world: "world".into(), pos: [1, 2, 3] }, 160) {
+    if !repo.record_sighting(id, Holder::Container { world: "world|minecraft:overworld".into(), pos: [1, 2, 3] }, 160) {
         return Err("newer concrete sighting rejected".to_owned());
     }
     if repo.record_sighting(id, Holder::Player(p), 120) {
@@ -180,7 +180,7 @@ pub fn check_carrier_index_roundtrip() -> Result<(), String> {
     }
     let reloaded = JarRepository::from_json(&repo.to_json()).map_err(|e| e.to_string())?.repo;
     match reloaded.sighting(id).map(|s| s.holder.clone()) {
-        Some(Holder::Container { world, pos }) if world == "world" && pos == [1, 2, 3] => Ok(()),
+        Some(Holder::Container { world, pos }) if world == "world|minecraft:overworld" && pos == [1, 2, 3] => Ok(()),
         other => Err(format!("sighting did not survive the roundtrip: {other:?}")),
     }
 }
@@ -295,8 +295,8 @@ pub(crate) fn snapshot(id: PlayerId, world: &str, pos: [f64; 3]) -> PlayerSnapsh
 pub fn check_walkthrough_idle(server: &Server) -> Result<(), String> {
     let now = state::current_tick();
     let far = [
-        snapshot(PlayerId::from_u128(PLAYER_A), "world", [5_000_000.5, 70.0, 5_000_000.5]),
-        snapshot(PlayerId::from_u128(PLAYER_B), "world", [-5_000_000.5, 70.0, 12.5]),
+        snapshot(PlayerId::from_u128(PLAYER_A), "world|minecraft:overworld", [5_000_000.5, 70.0, 5_000_000.5]),
+        snapshot(PlayerId::from_u128(PLAYER_B), "world|minecraft:overworld", [-5_000_000.5, 70.0, 12.5]),
     ];
     let a = players::run_phase(server, &far, now);
     if a.host_calls != 0 || a.candidates != 0 || a.transfers != 0 {
@@ -308,7 +308,7 @@ pub fn check_walkthrough_idle(server: &Server) -> Result<(), String> {
     let layout = world::active_layout();
     let walker = PlayerId::from_u128(PLAYER_WALK);
     let jar = JarId::from_u128(ID_WALK);
-    let rec = record(jar, CELL_WALK, Some(Face::North), &JarAssembly::single(), false, "world")?;
+    let rec = record(jar, CELL_WALK, Some(Face::North), &JarAssembly::single(), false, "world|minecraft:overworld")?;
     let geo = CellGeo::from_record_with_layout(&rec, layout.stride, layout.gap, layout.base_y);
     state::with_repo(|r| r.put(rec.clone()));
     state::with_sessions(|s| {
@@ -366,9 +366,9 @@ fn attach_record(op: u64, new_cell_in_repo: bool) -> Result<(PendingOpRecord, Ja
     let wide = JarAssembly::cuboid(2, 1, 1).map_err(|e| e.to_string())?;
     let tid = JarId::from_u128(ID_TARGET);
     let sid = JarId::from_u128(ID_SOURCE);
-    let target = record(tid, CELL_OLD_TARGET, Some(Face::North), &single, false, "world")?;
-    let source = record(sid, CELL_OLD_SOURCE, None, &single, false, "world")?;
-    let combined = record(tid, if new_cell_in_repo { CELL_NEW } else { CELL_NEW - 100 }, Some(Face::North), &wide, false, "world")?;
+    let target = record(tid, CELL_OLD_TARGET, Some(Face::North), &single, false, "world|minecraft:overworld")?;
+    let source = record(sid, CELL_OLD_SOURCE, None, &single, false, "world|minecraft:overworld")?;
+    let combined = record(tid, if new_cell_in_repo { CELL_NEW } else { CELL_NEW - 100 }, Some(Face::North), &wide, false, "world|minecraft:overworld")?;
     Ok((
         PendingOpRecord {
             op,
@@ -399,7 +399,7 @@ pub fn check_pending_op_discard(server: &Server) -> Result<(), String> {
     // `combined` is NOT in the global repository: the operation never took effect.
     if let OpData::Attach { combined, .. } = &mut rec.data {
         let id = JarId::from_u128(ID_DISCARD);
-        *combined = record(id, CELL_NEW - 100, Some(Face::North), &JarAssembly::single(), false, "world")?;
+        *combined = record(id, CELL_NEW - 100, Some(Face::North), &JarAssembly::single(), false, "world|minecraft:overworld")?;
     }
     let before = state::with_combine(|c| c.journal.len()).unwrap_or(0);
     state::with_combine(|c| c.journal.add(rec.clone()));

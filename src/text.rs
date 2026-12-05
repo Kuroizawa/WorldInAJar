@@ -54,6 +54,8 @@ pub mod msg {
     // Plan 03 additions
     pub const JAR_WORLD_NOT_READY: &str = "§cThe jar world is not ready yet. Please wait.";
     pub const JAR_NO_LONGER_EXISTS: &str = "§cThe jar you were in no longer exists.";
+    /// The restore of a persisted session gave up (port-only, plan 13 D5).
+    pub const RESTORE_FAILED: &str = "§cYour jar could not be loaded. You were moved to a safe location.";
     pub const ADMIN_INFO_OCCUPANTS_PREFIX: &str = "§7Occupants: §e";
 
     // Plan 05 additions (spec03 §A.36 verbatim)
@@ -179,6 +181,7 @@ pub mod msg {
         SELFTEST_STARTED,
         JAR_WORLD_NOT_READY,
         JAR_NO_LONGER_EXISTS,
+        RESTORE_FAILED,
         ADMIN_INFO_OCCUPANTS_PREFIX,
         INVALID_ASSEMBLY,
         JAR_STILL_BEING_CHANGED,

@@ -27,11 +27,23 @@ pub struct Session {
     pub pending_until: Option<u64>,
 }
 
+/// Where a player is put when the jar they were inside cannot take them back (the jar record is
+/// gone, or the restore gave up): the jar's last anchor in the real world.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fallback {
+    /// World key of the outside world (see `world_key`).
+    pub world: String,
+    /// Position `[x, y, z]` in that world.
+    pub pos: [f64; 3],
+}
+
 /// In-memory map of player sessions with an automatically maintained reverse index `jar -> players`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sessions {
     by_player: HashMap<PlayerId, Session>,
     by_jar: HashMap<JarId, Vec<PlayerId>>,
+    /// Last real-world anchor of the jar a player is inside (persisted with the session).
+    fallbacks: HashMap<PlayerId, Fallback>,
     /// Players whose session was loaded from disk or kept at quit and whose join has not been
     /// handled yet. Runtime-only. Pumpkin adds a joining player to the world *before* it fires
     /// `PlayerJoinEvent`, so a poll that runs in between sees the player in the default world
@@ -101,6 +113,9 @@ impl Sessions {
             let (player, session) = parse_session_entry(entry)
                 .map_err(|reason| CoreError::Parse(format!("Invalid session #{idx}: {reason}")))?;
             table.insert(player, session);
+            if let Some(fb) = parse_fallback(entry) {
+                table.fallbacks.insert(player, fb);
+            }
         }
         // Nobody is online while the file is being loaded: every loaded session belongs to a
         // player whose join has not been handled yet.
@@ -125,7 +140,7 @@ impl Sessions {
 
         let serialized: Vec<Value> = entries
             .into_iter()
-            .map(|(player_str, _, session)| session_to_json(player_str, session))
+            .map(|(player_str, player, session)| session_to_json(player_str, session, self.fallbacks.get(&player)))
             .collect();
 
         let mut root = Map::new();
@@ -232,6 +247,22 @@ impl Sessions {
         }
     }
 
+    /// Remembers the real-world anchor to move `player` to when their jar cannot take them back.
+    /// Only a player with a session has one; a change is persisted with the next write.
+    pub fn set_fallback(&mut self, player: PlayerId, fallback: Fallback) {
+        if !self.by_player.contains_key(&player) || self.fallbacks.get(&player) == Some(&fallback) {
+            return;
+        }
+        self.fallbacks.insert(player, fallback);
+        self.pose_dirty = true;
+    }
+
+    /// The stored fallback of `player`.
+    #[must_use]
+    pub fn fallback(&self, player: PlayerId) -> Option<&Fallback> {
+        self.fallbacks.get(&player)
+    }
+
     /// Updates a player's saved position/look in place without altering their jar, if a session
     /// exists. Marks `pose_dirty` only when the coordinates/orientation actually changed.
     pub fn update_pose(&mut self, player: PlayerId, pos: [f64; 3], yaw: f32, pitch: f32) -> bool {
@@ -307,6 +338,7 @@ impl Sessions {
     /// Removes a player's session, updating the reverse index and marking `dirty` if present.
     pub fn remove(&mut self, player: PlayerId) -> Option<Session> {
         let removed = self.by_player.remove(&player)?;
+        self.fallbacks.remove(&player);
         self.offline.remove(&player);
         self.remove_from_jar_index(removed.jar, player);
         self.dirty = true;
@@ -321,6 +353,7 @@ impl Sessions {
         let mut removed = Vec::with_capacity(players.len());
         for player in players {
             self.offline.remove(&player);
+            self.fallbacks.remove(&player);
             if let Some(session) = self.by_player.remove(&player) {
                 removed.push((player, session));
             }
@@ -415,7 +448,22 @@ fn parse_session_entry(value: &Value) -> Result<(PlayerId, Session), String> {
     ))
 }
 
-fn session_to_json(player_str: String, session: &Session) -> Value {
+/// Reads the optional `fallback` of a session entry; an invalid one is ignored (it is a hint).
+fn parse_fallback(entry: &Value) -> Option<Fallback> {
+    let fb = entry.get("fallback")?.as_object()?;
+    let world = crate::world_key::canonical(fb.get("world")?.as_str()?);
+    let arr = fb.get("pos")?.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    let mut pos = [0.0f64; 3];
+    for (slot, e) in pos.iter_mut().zip(arr) {
+        *slot = e.as_f64().filter(|n| n.is_finite())?;
+    }
+    Some(Fallback { world, pos })
+}
+
+fn session_to_json(player_str: String, session: &Session, fallback: Option<&Fallback>) -> Value {
     let mut obj = Map::new();
     obj.insert("player".to_owned(), Value::String(player_str));
     obj.insert("jar".to_owned(), Value::String(session.jar.to_string()));
@@ -429,6 +477,12 @@ fn session_to_json(player_str: String, session: &Session) -> Value {
     );
     obj.insert("yaw".to_owned(), Value::from(f64::from(session.yaw)));
     obj.insert("pitch".to_owned(), Value::from(f64::from(session.pitch)));
+    if let Some(fb) = fallback {
+        let mut f = Map::new();
+        f.insert("world".to_owned(), Value::String(fb.world.clone()));
+        f.insert("pos".to_owned(), Value::Array(fb.pos.iter().map(|&n| Value::from(n)).collect()));
+        obj.insert("fallback".to_owned(), Value::Object(f));
+    }
     Value::Object(obj)
 }
 
@@ -444,6 +498,47 @@ mod tests {
             pitch: -15.5,
             pending_until: Some(120),
         }
+    }
+
+    #[test]
+    fn fallback_is_persisted_with_the_session_and_dropped_with_it() {
+        let mut s = Sessions::new();
+        let p = PlayerId::from_u128(1);
+        let fb = Fallback { world: "world|minecraft:the_nether".to_owned(), pos: [1.5, 64.2, -9.5] };
+        s.set_fallback(p, fb.clone());
+        assert!(s.fallback(p).is_none(), "no session, no fallback");
+        s.insert(p, session(7, 1.0, 2.0, 3.0));
+        s.set_fallback(p, fb.clone());
+        assert!(s.is_pose_dirty());
+        let back = Sessions::from_json(&s.to_json()).unwrap();
+        assert_eq!(back.fallback(p), Some(&fb));
+        assert_eq!(back.to_json(), s.to_json());
+        // an unchanged value does not dirty the table again
+        let _ = s.take_dirty_forced();
+        s.set_fallback(p, fb);
+        assert!(!s.is_pose_dirty());
+        s.remove(p);
+        assert!(s.fallback(p).is_none());
+    }
+
+    #[test]
+    fn legacy_and_invalid_fallbacks_are_read_leniently() {
+        let p = PlayerId::from_u128(2);
+        let text = format!(
+            r#"{{"version":1,"sessions":[
+              {{"player":"{p}","jar":"{j}","pos":[1,2,3],"yaw":0,"pitch":0,"fallback":{{"world":"world","pos":[5,6,7]}}}},
+              {{"player":"{q}","jar":"{j}","pos":[1,2,3],"yaw":0,"pitch":0,"fallback":{{"world":"w","pos":[5,6]}}}},
+              {{"player":"{r}","jar":"{j}","pos":[1,2,3],"yaw":0,"pitch":0}}]}}"#,
+            j = JarId::from_u128(9),
+            q = PlayerId::from_u128(3),
+            r = PlayerId::from_u128(4),
+        );
+        let s = Sessions::from_json(&text).unwrap();
+        assert_eq!(s.len(), 3);
+        // a bare shared name is the overworld; a broken fallback is only dropped
+        assert_eq!(s.fallback(p).map(|f| f.world.as_str()), Some("world|minecraft:overworld"));
+        assert!(s.fallback(PlayerId::from_u128(3)).is_none());
+        assert!(s.fallback(PlayerId::from_u128(4)).is_none());
     }
 
     #[test]

@@ -1,0 +1,139 @@
+# Plan 13 F: one player next to 10 placed jars, three of them with builds (the exterior preview
+# draws miniatures for all), standing and walking along the row, 20 s windows.
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-12 ~-1 ~-12 ~12 ~-1 ~12 minecraft:stone
+wait 5t
+cmd fill ~-12 ~ ~-12 ~12 ~5 ~12 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_chat "Created a blank World Jar."
+hotbar 0
+move ~-9.5 ~ ~0.5
+wait 3t
+use_on ~-9 ~-1 ~-2 up
+expect_chat "Jar placed."
+cmd jar create
+expect_chat "Created a blank World Jar."
+hotbar 0
+move ~-7.5 ~ ~0.5
+wait 3t
+use_on ~-7 ~-1 ~-2 up
+expect_chat "Jar placed."
+cmd jar create
+expect_chat "Created a blank World Jar."
+hotbar 0
+move ~-5.5 ~ ~0.5
+wait 3t
+use_on ~-5 ~-1 ~-2 up
+expect_chat "Jar placed."
+cmd jar create
+expect_chat "Created a blank World Jar."
+hotbar 0
+move ~-3.5 ~ ~0.5
+wait 3t
+use_on ~-3 ~-1 ~-2 up
+expect_chat "Jar placed."
+cmd jar create
+expect_chat "Created a blank World Jar."
+hotbar 0
+move ~-1.5 ~ ~0.5
+wait 3t
+use_on ~-1 ~-1 ~-2 up
+expect_chat "Jar placed."
+cmd jar create
+expect_chat "Created a blank World Jar."
+hotbar 0
+move ~1.5 ~ ~0.5
+wait 3t
+use_on ~1 ~-1 ~-2 up
+expect_chat "Jar placed."
+cmd jar create
+expect_chat "Created a blank World Jar."
+hotbar 0
+move ~3.5 ~ ~0.5
+wait 3t
+use_on ~3 ~-1 ~-2 up
+expect_chat "Jar placed."
+cmd jar create
+expect_chat "Created a blank World Jar."
+hotbar 0
+move ~5.5 ~ ~0.5
+wait 3t
+use_on ~5 ~-1 ~-2 up
+expect_chat "Jar placed."
+cmd jar create
+expect_chat "Created a blank World Jar."
+hotbar 0
+move ~7.5 ~ ~0.5
+wait 3t
+use_on ~7 ~-1 ~-2 up
+expect_chat "Jar placed."
+cmd jar create
+expect_chat "Created a blank World Jar."
+hotbar 0
+move ~9.5 ~ ~0.5
+wait 3t
+use_on ~9 ~-1 ~-2 up
+expect_chat "Jar placed."
+move ~-9.5 ~ ~0.5
+wait 5t
+use_on ~-9 ~ ~-2 south
+expect_world_change
+wait 20t
+cmd fill ~-4 ~ ~-4 ~4 ~4 ~4 minecraft:gold_block hollow
+wait 10t
+cmd fill ~-1 ~ ~-1 ~1 ~2 ~1 minecraft:glass
+wait 10t
+cmd jar exit
+expect_world_change
+wait 15t
+move ~1.5 ~ ~0.5
+wait 5t
+use_on ~1 ~ ~-2 south
+expect_world_change
+wait 20t
+cmd fill ~-4 ~ ~-4 ~4 ~4 ~4 minecraft:gold_block hollow
+wait 10t
+cmd fill ~-1 ~ ~-1 ~1 ~2 ~1 minecraft:glass
+wait 10t
+cmd jar exit
+expect_world_change
+wait 15t
+move ~9.5 ~ ~0.5
+wait 5t
+use_on ~9 ~ ~-2 south
+expect_world_change
+wait 20t
+cmd fill ~-4 ~ ~-4 ~4 ~4 ~4 minecraft:gold_block hollow
+wait 10t
+cmd fill ~-1 ~ ~-1 ~1 ~2 ~1 minecraft:glass
+wait 10t
+cmd jar exit
+expect_world_change
+wait 15t
+move ~0.5 ~ ~5.5
+wait 3s
+mark
+console jar selftest phases
+expect_log "phase_times"
+wait 20s
+mark
+console jar selftest phases
+expect_log "phase_times"
+expect_no_log "exceeds budget"
+walk ~8.5 ~ ~5.5 0.1
+walk ~-8.5 ~ ~5.5 0.1
+walk ~8.5 ~ ~5.5 0.1
+walk ~-8.5 ~ ~5.5 0.1
+mark
+console jar selftest phases
+expect_log "phase_times"
+expect_connected

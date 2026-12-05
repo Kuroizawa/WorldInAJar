@@ -78,6 +78,7 @@ pub fn visible_occupant_names(server: &Server, jar_id: JarId) -> Vec<String> {
     core_lore::visible_occupant_names(&snapshots)
 }
 
+// UPSTREAM G6: anvil rename detected by polling (missing)
 /// Refreshes occupant lore on all jar items carried in `player`'s inventory and ender chest
 /// (spec01 §14.2 `refreshPlayer`, called on player join).
 pub fn refresh_player(server: &Server, player: &Player) {
@@ -136,6 +137,7 @@ pub fn refresh_player(server: &Server, player: &Player) {
     }
 }
 
+// UPSTREAM I4: lore of ground items cannot be refreshed (v0.2 entity.set-item-stack)
 /// Tick phase: drains due occupant-lore refresh requests (≤ 1/jar/20 ticks) and scans at most 4
 /// online players per tick (Plan 05 G).
 ///

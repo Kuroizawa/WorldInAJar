@@ -247,7 +247,7 @@ fn holder_from_value(v: &Value) -> Option<Holder> {
         "player" => Some(Holder::Player(PlayerId::parse(obj.get("player")?.as_str()?)?)),
         "ender_chest" => Some(Holder::EnderChest(PlayerId::parse(obj.get("player")?.as_str()?)?)),
         "item" => {
-            let world = obj.get("world")?.as_str()?.to_owned();
+            let world = crate::world_key::canonical(obj.get("world")?.as_str()?);
             let arr = obj.get("pos")?.as_array()?;
             let mut pos = [0.0f64; 3];
             if arr.len() != 3 {
@@ -267,7 +267,7 @@ fn holder_from_value(v: &Value) -> Option<Holder> {
             Some(Holder::ItemEntity { world, pos, entity })
         }
         "container" => {
-            let world = obj.get("world")?.as_str()?.to_owned();
+            let world = crate::world_key::canonical(obj.get("world")?.as_str()?);
             let arr = obj.get("pos")?.as_array()?;
             if arr.len() != 3 {
                 return None;
@@ -425,5 +425,19 @@ mod tests {
         idx.record(jar(1), Holder::Unknown, 900);
         idx.rebase(0);
         assert_eq!(idx.get(jar(1)).map(|s| s.tick_epoch), Some(0));
+    }
+
+    #[test]
+    fn legacy_bare_world_of_a_holder_means_the_overworld() {
+        let v: Value = serde_json::from_str(
+            r#"[{"jar":"00000000-0000-0000-0000-000000000002","tick":0,"holder":{"kind":"container","world":"world","pos":[1,2,3]}}]"#,
+        )
+        .expect("json");
+        let (idx, bad) = CarrierIndex::from_value(&v);
+        assert_eq!(bad, 0);
+        match idx.get(jar(2)).map(|s| s.holder.clone()) {
+            Some(Holder::Container { world, .. }) => assert_eq!(world, "world|minecraft:overworld"),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

@@ -27,7 +27,7 @@ fn follow_recovery() -> Result<SpectatorRecovery, String> {
         6.75,
         40.0,
         -10.0,
-        "world",
+        "world|minecraft:overworld",
         0.5,
         65.0,
         0.5,
@@ -46,7 +46,7 @@ fn inspect_recovery() -> Result<SpectatorRecovery, String> {
         0.0,
         -90.5,
         12.25,
-        "world",
+        "world|minecraft:overworld",
         -3.5,
         70.0,
         101.25,
@@ -67,7 +67,7 @@ pub fn check_roundtrip() -> Result<(), String> {
         .map_err(|e| format!("read: {e}"))?
         .ok_or("the scratch file vanished")?;
     let _ = storage::remove_file(scratch);
-    let decoded = spectator_codec::decode(&text, "world").map_err(|e| e.to_string())?;
+    let decoded = spectator_codec::decode(&text, "world|minecraft:overworld").map_err(|e| e.to_string())?;
     if decoded.recoveries != map || !decoded.warnings.is_empty() {
         return Err(format!("round trip changed the recoveries: {:?}", decoded.warnings));
     }
@@ -104,7 +104,7 @@ fn real_file_roundtrip(
 ) -> Result<(), String> {
     storage::save_spectators().map_err(|e| format!("save: {e}"))?;
     state::with_spectators(|s| s.recoveries.clear());
-    storage::load_spectators("world");
+    storage::load_spectators("world|minecraft:overworld");
     let (g1, g2) = state::with_spectators(|s| (s.recoveries.get(&p1).cloned(), s.recoveries.get(&p2).cloned()))
         .ok_or("state is not initialized")?;
     if g1.as_ref() != Some(r1) || g2.as_ref() != Some(r2) {
@@ -135,7 +135,7 @@ pub fn check_hooks(server: &Server) -> Result<(), String> {
         .get_all_worlds()
         .into_iter()
         .next()
-        .map(|w| w.get_name())
+        .map(|w| crate::worlds::key_of(&w))
         .ok_or("the server has no world")?;
     let asm = JarAssembly::single();
     let source = crate::selftest_transfer::record(JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_0b01), 7001, None, &asm, false, &world)?;
@@ -151,7 +151,7 @@ pub fn check_hooks(server: &Server) -> Result<(), String> {
         3.5,
         10.0,
         20.0,
-        "world",
+        "world|minecraft:overworld",
         0.0,
         64.0,
         0.0,

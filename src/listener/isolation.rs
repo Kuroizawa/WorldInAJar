@@ -74,6 +74,7 @@ pub fn register_events(context: &Context) -> Result<(), String> {
     Ok(())
 }
 
+// UPSTREAM V8: set-respawn-location is dead; spawn-location event fires on respawn only (missing)
 /// Called once from `on_load`: remembers the entity ids of players that are already online.
 pub fn init(server: &Server) {
     for player in server.get_all_players() {
@@ -105,8 +106,8 @@ impl EventHandler<PlayerChangeWorldEvent> for GuardHandler {
             return event;
         }
         let interior_name = world::world_name();
-        let from_inside = event.previous_world.get_name() == interior_name;
-        let to_inside = event.new_world.get_name() == interior_name;
+        let from_inside = crate::worlds::key_of(&event.previous_world) == interior_name;
+        let to_inside = crate::worlds::key_of(&event.new_world) == interior_name;
         if !from_inside && !to_inside {
             return event;
         }
@@ -138,6 +139,7 @@ impl EventHandler<PlayerChangeWorldEvent> for GuardHandler {
     }
 }
 
+// UPSTREAM V7: teleport event: `to` not applied, no world: cancel + corrective teleport (missing)
 impl EventHandler<PlayerTeleportEvent> for GuardHandler {
     fn handle(&self, _server: Server, mut event: EventData<PlayerTeleportEvent>) -> EventData<PlayerTeleportEvent> {
         if event.cancelled || event.from_position == event.to_position {
@@ -152,7 +154,7 @@ impl EventHandler<PlayerTeleportEvent> for GuardHandler {
             return event;
         }
         // A same-world teleport: both endpoints are in the player's world.
-        if event.player.get_world().get_name() != world::world_name() {
+        if crate::worlds::key_of(&event.player.get_world()) != world::world_name() {
             return event;
         }
         let f = event.from_position;
@@ -408,7 +410,7 @@ pub fn run_respawn_inside_jar(server: &Server, pid: PlayerId, jar: Option<JarId>
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(pid)) else {
         return;
     };
-    let in_interior = player.get_world().get_name() == world::world_name();
+    let in_interior = crate::worlds::key_of(&player.get_world()) == world::world_name();
     let Some(jar_id) = jar else {
         // Respawns disabled (or the jar is gone): never keep a player in the shared void.
         if in_interior {
@@ -458,7 +460,7 @@ impl EventHandler<PlayerDeathEvent> for DeathHandler {
         let pid = pid_of(&event.player);
         // §A.17: the session id, else the jar containing the death position.
         let mut jar = interior::session_jar(pid);
-        if jar.is_none() && event.player.get_world().get_name() == world::world_name() {
+        if jar.is_none() && crate::worlds::key_of(&event.player.get_world()) == world::world_name() {
             let p = event.player.get_position();
             jar = service::jar_id_at([p.0, p.1, p.2]);
         }
@@ -615,7 +617,7 @@ pub fn bed_click(player: &Player, pos: [i32; 3]) -> Option<bool> {
     if !state::config().isolation.respawns {
         return None;
     }
-    if player.get_world().get_name() != world::world_name() {
+    if crate::worlds::key_of(&player.get_world()) != world::world_name() {
         return None;
     }
     let jar = service::jar_id_at_block(pos)?;

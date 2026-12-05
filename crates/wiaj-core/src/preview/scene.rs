@@ -106,7 +106,7 @@ pub fn build_surfaces(
         let cell = [c.x, c.y, c.z];
         for side in Side::ORDER {
             let n = side.step();
-            if assembly.contains(c.x + n[0], c.y + n[1], c.z + n[2]) {
+            if assembly.contains(c.x.saturating_add(n[0]), c.y.saturating_add(n[1]), c.z.saturating_add(n[2])) {
                 continue;
             }
             let is_door = door.is_some_and(|d| d.cell == cell && d.face == side.face());

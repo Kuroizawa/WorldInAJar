@@ -1,0 +1,17 @@
+# Plan 13 F: tick cost of an idle server with one connected player and no jars.
+# `jar selftest phases` prints the timing window since its previous call (average and maximum
+# microseconds of the whole plugin tick and of every phase, packets and counted host calls per
+# tick); the numbers are collected in docs/PERFORMANCE.md.
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+wait 3s
+mark
+console jar selftest phases
+expect_log "phase_times"
+wait 20s
+mark
+console jar selftest phases
+expect_log "phase_times"
+expect_no_log "exceeds budget"
+expect_connected

@@ -38,7 +38,7 @@ pub fn format_list_entry(record: &JarRecord) -> String {
     };
     out.push_str(&format!(
         " §7owner={owner} state={state} outside={}:{},{},{} cell={} scale={} size={}x{}x{} parts={} portal={portal}",
-        record.world(),
+        crate::world_key::display_name(record.world()),
         record.x(),
         record.y(),
         record.z(),

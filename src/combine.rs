@@ -340,7 +340,7 @@ fn relocate_occupants(server: &Server, op: &PendingOp) {
             }
             let player = server.get_player_by_uuid(state::uuid_from_player_id(player_id));
             let (pos, yaw, pitch) = match player.as_ref() {
-                Some(p) if p.get_world().get_name() == interior_world => {
+                Some(p) if crate::worlds::key_of(&p.get_world()) == interior_world => {
                     let pp = p.get_position();
                     ([pp.0, pp.1, pp.2], p.get_yaw(), p.get_pitch())
                 }

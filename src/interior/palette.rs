@@ -54,6 +54,7 @@ pub fn state_to_string(state_id: u16) -> Option<String> {
     resolved
 }
 
+// UPSTREAM C9: a wrong property key in resolve_block_state crashes the server: whitelist (missing)
 /// Safely resolves a block state string (`"minecraft:stone"` or
 /// `"minecraft:oak_stairs[facing=east,half=bottom]"`) to a runtime block state id, caching the
 /// result per server run.

@@ -11,6 +11,11 @@ scripts/bot-test.sh jar_portal            # one scenario (name or path of a .scn
 scripts/bot-test.sh --no-build -v jar_combine   # reuse the last build, echo the transcript live
 ```
 
+The script **fails loudly when a build fails** (exit status 2, `BUILD FAILED: <what>`, the tail of the
+cargo output and the full log in `target/bot-plugin-build.log` / `target/bot-bot-build.log`) and always
+rebuilds when a source changed: the working tree is synced to `target/bot-src` by content (`rsync -c`, no
+modification times), so cargo's fingerprint sees every edit, including a revert to an older file.
+
 Exit code 0 means every assertion passed **and** the server log has no `ERROR`, panic, wasm trap or
 `store failed` line. Output: one `PASS`/`FAIL` line per assertion, a `SUMMARY` per scenario, then
 the server-log check.
@@ -133,6 +138,7 @@ Assertions (all poll until they hold or the timeout, default in brackets, runs o
 | `expect_held <text> [3s]` / `expect_held_empty [3s]` | the selected hotbar slot |
 | `expect_gamemode <survival\|creative\|adventure\|spectator> [5s]` | the bot's game mode (login packet, respawn packet or a game-event "change game mode") is that mode; the failure lists every change seen |
 | `expect_camera <self\|other> [5s]` | the last `CSetCamera` of the server names another entity (`other`: a spectator locked onto someone) / the bot itself or nothing (`self`) |
+| `expect_dimension <minecraft:overworld\|minecraft:the_nether\|minecraft:the_end> [5s]` | the dimension type named by the last respawn / world-change packet (the interior world is an overworld-type world, so leaving a nether jar must show `the_nether`) (plan 13) |
 | `expect_world_change [5s]` / `expect_no_world_change [2s]` | a respawn/world-change packet arrived / did not arrive since the last one consumed |
 | `expect_near <pos> <radius> [5s]` / `expect_far <pos> <distance> [5s]` | distance of the bot's position |
 | `expect_item_entity <pos> [radius=4] [5s]` | a new item entity spawned within the radius |
@@ -157,6 +163,8 @@ Assertions (all poll until they hold or the timeout, default in brackets, runs o
 |---|---|
 | `# config: jar.last-holder-minutes=0.05` | the dotted key and TOML value are written to the throwaway server's `plugins/data/WorldInAJar/config.toml` (strings need their quotes: `# config: interior.world="x"`); every key not named keeps its default. One line per key. |
 | `# file: jars.json=fixtures/back_pages_jars.json` | copies a fixture (path relative to the scenario's directory) to `plugins/data/WorldInAJar/<name>` before the server starts, e.g. a pre-seeded repository. The fixtures of plan 12 name the default bot (`BOT_NAME=WiajBot`). |
+
+| `# plugins: gourdperms` / `# plugins: path/a.wasm path/b.wasm` | extra plugins copied next to ours (`$BOT_PLUGINS` does the same for every scenario). `gourdperms` builds GourdPerms from a copy of `.reference/gourd-perms` into `target/gourd-perms/` (own Cargo project, `[workspace]` appended to the copy, never inside `.reference/`) and reuses it while the sources are unchanged. A relative path is relative to the repository root; a missing file fails the run. (plan 13) |
 
 Example (from `tools/wiaj-bot/scenarios/jar_lifecycle.scn`):
 
@@ -214,6 +222,21 @@ get a jar id (`cmd jar admin info` then `capture_chat jar_id "Id: "`).
 | `spectate_follow` (+ `spectate_follow.bot2`) | plan 11, two bots: A carries a jar that B is inside; B right-clicks the interior door wall -> spectator at A (`CSetCamera` on another entity, re-sent every tick), sneak -> back inside; A drops the jar -> B returned at once; B quits while following and rejoins -> restored on join; `/jar exit` while following; A places the jar -> B returned inside the placed jar; A quits while carrying -> B returned; no sleeping stand-in is left behind (`expect_entities mannequin == 0`); the follower costs at most 4 host calls per tick (`jar selftest phases`) |
 | `jar_back` | plan 12, one bot, `# config: jar.last-holder-minutes=0.05`: `/jar back` before any jar is remembered; hold a jar -> the promotion log line after ~3 s (not before); the menu (name, three lore lines, a never-held jar is not listed); every click is cancelled (Ctrl-Q from the bottom inventory keeps the stack); recall of a placed jar (glass gone, item given, `Retrieved a world jar...`, menu refreshed with `Loose as an item`); recall again from the inventory state (`/clear` finds exactly one, epoch 2); Esc, then normal inventory clicks; a stale copy given with `/give` (custom data without the epoch) is deleted by the carrier scan; the console `jar selftest` with a player online (`recall_container_strip`) |
 | `jar_back_pages` | plan 12, one bot, `# file: jars.json=...` with 100 pre-seeded carried jars "Jar 001".."Jar 100": three pages, previous/next arrows and the `Page n of 3` indicator, clicks on the indicator / empty slots / the inventory do nothing, navigation back and forth, recall of a jar whose location is unknown (epoch 1, then 2: the item is replaced in place), `Your inventory is full.` for another jar with 2240 stones in the inventory while the held jar can still be recalled |
+
+### Plan 13 scenarios
+
+| Scenario | Covers |
+|---|---|
+| `jar_nether` | world identity: a jar in the nether and one in the overworld at the same coordinates are two jars (`/jar list` shows `outside=world:…` and `outside=world_nether:…`); `/jar admin info` says `placed at world_nether`; entering shows the overworld-type interior, `/jar exit` returns to the nether (`expect_dimension`) or the overworld; breaking the nether jar leaves the overworld jar placed |
+| `gourd_perms` | `# plugins: gourdperms`, a **non-op** bot: `/jar give`, `/jar list`, `/jar reload` denied (verbatim message) → `gp user <bot> permission set "WorldInAJar:give" true` → give works, list still denied → `"WorldInAJar:admin"` → list and reload work → `unset` → `"WorldInAJar:enter"` false blocks right-click entering (`You do not have permission to enter jars.`) → `unset` enters again. The node must be quoted for GourdPerms' quotable argument: in a scenario `"\"WorldInAJar:give\""` |
+| `session_restore_gone` | `# file: sessions.json=…`: a session of a jar that does not exist, with a stored fallback in the nether: on join the player is moved to the fallback with `The jar you were in no longer exists.`; no restore on the next join; the give-up path of a restore (`jar selftest restore_giveup`) moves the player to its fallback with `Your jar could not be loaded. You were moved to a safe location.` |
+| `session_restore_nofallback` | the same for an old session without a fallback: the player is moved to the world spawn |
+| `items_styled` | `jar selftest styled_item`: a stick named `§aStyled Name` with lore `§cStyled Lore`; the bot reports the style color of name and lore (`name_color=Named(Green) lore_color=Named(Red)`): styling survives on master (UPSTREAM I7); the jar item stays plain like Java |
+| `perf_idle`, `perf_jar_inside`, `perf_ten_jars`, `perf_two_bots` (+ `.bot2`), `perf_materialize` | the load cases of `docs/PERFORMANCE.md`: each prints `jar selftest phases` windows (`SELFTEST INFO phase_times / phase_max_us / counters`) and asserts `exceeds budget` never appears. Read the numbers from `target/bot-server/results/<scenario>.server.log` |
+
+New selftest hooks used by scenarios: `jar selftest phases` (now also `counters: ticks=… packets/tick=… host_calls/tick=…`),
+`restore_giveup`, `styled_item`. The bot's item description now ends with `name_color=` / `lore_color=` when a style
+color is present.
 
 ### Selftest commands for scenarios (cell materialization)
 
@@ -296,9 +319,10 @@ the drop). Both bots stand at the same spawn point, so `anchor` and relative coo
   stop where a real client would collide (0.3 blocks in front of a wall) — walking *into* a barrier
   wall gives suffocation damage and an unrealistically deep position. Falling after a teleport,
   landing positions and "the player falls through the floor" cannot be observed.
-- **No world identity.** The interior world and the overworld share the dimension type
+- **No world name.** The interior world and the overworld share the dimension type
   `minecraft:overworld`, and the bot cannot read the world name. World changes are counted from
-  respawn packets; *which* world the bot is in must be inferred from coordinates, from plugin
+  respawn packets; `expect_dimension` (plan 13) tells the nether and the end from the overworld,
+  but *which* overworld-type world the bot is in must be inferred from coordinates, from plugin
   replies (`/jar admin info`) or from what a click does. A `move` to overworld coordinates while the
   bot is (still) in the interior world "succeeds" without error.
 - **No chunk parsing.** Blocks are known only from block-update packets (changes after the chunk

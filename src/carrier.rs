@@ -135,7 +135,7 @@ pub fn on_drop_by_player(server: &Server, player: &Player, jar: JarId) {
         let p = player.get_position();
         [p.0, p.1, p.2]
     };
-    note_item_entity(jar, &player.get_world().get_name(), pos, None);
+    note_item_entity(jar, &crate::worlds::key_of(&player.get_world()), pos, None);
     crate::hooks::spectator::carrier_dropped(server, state::player_id_from_uuid(player.get_id()), jar);
 }
 
@@ -149,7 +149,7 @@ pub fn on_death(player: &Player) {
     }
     // Whatever they carried is on the ground now: their hold timers end (Java: not seen again).
     state::with_carrier(|c| c.holders.forget_player(pid));
-    let world = player.get_world().get_name();
+    let world = crate::worlds::key_of(&player.get_world());
     let p = player.get_position();
     for (jar, ender) in held {
         if !ender {
@@ -171,7 +171,7 @@ fn place_hint_jars(player: &Player, hint: &ScanHint, located: &HashSet<JarId>) {
         && let Some(hit) = player.ray_trace_block(CONTAINER_RAY_DISTANCE, false)
     {
         holder = Holder::Container {
-            world: player.get_world().get_name(),
+            world: crate::worlds::key_of(&player.get_world()),
             pos: [hit.pos.x, hit.pos.y, hit.pos.z],
         };
     }
@@ -192,6 +192,7 @@ struct ScanResult {
     ender_scanned: bool,
 }
 
+// UPSTREAM I11: count/contains match the item id only: own slot scans (v0.2 count-matching)
 /// Reads `player`'s inventory (slots `0..41`) and, when asked, the ender chest. Each stack that
 /// is a jar clears the doomed flag and feeds the anvil-rename sync.
 fn scan_player(player: &Player, include_ender: bool) -> ScanResult {
@@ -229,6 +230,7 @@ fn scan_player(player: &Player, include_ender: bool) -> ScanResult {
     out
 }
 
+// UPSTREAM K5: /data modify ... from entity broken, no execute store (missing)
 /// Anvil-rename adaptation (spec03 §A.22, plan 05 F2): a custom name on the item that differs
 /// from the stored one renames the jar. A default-named item never clears a stored name.
 fn sync_item_name(id: JarId, stack: &pumpkin_plugin_api::ItemStack) {
@@ -321,6 +323,7 @@ pub fn run_scan_job(server: &Server, pid: PlayerId, hint: &ScanHint) {
     }
 }
 
+// UPSTREAM G5: containers and item entities cannot be enumerated: sightings index (partial in v0.2)
 /// Tick phase: every 20 ticks scans the next 4 online players round-robin (inventory, offhand
 /// and armor; ender chest on every 5th visit).
 ///
@@ -414,7 +417,7 @@ pub fn player_of_entity(entity_id: i32) -> Option<PlayerId> {
 /// world is loaded, otherwise the first world's spawn.
 #[must_use]
 pub fn fallback_outside(server: &Server, jar: &JarRecord) -> Option<Anchor> {
-    if server.get_world_by_name(jar.world()).is_some() {
+    if crate::worlds::by_key(server, jar.world()).is_some() {
         let o = jar.outside_origin();
         return Some(Anchor {
             world: jar.world().to_owned(),
@@ -439,7 +442,7 @@ pub fn fallback_outside(server: &Server, jar: &JarRecord) -> Option<Anchor> {
 #[must_use]
 pub fn real_world_anchor(server: &Server, jar: &JarRecord) -> Option<Anchor> {
     if jar.placed() {
-        if server.get_world_by_name(jar.world()).is_some() {
+        if crate::worlds::by_key(server, jar.world()).is_some() {
             let a = CellGeo::real_world_anchor_placed(jar);
             return Some(Anchor {
                 world: jar.world().to_owned(),
@@ -467,7 +470,7 @@ pub fn find_carrier(server: &Server, jar: JarId) -> Option<Carrier> {
             let player = server.get_player_by_uuid(state::uuid_from_player_id(pid))?;
             let p = player.get_position();
             let location = Anchor {
-                world: player.get_world().get_name(),
+                world: crate::worlds::key_of(&player.get_world()),
                 pos: [p.0, p.1, p.2],
                 yaw: player.get_yaw(),
                 pitch: player.get_pitch(),
@@ -480,7 +483,7 @@ pub fn find_carrier(server: &Server, jar: JarId) -> Option<Carrier> {
             Some(Carrier { inventory, location })
         }
         Holder::ItemEntity { world, pos, entity } => {
-            let w = server.get_world_by_name(&world)?;
+            let w = crate::worlds::by_key(server, &world)?;
             let pos = entity
                 .and_then(|uuid| refresh_item_position(&w, pos, uuid))
                 .unwrap_or(pos);
@@ -495,7 +498,7 @@ pub fn find_carrier(server: &Server, jar: JarId) -> Option<Carrier> {
             })
         }
         Holder::Container { world, pos } => {
-            server.get_world_by_name(&world)?;
+            crate::worlds::by_key(server, &world)?;
             Some(Carrier {
                 location: Anchor {
                     world: world.clone(),

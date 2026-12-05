@@ -591,7 +591,7 @@ mod tests {
         let props = full_props(MobSpecific::Sheep { color: "red".into(), sheared: false });
         let mut q = Queue::new();
         let _ = q.push(
-            "world",
+            "world|minecraft:overworld",
             Action::SpawnEntity {
                 pos: [1.5, 64.0, -3.5],
                 yaw: 90.0,
@@ -601,7 +601,7 @@ mod tests {
         );
         let json = q.to_json().unwrap();
         let mut back = Queue::from_json(&json).unwrap();
-        let entries = back.take_chunk("world", 0, -1);
+        let entries = back.take_chunk("world|minecraft:overworld", 0, -1);
         assert_eq!(entries.len(), 1);
         match &entries[0].action {
             Action::SpawnEntity { entity, .. } => assert_eq!(decode(&entity.data), Some(props)),

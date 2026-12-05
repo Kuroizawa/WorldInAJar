@@ -50,6 +50,7 @@ pub fn register_events(context: &Context) -> Result<(), String> {
 
 struct JarInteractHandler;
 
+// UPSTREAM V1: interact event has no face/hand/item, 1-4 per click: ray trace + per-tick dedupe (missing)
 impl EventHandler<PlayerInteractEvent> for JarInteractHandler {
     fn handle(
         &self,
@@ -143,7 +144,7 @@ fn process_click(
     candidates: &[(JarId, String)],
     exit_jar: Option<JarRecord>,
 ) -> bool {
-    let world_name = player.get_world().get_name();
+    let world_name = crate::worlds::key_of(&player.get_world());
     let jar: Option<JarRecord> = candidates
         .iter()
         .find(|(_, world)| *world == world_name)

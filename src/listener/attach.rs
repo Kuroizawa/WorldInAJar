@@ -188,7 +188,7 @@ fn apply_attachment(input: &AttachInput<'_>) {
     }
 
     let world_name = target.world().to_owned();
-    let Some(world) = server.get_world_by_name(&world_name) else {
+    let Some(world) = crate::worlds::by_key(server, &world_name) else {
         release();
         return;
     };

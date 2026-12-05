@@ -2,6 +2,7 @@
 # location the plugin does not know (a pre-seeded jars.json: 100 carried jars named "Jar 001" ..
 # "Jar 100", all remembering the default bot as their last holder).
 # file: jars.json=fixtures/back_pages_jars.json
+# config: interior.cell-gap=24   # the fixture was written with the old default layout (gap 24); a different config.toml gap is a logged error
 
 wait 1s
 console op {bot}

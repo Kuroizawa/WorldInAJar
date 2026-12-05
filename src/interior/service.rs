@@ -13,7 +13,7 @@ use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::interior_geo::{CellGeo, DoorInfo};
 use wiaj_core::layout;
 use wiaj_core::record::JarRecord;
-use wiaj_core::sessions::{OutsideVerdict, Session};
+use wiaj_core::sessions::{Fallback, OutsideVerdict, Session, Sessions};
 
 use crate::interior::{content, policy, scanner, world};
 use crate::state;
@@ -55,6 +55,21 @@ pub fn enter(server: &Server, player: &Player, jar: &JarRecord) -> bool {
         return false;
     }
     enter_inner(server, player, jar)
+}
+
+/// The jar's last anchor in the real world: the spot in front of its door, or (a jar without a
+/// door) on top of its last placement. Where a player goes when the jar cannot take them back.
+fn fallback_of(jar: &JarRecord) -> Fallback {
+    let pos = match CellGeo::exit_location(jar) {
+        Some(exit) => [exit[0], exit[1], exit[2]],
+        None => [f64::from(jar.x()) + 0.5, f64::from(jar.y()) + 1.0, f64::from(jar.z()) + 0.5],
+    };
+    Fallback { world: jar.world().to_owned(), pos }
+}
+
+/// Records [`fallback_of`] for `player` (who must have a session for `jar`).
+fn note_fallback(sessions: &mut Sessions, player: PlayerId, jar: &JarRecord) {
+    sessions.set_fallback(player, fallback_of(jar));
 }
 
 /// Admin entry into `jar`, working without a portal and regardless of clogging (spec02 §3.9.2,
@@ -104,6 +119,7 @@ fn enter_inner(server: &Server, player: &Player, jar: &JarRecord) -> bool {
                 pending_until: Some(now.saturating_add(ENTRY_PENDING_TICKS)),
             },
         );
+        note_fallback(sessions, player_id, jar);
     });
 
     // Plan 10 B2: the outside view is read before the player leaves the outside chunks.
@@ -191,7 +207,7 @@ pub fn is_clogged(server: &Server, jar: &JarRecord) -> bool {
     let Some(door) = jar.door() else {
         return true;
     };
-    let Some(outside_world) = server.get_world_by_name(jar.world()) else {
+    let Some(outside_world) = crate::worlds::by_key(server, jar.world()) else {
         return true;
     };
 
@@ -243,7 +259,7 @@ pub fn is_clogged(server: &Server, jar: &JarRecord) -> bool {
 /// world and position (O(1) via `index_at` -> `repo.by_cell` -> `CellGeo::contains`).
 pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
     let interior_world = world::world_name();
-    let player_world = player.get_world().get_name();
+    let player_world = crate::worlds::key_of(&player.get_world());
     let player_id = state::player_id_from_uuid(player.get_id());
     let now = state::current_tick();
 
@@ -285,6 +301,7 @@ pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
                         pending_until: None,
                     },
                 );
+                note_fallback(sessions, player_id, &jar);
                 sessions.mark_online(player_id);
                 prev
             })
@@ -330,7 +347,7 @@ pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
 /// environment (Plan 03 C4–C5, Plan 04 D1/D5).
 pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
     let now = state::current_tick();
-    if now % SESSION_SYNC_INTERVAL_TICKS != 0 {
+    if !now.is_multiple_of(SESSION_SYNC_INTERVAL_TICKS) {
         return;
     }
 
@@ -384,6 +401,7 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                                 pending_until: None,
                             },
                         );
+                        note_fallback(sessions, snap.id, &jar);
                         sessions.mark_online(snap.id);
                         prev
                     })
@@ -579,12 +597,14 @@ fn apply_isolation_followups(
     }
 }
 
+// UPSTREAM W4: game rules/spawn are shared by all worlds: per-player weather/time (missing)
+// UPSTREAM W5: set_player_time overflow hazard: offset kept in 0..24000 (missing)
 /// Applies clear weather and the outside world's relative time of day to `player` (Plan 03 C5).
 pub fn apply_environment(server: &Server, player: &Player, outside_world_name: &str) {
     player.set_player_weather(PlayerWeather::Clear);
     let interior_name = world::world_name();
-    let outside = server.get_world_by_name(outside_world_name);
-    let interior = server.get_world_by_name(&interior_name);
+    let outside = crate::worlds::by_key(server, outside_world_name);
+    let interior = crate::worlds::by_key(server, &interior_name);
     if let (Some(out_w), Some(int_w)) = (outside, interior) {
         // Use a non-negative offset in 0..24000 so host `(world_time + offset)` never overflows u64.
         let out_day = out_w.get_time_of_day() % DAY_TICKS;
@@ -694,7 +714,7 @@ impl EventHandler<PlayerLeaveEvent> for InteriorLeaveHandler {
     ) -> pumpkin_plugin_api::events::EventData<PlayerLeaveEvent> {
         let player_id = state::player_id_from_uuid(event.player.get_id());
         let interior_world = world::world_name();
-        let current_world = event.player.get_world().get_name();
+        let current_world = crate::worlds::key_of(&event.player.get_world());
         // The session is kept for the rejoin restore (Plan 03 C7, replaces Java `interiors.forget`):
         // store the latest position when the player really stands inside a jar, then hold it for
         // the offline player so that no poll (not even the one that sees them re-added to the
@@ -703,7 +723,8 @@ impl EventHandler<PlayerLeaveEvent> for InteriorLeaveHandler {
         if current_world == interior_world {
             let pos = event.player.get_position();
             let pose = ([pos.0, pos.1, pos.2], event.player.get_yaw(), event.player.get_pitch());
-            let at = resolve_jar_at_position(pose.0).map(|r| r.id());
+            let at_rec = resolve_jar_at_position(pose.0);
+            let at = at_rec.as_ref().map(JarRecord::id);
             let relocating = crate::combine::is_relocating_position(pose.0);
             state::with_sessions(|sessions| {
                 let prev = sessions.get(player_id).map(|s| s.jar);
@@ -719,6 +740,9 @@ impl EventHandler<PlayerLeaveEvent> for InteriorLeaveHandler {
                                 pending_until: None,
                             },
                         );
+                        if let Some(rec) = &at_rec {
+                            note_fallback(sessions, player_id, rec);
+                        }
                         // The final pose is persisted promptly (offline player, restore data).
                         sessions.mark_dirty();
                         left_jars.push(prev);
@@ -765,6 +789,36 @@ impl EventHandler<PlayerLeaveEvent> for InteriorLeaveHandler {
     }
 }
 
+/// Takes `player` out of a session that cannot be restored: their stored fallback (the jar's last
+/// anchor, when its world still exists), else the default world's spawn; removes the session,
+/// resets the environment and sends `message`. The teleport is detached; nothing is moved when
+/// even the spawn is unknown (the player stays where the server put them).
+fn strand_to_fallback(server: &Server, player: &Player, player_id: PlayerId, message: &str) {
+    let fallback = state::with_sessions(|sessions| {
+        let fb = sessions.fallback(player_id).cloned();
+        sessions.remove(player_id);
+        fb
+    })
+    .flatten();
+    let anchor = fallback
+        .filter(|fb| fb.pos.iter().all(|c| c.is_finite()) && crate::worlds::by_key(server, &fb.world).is_some())
+        .map(|fb| (fb.world, fb.pos, 0.0f32, 0.0f32))
+        .or_else(|| default_world_spawn(server));
+    if let Some((world_key, pos, yaw, pitch)) = anchor {
+        let _ = policy::teleport(server, player, &world_key, pos, yaw, pitch);
+    }
+    clear_env_throttle(player_id);
+    reset_environment(player);
+    text::send_player(player, message);
+}
+
+/// The restore of `player`'s session gave up after its retries: never leave them at interior
+/// coordinates of the main world (plan 13 D5) — fallback location, `msg::RESTORE_FAILED`.
+pub fn give_up_restore(server: &Server, player: &Player, player_id: PlayerId) {
+    strand_to_fallback(server, player, player_id, msg::RESTORE_FAILED);
+}
+
+// UPSTREAM W2: players rejoin in the default world: persisted sessions + restore teleport (missing)
 /// Delayed-job handler for `Job::RestoreSession` (Plan 03 C7).
 ///
 /// Pumpkin puts a player who quit inside the interior world back into the default world at the
@@ -805,6 +859,7 @@ pub fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) {
             warn!(
                 "Could not restore interior session for {player_id} after {REJOIN_MAX_ATTEMPTS} retries: {reason}"
             );
+            give_up_restore(server, &player, player_id);
         }
     };
 
@@ -815,14 +870,9 @@ pub fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) {
 
     let jar = state::with_repo(|repo| repo.by_id(session.jar).cloned()).flatten();
     let Some(jar) = jar else {
-        // Jar was deleted while the player was offline: remove session and notify player (C7).
-        // No teleport: the player stays where the server put them.
-        state::with_sessions(|sessions| {
-            sessions.remove(player_id);
-        });
-        clear_env_throttle(player_id);
-        reset_environment(&player);
-        text::send_player(&player, msg::JAR_NO_LONGER_EXISTS);
+        // Jar was deleted while the player was offline (C7, plan 13 D4): the server put the player
+        // into the main world at interior coordinates; move them to the jar's last anchor.
+        strand_to_fallback(server, &player, player_id, msg::JAR_NO_LONGER_EXISTS);
         return;
     };
 
@@ -836,7 +886,7 @@ pub fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) {
     let interior_world = world::world_name();
     // A future Pumpkin may already put the player back into the plugin world: nothing to do,
     // the session poll confirms the session.
-    if player.get_world().get_name() == interior_world {
+    if crate::worlds::key_of(&player.get_world()) == interior_world {
         let pos = player.get_position();
         if resolve_jar_at_position([pos.0, pos.1, pos.2]).is_some_and(|r| r.id() == jar.id()) {
             return;
@@ -916,7 +966,7 @@ pub fn occupants(server: &Server, jar_id: JarId) -> Vec<(PlayerId, String)> {
         let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(player_id)) else {
             continue;
         };
-        if player.get_world().get_name() != interior_world {
+        if crate::worlds::key_of(&player.get_world()) != interior_world {
             continue;
         }
         let pos = player.get_position();
@@ -951,7 +1001,7 @@ pub fn destroy(server: &Server, jar: &JarRecord) {
         state::with_sessions(|sessions| sessions.remove_jar(jar.id())).unwrap_or_default();
 
     let destination = if jar.placed()
-        && server.get_world_by_name(jar.world()).is_some()
+        && crate::worlds::by_key(server, jar.world()).is_some()
         && let Some(exit) = CellGeo::exit_location(jar)
     {
         Some((jar.world().to_owned(), [exit[0], exit[1], exit[2]], 0.0f32, 0.0f32))
@@ -999,7 +1049,7 @@ fn cell_of_jar(jar_id: JarId) -> Option<i32> {
 pub fn default_world_spawn(server: &Server) -> Option<(String, [f64; 3], f32, f32)> {
     let worlds = server.get_all_worlds();
     let first = worlds.into_iter().next()?;
-    let name = first.get_name();
+    let name = crate::worlds::key_of(&first);
     let spawn = first.get_spawn_location();
     Some((
         name,

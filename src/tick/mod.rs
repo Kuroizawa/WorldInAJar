@@ -174,6 +174,7 @@ impl Budget {
     }
 }
 
+// UPSTREAM S2: tasks do not run during /tick freeze (missing)
 /// One tick phase: a name (for the timing table) and its entry point.
 type Phase = (&'static str, fn(&Server, &mut Budget));
 
@@ -222,9 +223,41 @@ const PHASES: &[Phase] = &[
 /// Number of tick phases (size of the timing table).
 pub const PHASE_COUNT: usize = PHASES.len();
 
+/// Cumulative `(packets, host calls)` counted by the preview and mirror layers at the previous
+/// [`log_phase_times`] call, and the tick it happened at.
+static LAST_COUNTERS: std::sync::Mutex<(u64, u64, u64)> = std::sync::Mutex::new((0, 0, 0));
+
+/// Prints the counted packets and host calls per tick since the previous call:
+/// `SELFTEST INFO counters: ticks=<n> packets/tick=<x> host_calls/tick=<y> (preview, mirrors,
+/// counted calls only)`. Host calls of the other phases are not counted individually; their cost
+/// is in the phase times.
+fn log_counters() {
+    let stats = preview::stats();
+    let mirror_calls = state::with_mirrors(|m| m.host_calls).unwrap_or(0);
+    let now_tick = state::current_tick();
+    let calls = stats.host_calls.saturating_add(mirror_calls);
+    let (ticks, packets, calls_delta) = {
+        let mut last = LAST_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+        let out = (
+            now_tick.saturating_sub(last.0),
+            stats.packets_sent.saturating_sub(last.1),
+            calls.saturating_sub(last.2),
+        );
+        *last = (now_tick, stats.packets_sent, calls);
+        out
+    };
+    let per = |n: u64| if ticks == 0 { 0.0 } else { n as f64 / ticks as f64 };
+    tracing::info!(
+        "SELFTEST INFO counters: ticks={ticks} packets/tick={:.2} host_calls/tick={:.2} (preview + mirrors, counted calls only)",
+        per(packets),
+        per(calls_delta)
+    );
+}
+
 /// Prints (and resets) the per-phase timing window as two `SELFTEST INFO` lines:
 /// the average and the maximum microseconds per phase since the previous call.
 pub fn log_phase_times() {
+    log_counters();
     spectator::log_stats();
     preview::outside::log_summary();
     interior::materialize::log_stats();
@@ -250,6 +283,7 @@ pub fn log_phase_times() {
     }
 }
 
+// UPSTREAM S3: handlers stall the tick, one global guest permit, no threads: budgeted queues (missing)
 /// Starts the single repeating 1-tick task for the entire plugin (Plan C1).
 pub fn start(context: &Context) {
     let task_id = context.schedule_repeating_task(1, 1, on_tick);
@@ -308,7 +342,7 @@ pub fn cached_players(server: &Server) -> Vec<PlayerSnapshot> {
             PlayerSnapshot {
                 id: state::player_id_from_uuid(p.get_id()),
                 name: p.get_name(),
-                world_name: p.get_world().get_name(),
+                world_name: crate::worlds::key_of(&p.get_world()),
                 pos: [pos.0, pos.1, pos.2],
                 yaw: p.get_yaw(),
                 pitch: p.get_pitch(),
@@ -324,6 +358,7 @@ pub fn cached_players(server: &Server) -> Vec<PlayerSnapshot> {
     snaps
 }
 
+// UPSTREAM S1: every schedule_* leaks its closure: one repeating task (fixed only in the v0.2 SDK)
 fn on_tick(server: Server) {
     let start = Instant::now();
     let tick = state::increment_tick();

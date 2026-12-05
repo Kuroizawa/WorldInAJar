@@ -294,6 +294,7 @@ fn specific_from(data: &MobData) -> MobSpecific {
     }
 }
 
+// UPSTREAM E2: no entity NBT read/write: API getters only (missing)
 fn mob_data_from(specific: &MobSpecific) -> MobData {
     match specific {
         MobSpecific::Generic => MobData::Generic,
@@ -387,6 +388,7 @@ pub struct Captured {
     pub equipment: Vec<(String, pumpkin_plugin_api::ItemStack)>,
 }
 
+// UPSTREAM E1: non-player entities cannot change worlds: re-created from API state (missing)
 /// Reads every property listed in the module docs from `entity` (a living entity, never a
 /// player). `None` when the entity is not living.
 ///
@@ -607,7 +609,7 @@ pub fn recreate(ctx: &Ctx<'_>, entity: &Entity, cap: Captured, dest: &Dest, stat
     let Ctx { server, anchor, half, now } = *ctx;
     let old_id = entity.get_id();
     stats.calls(2);
-    let Some(target_world) = server.get_world_by_name(&dest.world) else {
+    let Some(target_world) = crate::worlds::by_key(server, &dest.world) else {
         warn!("mob transfer: world '{}' is not loaded", dest.world);
         return false;
     };
@@ -950,7 +952,7 @@ fn destination(server: &Server, entity: &Entity, door: &Door, width: f64, stats:
                 let (face, block): (Face, [i32; 3]) = (rec.door()?, rec.door_block()?);
                 let pos = outside_destination(face, block, width, true)?;
                 stats.calls(1);
-                server.get_world_by_name(rec.world())?;
+                crate::worlds::by_key(server, rec.world())?;
                 return Some(Dest {
                     world: rec.world().to_owned(),
                     pos,

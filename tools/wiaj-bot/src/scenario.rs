@@ -857,6 +857,22 @@ impl Ctx {
                     None => Outcome::Fail("no respawn/world-change packet received".into()),
                 })
             }
+            "expect_dimension" => {
+                // The dimension type the last respawn / world-change packet named (the interior
+                // world is an overworld-type world, so leaving a jar in the nether shows the nether).
+                let want = a.first().ok_or("expect_dimension <minecraft:overworld|minecraft:the_nether|minecraft:the_end> [timeout]")?.clone();
+                let t = Self::timeout_arg(&a, 1, 5.0)?;
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        (s.dimension == want).then(|| s.dimension.clone())
+                    })
+                    .await;
+                Ok(match found {
+                    Some(d) => Outcome::Pass(format!("dimension {d}")),
+                    None => Outcome::Fail(format!("dimension is {:?}, wanted {want}", lock(&self.bot.state).dimension)),
+                })
+            }
             "expect_no_world_change" => {
                 let t = Self::timeout_arg(&a, 0, 2.0)?;
                 let cursor = self.world_cursor;

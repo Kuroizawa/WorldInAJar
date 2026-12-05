@@ -4,6 +4,7 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pumpkin_plugin_api::Server;
@@ -36,6 +37,103 @@ pub const CELLS_DIR: &str = "cells";
 const SAVE_DEBOUNCE_TICKS: u64 = 20;
 /// Minimum ticks between repeated save-failure error log lines.
 const SAVE_ERROR_LOG_INTERVAL_TICKS: u64 = 200;
+
+// ---------------------------------------------------------------------------------------------
+// Failure reporting, corrupt-file handling and the test seams of the hardening selftests
+// ---------------------------------------------------------------------------------------------
+
+/// While set (`jar selftest corrupt_files`), the problems the drill provokes are logged as
+/// warnings (smoke and bot runs fail on `ERROR` lines) and counted in [`DRILL_REPORTS`].
+static DRILL: AtomicBool = AtomicBool::new(false);
+static DRILL_REPORTS: AtomicU32 = AtomicU32::new(0);
+/// Number of upcoming file writes that fail with an injected error (selftest only).
+static INJECT_WRITE_FAILURES: AtomicU32 = AtomicU32::new(0);
+
+/// Starts a corrupt-file / write-failure drill: reports become warnings and are counted.
+pub fn begin_drill() {
+    DRILL_REPORTS.store(0, Ordering::Relaxed);
+    DRILL.store(true, Ordering::Relaxed);
+}
+
+/// Ends the drill and returns how many problems were reported during it.
+pub fn end_drill() -> u32 {
+    DRILL.store(false, Ordering::Relaxed);
+    INJECT_WRITE_FAILURES.store(0, Ordering::Relaxed);
+    DRILL_REPORTS.swap(0, Ordering::Relaxed)
+}
+
+/// Makes the next `n` file writes fail (selftest of the write-failure path).
+pub fn inject_write_failures(n: u32) {
+    INJECT_WRITE_FAILURES.store(n, Ordering::Relaxed);
+}
+
+/// Logs a storage problem: `error!` normally, a counted `warn!` during a drill.
+pub fn report_problem(msg: &str) {
+    if DRILL.load(Ordering::Relaxed) {
+        DRILL_REPORTS.fetch_add(1, Ordering::Relaxed);
+        warn!("(drill) {msg}");
+    } else {
+        error!("{msg}");
+    }
+}
+
+/// Outcome of [`read_checked`].
+pub enum Read<T> {
+    /// The file does not exist.
+    Missing,
+    /// The file parsed.
+    Loaded(T),
+    /// The file did not parse: it was moved to `moved_to`, never overwritten (R8).
+    Corrupt {
+        /// File name the corrupt file was moved to (`<name>.corrupt-<unix time>`).
+        moved_to: String,
+    },
+    /// The file exists but could not be read.
+    Unreadable(String),
+}
+
+/// Reads `name` and parses it with `parse`. A file that does not parse is **quarantined**
+/// (renamed to `<name>.corrupt-<unix time>`, content untouched) and reported once through
+/// [`report_problem`] as `<name> is corrupt and was moved to <new name>; <consequence> (<error>)`;
+/// an unreadable file is reported as `Failed to read <name>: <error>; <consequence>`. Nothing is
+/// ever written here: the caller decides what the plugin does without the data.
+pub fn read_checked<T, E: std::fmt::Display>(
+    name: &str,
+    consequence: &str,
+    parse: impl FnOnce(&str) -> Result<T, E>,
+) -> Read<T> {
+    match read_text(name) {
+        Ok(None) => Read::Missing,
+        Ok(Some(text)) => match parse(&text) {
+            Ok(v) => Read::Loaded(v),
+            Err(err) => Read::Corrupt {
+                moved_to: quarantine_reported(name, consequence, &err.to_string()),
+            },
+        },
+        // (invalid UTF-8 is a corrupt text file, not an I/O problem)
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            Read::Corrupt {
+                moved_to: quarantine_reported(name, consequence, &err.to_string()),
+            }
+        }
+        Err(err) => {
+            report_problem(&format!("Failed to read {name}: {err}; {consequence}"));
+            Read::Unreadable(err.to_string())
+        }
+    }
+}
+
+fn quarantine_reported(name: &str, consequence: &str, reason: &str) -> String {
+    let moved_to = match quarantine(name) {
+        Ok(new_name) => new_name,
+        Err(q_err) => {
+            report_problem(&format!("Failed to quarantine corrupt {name}: {q_err}"));
+            format!("{name} (quarantine failed)")
+        }
+    };
+    report_problem(&format!("{name} is corrupt and was moved to {moved_to}; {consequence} ({reason})"));
+    moved_to
+}
 
 fn data_path(name: &str) -> PathBuf {
     Path::new(state::data_folder()).join(name)
@@ -93,7 +191,24 @@ pub fn write_atomic_unsynced(name: &str, contents: &str) -> io::Result<()> {
     write_atomic_bytes_opts(name, contents.as_bytes(), false)
 }
 
+/// Like [`write_atomic_bytes`] without the fsync, for the debounced background saves of the tick
+/// loop (snapshots, outside caches): an fsync costs 4-10 ms on the game thread (plan 13 F, R4).
+/// The write is still atomic (`.tmp` + rename), so a crash of the server process never leaves a
+/// half-written file; only a power loss right after the write can lose it, and the next forced
+/// flush (shutdown, recall) writes the data durably.
+pub fn write_atomic_bytes_unsynced(name: &str, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_bytes_opts(name, bytes, false)
+}
+
 fn write_atomic_bytes_opts(name: &str, bytes: &[u8], sync: bool) -> io::Result<()> {
+    // Selftest seam: an injected failure happens before anything is touched (a full disk fails
+    // while the `.tmp` file is written, which also leaves the target alone).
+    if INJECT_WRITE_FAILURES
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        return Err(io::Error::other("injected write failure (selftest)"));
+    }
     let target = data_path(name);
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
@@ -158,6 +273,22 @@ pub fn quarantine(name: &str) -> io::Result<String> {
 
     fs::rename(&source, data_path(&candidate))?;
     Ok(candidate)
+}
+
+/// Names (relative to `data_folder`) of the entries of directory `rel` (`""` = the data folder)
+/// whose file name starts with `prefix`.
+#[must_use]
+pub fn list_dir(rel: &str, prefix: &str) -> Vec<String> {
+    let dir = data_path(rel);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with(prefix))
+        .map(|n| if rel.is_empty() { n } else { format!("{rel}/{n}") })
+        .collect()
 }
 
 /// Deletes a file under `data_folder` (used by selftest cleanup).
@@ -250,8 +381,12 @@ pub fn load_repo() {
     })
     .flatten();
 
-    match read_text(JARS_FILE) {
-        Ok(None) => {
+    match read_checked(
+        JARS_FILE,
+        "jar creation is disabled until an admin restores or deletes the file",
+        JarRepository::from_json,
+    ) {
+        Read::Missing => {
             let active_layout = already_started.unwrap_or(cfg_layout);
             let mut repo = JarRepository::empty();
             repo.set_layout(active_layout);
@@ -263,8 +398,8 @@ pub fn load_repo() {
             state::with_repo(|r| *r = repo);
             apply_active_layout(active_layout);
         }
-        Ok(Some(text)) => match JarRepository::from_json(&text) {
-            Ok(mut outcome) => {
+        Read::Loaded(mut outcome) => {
+            {
                 for reason in outcome.skipped {
                     warn!("jars.json skipped entry: {reason}");
                 }
@@ -303,29 +438,10 @@ pub fn load_repo() {
                 });
                 apply_active_layout(active_layout);
             }
-            Err(err) => {
-                let moved_to = match quarantine(JARS_FILE) {
-                    Ok(new_name) => new_name,
-                    Err(q_err) => {
-                        error!("Failed to quarantine corrupt {JARS_FILE}: {q_err}");
-                        format!("{JARS_FILE} (quarantine failed)")
-                    }
-                };
-                error!(
-                    "jars.json is corrupt and was moved to {moved_to}; jar creation is disabled until an admin restores or deletes it ({err})"
-                );
-                let mut empty = JarRepository::empty();
-                empty.set_poisoned(true);
-                state::with_repo(|r| *r = empty);
-                if already_started.is_none() {
-                    apply_active_layout(cfg_layout);
-                }
-            }
-        },
-        Err(err) => {
-            error!(
-                "Failed to read {JARS_FILE}: {err}; jar creation is disabled until an admin resolves the issue"
-            );
+        }
+        // A file that cannot be used poisons the repository: no cell is allocated and nothing is
+        // saved over it until an admin restores or deletes the file.
+        Read::Corrupt { .. } | Read::Unreadable(_) => {
             let mut empty = JarRepository::empty();
             empty.set_poisoned(true);
             state::with_repo(|r| *r = empty);
@@ -351,33 +467,11 @@ fn apply_active_layout(layout: LayoutConfig) {
 /// - Corrupt file: quarantines it, logs `error!`, and starts with an empty session table
 ///   (sessions are recoverable from player positions, so the repository is not poisoned).
 pub fn load_sessions() {
-    match read_text(SESSIONS_FILE) {
-        Ok(None) => {
-            state::with_sessions(|s| *s = Sessions::new());
-        }
-        Ok(Some(text)) => match Sessions::from_json(&text) {
-            Ok(sessions) => {
-                state::with_sessions(|s| *s = sessions);
-            }
-            Err(err) => {
-                let moved_to = match quarantine(SESSIONS_FILE) {
-                    Ok(new_name) => new_name,
-                    Err(q_err) => {
-                        error!("Failed to quarantine corrupt {SESSIONS_FILE}: {q_err}");
-                        format!("{SESSIONS_FILE} (quarantine failed)")
-                    }
-                };
-                error!(
-                    "sessions.json is corrupt and was moved to {moved_to}; starting with empty sessions ({err})"
-                );
-                state::with_sessions(|s| *s = Sessions::new());
-            }
-        },
-        Err(err) => {
-            error!("Failed to read {SESSIONS_FILE}: {err}; starting with empty sessions");
-            state::with_sessions(|s| *s = Sessions::new());
-        }
-    }
+    let sessions = match read_checked(SESSIONS_FILE, "starting with empty sessions", Sessions::from_json) {
+        Read::Loaded(sessions) => sessions,
+        Read::Missing | Read::Corrupt { .. } | Read::Unreadable(_) => Sessions::new(),
+    };
+    state::with_sessions(|s| *s = sessions);
 }
 
 /// Loads `spectators.json` into the spectator state (Plan 11, spec03 §C.12).
@@ -391,28 +485,11 @@ pub fn load_sessions() {
 /// `default_world` is the first world's name (the default of `fallback.world`).
 pub fn load_spectators(default_world: &str) -> usize {
     use wiaj_core::spectator_codec;
-    let loaded = match read_text(SPECTATORS_FILE) {
-        Ok(None) => spectator_codec::Decoded::default(),
-        Ok(Some(text)) => match spectator_codec::decode(&text, default_world) {
-            Ok(decoded) => decoded,
-            Err(err) => {
-                let moved_to = match quarantine(SPECTATORS_FILE) {
-                    Ok(new_name) => new_name,
-                    Err(q_err) => {
-                        error!("Failed to quarantine corrupt {SPECTATORS_FILE}: {q_err}");
-                        format!("{SPECTATORS_FILE} (quarantine failed)")
-                    }
-                };
-                error!(
-                    "{SPECTATORS_FILE} is corrupt and was moved to {moved_to}; no spectator return points were loaded ({err})"
-                );
-                spectator_codec::Decoded::default()
-            }
-        },
-        Err(err) => {
-            error!("Failed to read {SPECTATORS_FILE}: {err}; no spectator return points were loaded");
-            spectator_codec::Decoded::default()
-        }
+    let loaded = match read_checked(SPECTATORS_FILE, "no spectator return points were loaded", |text| {
+        spectator_codec::decode(text, default_world)
+    }) {
+        Read::Loaded(decoded) => decoded,
+        Read::Missing | Read::Corrupt { .. } | Read::Unreadable(_) => spectator_codec::Decoded::default(),
     };
     for warning in &loaded.warnings {
         warn!("{warning}");
@@ -443,8 +520,9 @@ pub fn save_spectators() -> io::Result<()> {
 /// - Valid file: installs the loaded queue.
 /// - Corrupt file: quarantines it, logs `error!`, and starts with an empty queue.
 pub fn load_deferred() {
-    match read_text(DEFERRED_FILE) {
-        Ok(None) => {
+    let queue = match read_checked(DEFERRED_FILE, "starting with empty deferred queue", DeferredQueue::from_json) {
+        Read::Loaded(q) => q,
+        Read::Missing => {
             let q = DeferredQueue::new();
             match q.to_json() {
                 Ok(json) => {
@@ -456,39 +534,13 @@ pub fn load_deferred() {
                     warn!("Could not serialize initial {DEFERRED_FILE}: {err}");
                 }
             }
-            state::with_deferred(|d| {
-                d.queue = q;
-            });
+            q
         }
-        Ok(Some(text)) => match DeferredQueue::from_json(&text) {
-            Ok(q) => {
-                state::with_deferred(|d| {
-                    d.queue = q;
-                });
-            }
-            Err(err) => {
-                let moved_to = match quarantine(DEFERRED_FILE) {
-                    Ok(new_name) => new_name,
-                    Err(q_err) => {
-                        error!("Failed to quarantine corrupt {DEFERRED_FILE}: {q_err}");
-                        format!("{DEFERRED_FILE} (quarantine failed)")
-                    }
-                };
-                error!(
-                    "{DEFERRED_FILE} is corrupt and was moved to {moved_to}; starting with empty deferred queue ({err})"
-                );
-                state::with_deferred(|d| {
-                    d.queue = DeferredQueue::new();
-                });
-            }
-        },
-        Err(err) => {
-            error!("Failed to read {DEFERRED_FILE}: {err}; starting with empty deferred queue");
-            state::with_deferred(|d| {
-                d.queue = DeferredQueue::new();
-            });
-        }
-    }
+        Read::Corrupt { .. } | Read::Unreadable(_) => DeferredQueue::new(),
+    };
+    state::with_deferred(|d| {
+        d.queue = queue;
+    });
 }
 
 /// Loads `pending_ops.json` into the combine state (Plan 07 F).
@@ -497,21 +549,10 @@ pub fn load_deferred() {
 /// empty: a half-understood journal must never be partially applied.
 pub fn load_pending_ops() {
     use wiaj_core::pending_ops::PendingOps;
-    let journal = match read_text(PENDING_OPS_FILE) {
-        Ok(None) => PendingOps::new(),
-        Ok(Some(text)) => match PendingOps::from_json(&text) {
-            Ok(j) => j,
-            Err(err) => {
-                let moved = quarantine(PENDING_OPS_FILE)
-                    .unwrap_or_else(|q| format!("{PENDING_OPS_FILE} (quarantine failed: {q})"));
-                error!("{PENDING_OPS_FILE} is corrupt and was moved to {moved}: {err}");
-                PendingOps::new()
-            }
-        },
-        Err(err) => {
-            error!("Failed to read {PENDING_OPS_FILE}: {err}");
-            PendingOps::new()
-        }
+    // (a half-understood journal must never be partially applied: it starts empty)
+    let journal = match read_checked(PENDING_OPS_FILE, "starting with an empty journal", PendingOps::from_json) {
+        Read::Loaded(j) => j,
+        Read::Missing | Read::Corrupt { .. } | Read::Unreadable(_) => PendingOps::new(),
     };
     state::with_combine(|c| c.journal = journal);
 }
@@ -549,7 +590,7 @@ fn flush_repo_if_due() {
     };
 
     debug!("Serialized {JARS_FILE} ({} bytes) in {elapsed:?}", json.len());
-    match write_atomic(JARS_FILE, &json) {
+    match write_atomic_unsynced(JARS_FILE, &json) {
         Ok(()) => {
             state::with_storage(|s| {
                 s.last_save_tick = now;
@@ -571,7 +612,7 @@ fn flush_repo_if_due() {
             })
             .unwrap_or(true);
             if should_log {
-                error!("Failed to save {JARS_FILE}: {err}");
+                report_problem(&format!("Failed to save {JARS_FILE}: {err}"));
             }
         }
     }
@@ -624,7 +665,7 @@ fn flush_sessions_if_due() {
             })
             .unwrap_or(true);
             if should_log {
-                error!("Failed to save {SESSIONS_FILE}: {err}");
+                report_problem(&format!("Failed to save {SESSIONS_FILE}: {err}"));
             }
         }
     }
@@ -646,7 +687,7 @@ fn flush_deferred_if_due() {
             Ok(json) => Some((json, start.elapsed())),
             Err(err) => {
                 d.queue.mark_dirty();
-                error!("Failed to serialize {DEFERRED_FILE}: {err}");
+                report_problem(&format!("Failed to serialize {DEFERRED_FILE}: {err}"));
                 None
             }
         }
@@ -661,7 +702,7 @@ fn flush_deferred_if_due() {
         "Serialized {DEFERRED_FILE} ({} bytes) in {elapsed:?}",
         json.len()
     );
-    match write_atomic(DEFERRED_FILE, &json) {
+    match write_atomic_unsynced(DEFERRED_FILE, &json) {
         Ok(()) => {
             state::with_storage(|s| {
                 s.last_deferred_save_tick = now;
@@ -683,7 +724,7 @@ fn flush_deferred_if_due() {
             })
             .unwrap_or(true);
             if should_log {
-                error!("Failed to save {DEFERRED_FILE}: {err}");
+                report_problem(&format!("Failed to save {DEFERRED_FILE}: {err}"));
             }
         }
     }
@@ -710,7 +751,7 @@ pub fn force_save_deferred() {
             Ok(json) => Some((json, start.elapsed())),
             Err(err) => {
                 d.queue.mark_dirty();
-                error!("Failed to serialize {DEFERRED_FILE} during forced flush: {err}");
+                report_problem(&format!("Failed to serialize {DEFERRED_FILE} during forced flush: {err}"));
                 None
             }
         }
@@ -735,7 +776,7 @@ pub fn force_save_deferred() {
         }
         Err(err) => {
             state::with_deferred(|d| d.queue.mark_dirty());
-            error!("Failed to save {DEFERRED_FILE} during forced flush: {err}");
+            report_problem(&format!("Failed to save {DEFERRED_FILE} during forced flush: {err}"));
         }
     }
 }
@@ -773,12 +814,12 @@ pub fn force_save_repo() {
         }
         Err(err) => {
             state::with_repo(|repo| repo.mark_dirty());
-            error!("Failed to save {JARS_FILE} during forced flush: {err}");
+            report_problem(&format!("Failed to save {JARS_FILE} during forced flush: {err}"));
         }
     }
 }
 
-fn force_save_sessions() {
+pub(crate) fn force_save_sessions() {
     let serialized = state::with_sessions(|sessions| {
         if !sessions.take_dirty_forced() {
             return None;
@@ -807,7 +848,7 @@ fn force_save_sessions() {
         }
         Err(err) => {
             state::with_sessions(|sessions| sessions.mark_dirty());
-            error!("Failed to save {SESSIONS_FILE} during forced flush: {err}");
+            report_problem(&format!("Failed to save {SESSIONS_FILE} during forced flush: {err}"));
         }
     }
 }

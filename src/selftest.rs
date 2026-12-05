@@ -211,6 +211,22 @@ pub fn run(server: &Server) {
         check_sessions_roundtrip(),
     );
 
+    record_check(
+        &mut ok,
+        &mut fail,
+        "world_identity",
+        crate::selftest_hardening::check_world_identity(server),
+    );
+
+    record_check(&mut ok, &mut fail, "corrupt_files", crate::selftest_hardening::check_corrupt_files());
+    record_check(&mut ok, &mut fail, "write_failures", crate::selftest_hardening::check_write_failures());
+    record_check(
+        &mut ok,
+        &mut fail,
+        "reload_applies_config",
+        crate::selftest_hardening::check_reload_applies_config(server),
+    );
+
     // Cell materialization.
     record_check(
         &mut ok,
@@ -772,7 +788,7 @@ fn check_repo_roundtrip() -> Result<(), String> {
     repo.create(
         id1,
         Some(owner),
-        "world",
+        "world|minecraft:overworld",
         10,
         64,
         -5,
@@ -790,7 +806,7 @@ fn check_repo_roundtrip() -> Result<(), String> {
     repo.create(
         id2,
         Some(owner),
-        "world",
+        "world|minecraft:overworld",
         20,
         70,
         15,
@@ -954,7 +970,7 @@ fn check_budget_stats() -> Result<(), String> {
 
 fn check_interior_world_exists(server: &Server) -> Result<(), String> {
     let name = interior::world_name();
-    let Some(world) = server.get_world_by_name(&name) else {
+    let Some(world) = crate::worlds::by_key(server, &name) else {
         return Err(format!(
             "interior world '{name}' not fetchable via server.get_world_by_name"
         ));
@@ -1014,7 +1030,7 @@ fn check_index_at_matches_layout() -> Result<(), String> {
 
 fn check_shell_plan_single_cell(server: &Server) -> Result<(), String> {
     let name = interior::world_name();
-    let Some(world) = server.get_world_by_name(&name) else {
+    let Some(world) = crate::worlds::by_key(server, &name) else {
         return Err(format!(
             "cannot check shell_plan_single_cell: interior world '{name}' unavailable"
         ));
@@ -2069,7 +2085,7 @@ fn check_scanner_idle(server: &Server) -> Result<(), String> {
 
 fn bench_4096_block_reads(server: &Server) {
     let name = interior::world_name();
-    let Some(world) = server.get_world_by_name(&name) else {
+    let Some(world) = crate::worlds::by_key(server, &name) else {
         info!("SELFTEST INFO block_read_4096_bench: skipped (interior world unavailable)");
         return;
     };
@@ -2286,7 +2302,7 @@ fn check_drop_stack_failure_defers(server: &Server) -> Result<(), String> {
         .into_iter()
         .next()
         .ok_or("no world available")?;
-    let name = world.get_name();
+    let name = crate::worlds::key_of(&world);
     // Far outside anything a test server ever loads: chunk (62500, 62500).
     let pos = [1_000_000.5, 90.0, 1_000_000.5];
     let (cx, cz) = (62_500, 62_500);
@@ -2332,7 +2348,7 @@ fn check_drop_stack_creates_item(server: &Server) -> Result<bool, String> {
         return Ok(false);
     };
     let world = player.get_world();
-    let name = world.get_name();
+    let name = crate::worlds::key_of(&world);
     let pp = player.get_position();
     let base = [pp.0.floor() + 0.5, pp.1.floor() + 4.0, pp.2.floor() + 0.5];
     let bp = BlockPos {

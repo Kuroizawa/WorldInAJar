@@ -88,6 +88,21 @@ pub struct ItemInfo {
     pub name: Option<String>,
     pub lore: Vec<String>,
     pub custom_data: Option<String>,
+    /// Debug text of the first style color found in the custom name / the lore (plan 13 D6: does
+    /// styling survive in the item components the server sends?).
+    pub name_color: Option<String>,
+    pub lore_color: Option<String>,
+}
+
+/// The first style color of a text component or of its children, as debug text.
+fn first_color(c: &pumpkin_util::text::TextComponent) -> Option<String> {
+    fn walk(b: &pumpkin_util::text::TextComponentBase) -> Option<String> {
+        if let Some(color) = &b.style.color {
+            return Some(format!("{color:?}"));
+        }
+        b.extra.iter().find_map(walk)
+    }
+    walk(&c.0)
 }
 
 impl ItemInfo {
@@ -102,6 +117,10 @@ impl ItemInfo {
             .get_data_component::<LoreImpl>()
             .map(|l| l.lines.iter().map(|t| t.clone().get_text()).collect())
             .unwrap_or_default();
+        let name_color = stack.get_data_component::<CustomNameImpl>().and_then(|c| first_color(&c.name));
+        let lore_color = stack
+            .get_data_component::<LoreImpl>()
+            .and_then(|l| l.lines.iter().find_map(first_color));
         let custom_data = stack
             .get_data_component::<CustomDataImpl>()
             .map(|c| format!("{:?}", c.data));
@@ -111,6 +130,8 @@ impl ItemInfo {
             name,
             lore,
             custom_data,
+            name_color,
+            lore_color,
         })
     }
 
@@ -122,6 +143,12 @@ impl ItemInfo {
         }
         if !self.lore.is_empty() {
             s.push_str(&format!(" lore=[{}]", self.lore.join(" | ")));
+        }
+        if let Some(c) = &self.name_color {
+            s.push_str(&format!(" name_color={c}"));
+        }
+        if let Some(c) = &self.lore_color {
+            s.push_str(&format!(" lore_color={c}"));
         }
         if let Some(d) = &self.custom_data {
             s.push_str(&format!(" data={d}"));

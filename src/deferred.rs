@@ -79,16 +79,18 @@ pub fn last_probe_count() -> u32 {
     state::with_deferred(|d| d.last_probe_count).unwrap_or(0)
 }
 
+// UPSTREAM C2: loaded-chunk probe via get_chunk (v0.2 is-chunk-loaded)
 /// Tick phase (every 10 ticks): probes pending chunks within player view distance and applies
 /// loaded chunks' deferred actions under the shared tick budget (Plan 04 E2).
 pub fn tick_probe(server: &Server, budget: &mut Budget) {
     let now = state::current_tick();
-    if now % PROBE_INTERVAL_TICKS != 0 {
+    if !now.is_multiple_of(PROBE_INTERVAL_TICKS) {
         return;
     }
     let _ = probe_now(server, budget);
 }
 
+// UPSTREAM C1: no force-load / chunk tickets: deferred queue (v0.2 set-chunk-force-loaded)
 /// Executes one deferred-action probe pass immediately and returns the number of chunk probes made.
 ///
 /// Guarantees zero host calls and zero allocations when the queue is empty.
@@ -182,7 +184,7 @@ pub fn probe_now(server: &Server, budget: &mut Budget) -> u32 {
 
         let world_opt = worlds_cache
             .entry(world_name.clone())
-            .or_insert_with(|| server.get_world_by_name(world_name));
+            .or_insert_with(|| crate::worlds::by_key(server, world_name));
         let Some(world) = world_opt.as_ref() else {
             continue;
         };

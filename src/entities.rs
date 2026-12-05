@@ -49,7 +49,7 @@ pub fn relocate_cell(server: &Server, old: &OldCell) {
         let Some(p) = server.get_player_by_uuid(state::uuid_from_player_id(pid)) else {
             continue;
         };
-        if p.get_world().get_name() != interior_name {
+        if crate::worlds::key_of(&p.get_world()) != interior_name {
             continue;
         }
         let pos = p.get_position();

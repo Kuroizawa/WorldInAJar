@@ -34,12 +34,14 @@ enum MarkerKind {
     PortalSide,
 }
 
+// UPSTREAM I10: plugin recipes cannot be unregistered, /reload wipes them (missing)
 /// Returns whether recipe registration succeeded during `on_load` (used by selftest).
 #[must_use]
 pub fn recipes_registered() -> bool {
     RECIPES_REGISTERED.load(Ordering::Relaxed)
 }
 
+// UPSTREAM I9: recipe output loses components: marker items + sweep (missing)
 /// Registers both shaped crafting recipes in `on_load` (Plan H1).
 pub fn register_recipes(server: &Server) -> Result<(), String> {
     let manager = server.get_recipe_manager();
@@ -142,6 +144,7 @@ fn is_protected_item(stack: &ItemStack) -> bool {
 
 struct CraftMarkerTrigger;
 
+// UPSTREAM G7: CraftItemEvent.recipe_id is the clicked item key (missing)
 impl EventHandler<CraftItemEvent> for CraftMarkerTrigger {
     fn handle(
         &self,

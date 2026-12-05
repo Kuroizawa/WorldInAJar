@@ -73,6 +73,10 @@ expect_entities mannequin == 0
 expect_entities cow == 0 6s
 
 # --- pick the jar up: still nothing
+# (stray drops of decaying leaves in the random-seed world, e.g. saplings, must not be what
+# `pickup` walks to: plan 13 flake fix, seen in 1 of 3 full runs)
+console kill @e[type=item]
+wait 5t
 break ~0 ~ ~-2 south 12
 expect_item_entity ~0.5 ~0.5 ~-1.5 4
 pickup 6 5s

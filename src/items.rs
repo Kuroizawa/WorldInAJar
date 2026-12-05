@@ -218,23 +218,15 @@ pub fn jar_assembly(stack: &ItemStack) -> Option<JarAssembly> {
     }
     let ns = item_codec::NAMESPACE;
     let version = stack.get_int(ns, local_key(item_codec::KEY_PARTS_VERSION));
-    if let Some(v) = version
-        && v < item_codec::PARTS_FORMAT_VERSION
-    {
-        debug!("Unsupported jar_parts_version {v} on item stack");
-        return None;
+    let encoded = stack.get_int_array(ns, local_key(item_codec::KEY_PARTS));
+    let width = stack.get_int(ns, local_key(item_codec::KEY_WIDTH));
+    let depth = stack.get_int(ns, local_key(item_codec::KEY_DEPTH));
+    // Java `JarItems.assembly` (spec01 §13.5): v2 tuples, legacy 4-int tuples, width x depth.
+    let decoded = item_codec::decode_item_assembly(version, encoded.as_deref(), width, depth);
+    if decoded.is_none() {
+        debug!("Invalid jar_parts (version {version:?}) on jar item stack");
     }
-    let Some(encoded) = stack.get_int_array(ns, local_key(item_codec::KEY_PARTS)) else {
-        debug!("Missing jar_parts int array on jar item stack");
-        return None;
-    };
-    match item_codec::decode_parts(&encoded) {
-        Ok(assembly) => Some(assembly),
-        Err(err) => {
-            debug!("Failed to decode jar_parts on item stack: {err}");
-            None
-        }
-    }
+    decoded
 }
 
 /// Returns the plain text of an item's custom name, if set.
@@ -348,6 +340,7 @@ fn is_empty_slot(item: Option<ItemStack>) -> bool {
     is_empty_stack(item.as_ref())
 }
 
+// UPSTREAM I5: give with overflow: scan slots 0..36 (v0.2 player-inventory.give-item)
 /// Places a freshly built item into the first empty slot in `0..36` (hotbar first).
 ///
 /// Returns `false` without creating an item if the player's storage inventory is full.

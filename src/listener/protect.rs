@@ -147,6 +147,7 @@ pub fn integrity_near(server: &Server, pos: [i32; 3]) {
     }
 }
 
+// UPSTREAM V5: explosion/piston events carry no block list or world: integrity sweep (missing)
 /// Verifies the glass footprint of `jar_id` and sets missing glass back (R3: loaded chunks only).
 /// Returns the number of repaired blocks.
 pub fn integrity_jar(server: &Server, jar_id: JarId) -> u32 {
@@ -172,7 +173,7 @@ pub fn integrity_jar(server: &Server, jar_id: JarId) -> u32 {
     let Some(glass) = palette::glass_state_id() else {
         return 0;
     };
-    let Some(world) = server.get_world_by_name(rec.world()) else {
+    let Some(world) = crate::worlds::by_key(server, rec.world()) else {
         return 0;
     };
 

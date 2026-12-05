@@ -1,0 +1,41 @@
+# Plan 13 F: two players, one inside a jar (WiajBot2) and one outside next to it (WiajBot): the
+# outside player sees the miniature with the occupant and a cow as mirrors, the occupant sees
+# the outside blocks and the outside player as a giant. 20 s windows, standing then walking.
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+expect_chat "PERF_B_READY" 60s
+cmd gamemode survival
+anchor
+cmd fill ~-12 ~-1 ~-12 ~12 ~-1 ~12 minecraft:stone
+wait 5t
+cmd fill ~-12 ~ ~-12 ~12 ~5 ~12 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+console tellraw @a "PERF_A_PLACED"
+expect_chat "PERF_B_INSIDE" 90s
+move ~2.5 ~ ~-0.5
+wait 3s
+mark
+console jar selftest phases
+expect_log "phase_times"
+wait 20s
+mark
+console jar selftest phases
+expect_log "phase_times"
+walk ~-2.5 ~ ~-0.5 0.1
+walk ~2.5 ~ ~-0.5 0.1
+walk ~-2.5 ~ ~-0.5 0.1
+walk ~2.5 ~ ~-0.5 0.1
+mark
+console jar selftest phases
+expect_log "phase_times"
+expect_no_log "exceeds budget"
+console tellraw @a "PERF_A_DONE"
+expect_connected

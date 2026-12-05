@@ -40,6 +40,7 @@ pub fn register_events(context: &Context) -> Result<(), String> {
 
 struct JarPlaceHandler;
 
+// UPSTREAM V3: place event has no hand/item/against position (missing)
 impl EventHandler<BlockPlaceEvent> for JarPlaceHandler {
     fn handle(
         &self,
@@ -61,7 +62,7 @@ impl EventHandler<BlockPlaceEvent> for JarPlaceHandler {
             .unwrap_or(&event.block_placed);
         if placed_key != "glass" {
             if hooks::preview::active() {
-                let world_name = event.player.get_world().get_name();
+                let world_name = crate::worlds::key_of(&event.player.get_world());
                 hooks::preview::transport_block(
                     &world_name,
                     [event.block_pos.x, event.block_pos.y, event.block_pos.z],
@@ -84,7 +85,7 @@ fn handle_glass(server: &Server, mut event: EventData<BlockPlaceEvent>) -> Event
     // after at most two hand reads.
     let Some(stack) = find_placed_jar_hand(&event.player) else {
         if hooks::preview::active() {
-            let world_name = event.player.get_world().get_name();
+            let world_name = crate::worlds::key_of(&event.player.get_world());
             hooks::preview::transport_block(&world_name, placed_pos);
         }
         return event;
@@ -99,7 +100,7 @@ fn handle_glass(server: &Server, mut event: EventData<BlockPlaceEvent>) -> Event
         return event;
     }
     let world = event.player.get_world();
-    let world_name = world.get_name();
+    let world_name = crate::worlds::key_of(&world);
 
     // Step 1: preview notification for every block placement (jar or not).
     hooks::preview::transport_block(&world_name, placed_pos);

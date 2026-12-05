@@ -33,6 +33,7 @@ pub fn register_events(context: &Context) -> Result<(), String> {
 
 struct JarBreakHandler;
 
+// UPSTREAM V4: break event has no world, non-player breaks are world-blind (missing)
 impl EventHandler<BlockBreakEvent> for JarBreakHandler {
     fn handle(
         &self,
@@ -69,7 +70,7 @@ impl EventHandler<BlockBreakEvent> for JarBreakHandler {
             if hooks::preview::active()
                 && let Some(player) = event.player.as_ref()
             {
-                hooks::preview::transport_block(&player.get_world().get_name(), pos);
+                hooks::preview::transport_block(&crate::worlds::key_of(&player.get_world()), pos);
             }
             return event;
         }
@@ -85,7 +86,7 @@ impl EventHandler<BlockBreakEvent> for JarBreakHandler {
             return event;
         };
 
-        let world_name = player.get_world().get_name();
+        let world_name = crate::worlds::key_of(&player.get_world());
 
         // Step 2: not a placed-jar block of this world -> boundary protection.
         let jar_here = candidates
@@ -189,7 +190,7 @@ fn after_break_step(
     if !current.placed() || !current.is_at(current.world(), pos[0], pos[1], pos[2]) {
         return false;
     }
-    let Some(world) = server.get_world_by_name(current.world()) else {
+    let Some(world) = crate::worlds::by_key(server, current.world()) else {
         return false;
     };
     // 7.1 adaptation: if a later handler cancelled the break the glass is still there.

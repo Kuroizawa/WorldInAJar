@@ -1,0 +1,6 @@
+# file: sessions.json=fixtures/session_gone_jar_nofallback.json
+# Plan 13 D4, an old session without a stored fallback: the player is moved to the default
+# world's spawn (never left at interior coordinates in the main world) with the message.
+expect_chat "The jar you were in no longer exists."
+expect_far 48.5 70 48.5 20
+expect_connected

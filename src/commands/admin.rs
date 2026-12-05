@@ -79,7 +79,7 @@ impl CommandHandler for AdminInfoHandler {
         text::send_player(&player, &msg::admin_info_last_holder(&last_holder_str));
         text::send_player(
             &player,
-            &msg::admin_info_state(jar.placed(), jar.world(), jar.x(), jar.y(), jar.z()),
+            &msg::admin_info_state(jar.placed(), &wiaj_core::world_key::display_name(jar.world()), jar.x(), jar.y(), jar.z()),
         );
         text::send_player(
             &player,
@@ -190,7 +190,7 @@ impl CommandHandler for AdminExitHandler {
             crate::spectator::restore_player(&server, pid);
             return Ok(1);
         }
-        if player.get_world().get_name() != interior::world_name() {
+        if crate::worlds::key_of(&player.get_world()) != interior::world_name() {
             text::send_player(&player, msg::NOT_INSIDE_JAR);
             return Ok(1);
         }

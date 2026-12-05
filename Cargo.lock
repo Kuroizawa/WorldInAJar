@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "wiaj-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "world-in-a-jar"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "pumpkin-plugin-api",
  "tracing",

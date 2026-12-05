@@ -201,7 +201,7 @@ pub fn check_recall_container_strip(server: &Server) -> Result<bool, String> {
         return Ok(false);
     };
     let world = player.get_world();
-    let world_name = world.get_name();
+    let world_name = crate::worlds::key_of(&world);
     let pp = player.get_position();
     let bp = BlockPos {
         x: pp.0.floor() as i32,

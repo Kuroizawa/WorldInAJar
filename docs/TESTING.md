@@ -205,7 +205,8 @@ Test with an **op (level >= 2)** player:
      join: expected restored inside the jar (the session survives a restart with the player offline;
      `/jar admin info` lists you).
    - Rejoin when the jar record was deleted in `jars.json` meanwhile (stop the server, edit the
-     file, start, join): expected red `The jar you were in no longer exists.`, no teleport, and
+     file, start, join): expected red `The jar you were in no longer exists.`, since plan 13 you are moved to the jar's
+     last anchor in front of its door (the world spawn for an old session without a stored anchor), and
      `/jar admin info` says `You are not inside a jar.`
    - While the restore is pending you stand in the main world at the interior coordinates. If a
      placed jar's portal happens to be at those coordinates you must **not** be sent through it.
@@ -1569,3 +1570,58 @@ and the same again after leaving and re-entering. `scenarios/jar_combine_legacy.
 verifiable without a real client:** how the 0.2-1 s freeze feels, and that the client shows the new walls without a
 chunk resend (the plugin writes with `NOTIFY_LISTENERS` / the chunk handle, both documented to notify clients).
 Not reachable by the bot: a server restart in the middle of a scenario (step 6).
+
+---
+
+## Plan 13 — World identity, GourdPerms, hardening, release 1.0.0
+
+What the bot covers (`jar_nether`, `gourd_perms`, `session_restore_gone`, `session_restore_nofallback`,
+`items_styled`, `perf_*`) is listed in `docs/BOT_TESTING.md`. Manual steps for what it cannot see:
+
+### Manual test script
+
+1. **Nether and end with a real client.** `/execute in minecraft:the_nether run tp @s 0 100 0`, build a platform, `/jar create`,
+   place the jar, `/jar admin info`: expected `State: placed at world_nether x,y,z`. Enter, then `/jar exit`: expected
+   you are back in the nether (not the overworld). Repeat in the end (`world_the_end`). `/jar list` shows
+   `outside=world_nether:…`.
+2. **Same coordinates, two dimensions.** Place a second jar at the same x/y/z in the overworld; both are listed, each
+   opens its own interior, breaking one leaves the other.
+3. **Upgrade from a pre-1.0 data folder.** Put a `jars.json` written by an older build (jars with `"world": "world"`)
+   into the data folder and start: the jars are placed in the overworld, and after the first save the file reads
+   `"world": "world|minecraft:overworld"`. The log has no error.
+4. **GourdPerms with a real client** (second, non-op account): `/jar give <name>` and `/jar list` → `You do not have
+   permission.`; as admin `/gp user <name> permission set "WorldInAJar:give" true` (quotes!) → `/jar give` works; set
+   `"WorldInAJar:admin"` → `/jar list` and `/jar reload` work; `permission set "WorldInAJar:enter" false` → right-clicking
+   a portal shows `You do not have permission to enter jars.`; `permission unset` restores it. Without GourdPerms
+   installed, ops keep `give/list/reload/admin` and everybody else has `create/enter/exit/back`.
+5. **Rejoin after the jar is gone.** Stand inside a jar, quit, stop the server, delete that jar's entry from `jars.json`
+   (keep `sessions.json`), start, join: red `The jar you were in no longer exists.` and you stand in front of where the
+   jar was (not at the interior coordinates in the main world).
+6. **A corrupt data file.** Stop the server, overwrite `sessions.json` (or `deferred.json`, `spectators.json`,
+   `pending_ops.json`, `mirrors.json`) with text that is not JSON, start: one `ERROR` line `… is corrupt and was moved to
+   … .corrupt-<time>`, the plugin runs, the garbage file is kept as `*.corrupt-<time>`. For `jars.json` the plugin also says
+   that jar creation is disabled until the file is restored or deleted (`/jar create` and placing a new jar refuse).
+7. **Full disk.** Fill the disk (or make `plugins/data/WorldInAJar` read-only) while jars change: the log shows
+   `Failed to save jars.json …` about every ten seconds, the old file stays as it was, and the next successful write after
+   freeing space contains everything.
+8. **Config reload.** Edit `config.toml` (`isolation.teleports = false`, `preview.exterior.viewer-distance = 20.0`,
+   `jar.last-holder-minutes = 1`), `/jar reload` (no restart): teleports across the boundary are allowed, the
+   miniature appears from 20 blocks, a jar held for one minute is recallable.
+9. **Styled names.** `/jar selftest styled_item` gives a stick with a green name and red lore: the colors are visible in
+   the inventory. Jar items themselves are plain text like in Java.
+10. **Release build.** `scripts/dev.sh release` prints `RELEASE OK: release/world_in_a_jar-1.0.0.wasm …`; copy it to a clean
+    server's `plugins/` and start: `Loaded WorldInAJar (1.0.0)`.
+
+### Selftest lines added by this plan
+
+`world_identity` (every world has a unique key and `by_key(key_of(w))` is `w`), `corrupt_files` (every file kind: garbage
+is quarantined with its bytes intact, reported once, never overwritten), `write_failures` (an injected failing write keeps
+the old file and re-arms the dirty flag of `jars.json`, `sessions.json`, `deferred.json`), `reload_applies_config`.
+The drills log their problems as `WARN (drill) …` lines, not errors. Console commands used by scenarios:
+`jar selftest restore_giveup`, `jar selftest styled_item`.
+
+### Not verifiable without a real client
+
+The look of everything in the previews, mannequin skins, the spectator camera, that vanilla clients accept the
+nether/end jars' interiors without a chunk resend, and Distant Horizons (planned, not part of 1.0.0).
+

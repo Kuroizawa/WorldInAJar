@@ -282,6 +282,7 @@ pub fn register_events(context: &Context) -> Result<(), String> {
     Ok(())
 }
 
+// UPSTREAM I3: item events carry no stack: re-scan inventories (missing in v0.1 and v0.2)
 impl EventHandler<PlayerDropItemEvent> for ItemEvents {
     fn handle(&self, _server: Server, event: EventData<PlayerDropItemEvent>) -> EventData<PlayerDropItemEvent> {
         if !event.cancelled {
@@ -355,7 +356,7 @@ fn on_player_drop(player: &Player, item_name: &str, count: u8) {
         return;
     }
     let pos = player.get_position();
-    let world_name = player.get_world().get_name();
+    let world_name = crate::worlds::key_of(&player.get_world());
     let near = doors_near(&world_name, [pos.0, pos.1, pos.2], PLAYER_DROP_RADIUS);
     if near.is_empty() {
         debug!("player drop of {item_name} at {pos:?} in {world_name}: no portal door within {PLAYER_DROP_RADIUS} blocks");
@@ -420,7 +421,7 @@ fn on_pickup(server: &Server, picker_entity: i32, item_name: &str) {
         .and_then(|pid| server.get_player_by_uuid(state::uuid_from_player_id(pid)))
         .map(|p| {
             let pos = p.get_position();
-            (p.get_world().get_name(), [pos.0, pos.1, pos.2])
+            (crate::worlds::key_of(&p.get_world()), [pos.0, pos.1, pos.2])
         });
     let out = state::with_entity_transfer(|s| {
         let ids = s
@@ -825,6 +826,7 @@ fn track_resolved(created: u64, entry: Tracked<ItemStack>) {
     }
 }
 
+// UPSTREAM I2: read an item entity's stack: helper pickup (v0.2 entity.get-item-stack)
 /// Confirms the hand delta and binds exactly one new item entity near the eye position.
 fn resolve_one(
     server: &Server,
@@ -836,7 +838,7 @@ fn resolve_one(
         .get_player_by_uuid(state::uuid_from_player_id(PlayerId::from_u128(pending.player)))
         .ok_or(DropRejected::HandChanged)?;
     calls.add(2);
-    if player.get_world().get_name() != pending.world {
+    if crate::worlds::key_of(&player.get_world()) != pending.world {
         return Err(DropRejected::HandChanged);
     }
     calls.add(1);
@@ -1000,7 +1002,7 @@ fn transfer_outside(
             return false;
         };
         calls.add(1);
-        if ctx.server.get_world_by_name(rec.world()).is_none() {
+        if crate::worlds::by_key(ctx.server, rec.world()).is_none() {
             warn!("item leaving jar {from_jar}: the jar's outside world is not loaded");
             return false;
         }
@@ -1106,7 +1108,7 @@ fn insert_into_ender_chest(server: &Server, pid: PlayerId, stack: ItemStack) -> 
 }
 
 fn insert_into_container_block(server: &Server, world_name: &str, pos: [i32; 3], stack: ItemStack) -> Option<ItemStack> {
-    let Some(world) = server.get_world_by_name(world_name) else {
+    let Some(world) = crate::worlds::by_key(server, world_name) else {
         return Some(stack);
     };
     if world.get_chunk(pos[0] >> 4, pos[2] >> 4).is_none() {

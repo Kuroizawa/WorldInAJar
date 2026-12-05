@@ -167,7 +167,7 @@ pub fn check_interior_incremental() -> Result<(), String> {
     let rec = wiaj_core::record::JarRecord::new(
         jar,
         None,
-        "world",
+        "world|minecraft:overworld",
         10,
         64,
         20,
@@ -274,18 +274,18 @@ pub fn check_mirror_cycle(server: &Server) -> Result<(), String> {
 /// `sleeper_flow`: a sleeping body is created, registered, replaced by a move and removed by a
 /// wake; nothing stays registered.
 pub fn check_sleeper_flow(server: &Server) -> Result<(), String> {
-    if server.get_world_by_name("world").is_none() {
+    if crate::worlds::by_key(server, "world|minecraft:overworld").is_none() {
         return Ok(());
     }
     let who = PlayerId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_00a1);
     let pos = [4096.5, 200.0, 4096.5];
-    if !mirrors::sleep_outside(server, who, "SleepyBot", "world", pos, 90.0) {
+    if !mirrors::sleep_outside(server, who, "SleepyBot", "world|minecraft:overworld", pos, 90.0) {
         return Err("sleep_outside failed".into());
     }
     if mirrors::sleeper_count() != 1 {
         return Err(format!("{} sleepers after sleep_outside", mirrors::sleeper_count()));
     }
-    if !mirrors::move_sleeper(server, who, "SleepyBot", "world", [4100.5, 200.0, 4096.5], 0.0) || mirrors::sleeper_count() != 1 {
+    if !mirrors::move_sleeper(server, who, "SleepyBot", "world|minecraft:overworld", [4100.5, 200.0, 4096.5], 0.0) || mirrors::sleeper_count() != 1 {
         return Err("move_sleeper did not replace the body".into());
     }
     mirrors::wake(server, who);
@@ -308,12 +308,12 @@ pub fn check_sleeper_flow(server: &Server) -> Result<(), String> {
 /// `interior_scan_cost`: reads and computes the outside view of a jar at the default radius 12
 /// through the real job, with the real host read, and reports the cost (the numbers of plan 10 D).
 pub fn check_scan_cost(server: &Server) -> Result<(), String> {
-    let world = server.get_world_by_name("world").ok_or("no overworld")?;
+    let world = crate::worlds::by_key(server, "world|minecraft:overworld").ok_or("no overworld")?;
     let assembly = JarAssembly::single();
     let radius = 12;
     let offsets = outside_offsets(radius, 1, 1, 1);
     let params = JobParams {
-        key: occlusion_key("world", [0, 120, 0], radius, 4, &assembly),
+        key: occlusion_key("world|minecraft:overworld", [0, 120, 0], radius, 4, &assembly),
         assembly,
         scale: 4,
         radius,

@@ -35,7 +35,7 @@ const SYNC_COMPOSE_MAX_NON_UNIFORM_SECTIONS: usize = 64;
 /// Sections processed per slice before re-checking the tick budget during async `Job::Compose`.
 const ASYNC_COMPOSE_SLICE_SECTIONS: usize = 4;
 
-fn cell_file(cell: i32) -> String {
+pub(crate) fn cell_file(cell: i32) -> String {
     format!("{}/{cell}.wjs", storage::CELLS_DIR)
 }
 
@@ -43,7 +43,7 @@ fn cell_file(cell: i32) -> String {
 ///
 /// Returns `true` if `cell` is now in the cache, `false` if no file exists (or the file was
 /// corrupt and quarantined). Never holds `snapshots` across disk I/O or host palette calls.
-fn ensure_loaded(cell: i32) -> bool {
+pub(crate) fn ensure_loaded(cell: i32) -> bool {
     let status = state::with_snapshots(|cache| {
         if let Some(entry) = cache.entries.get_mut(&cell) {
             cache.access_clock = cache.access_clock.wrapping_add(1);
@@ -82,16 +82,16 @@ fn ensure_loaded(cell: i32) -> bool {
                 let moved = match storage::quarantine(&rel) {
                     Ok(dst) => dst,
                     Err(q_err) => {
-                        error!("Failed to quarantine corrupt snapshot {rel}: {q_err}");
+                        storage::report_problem(&format!("Failed to quarantine corrupt snapshot {rel}: {q_err}"));
                         format!("{rel} (quarantine failed)")
                     }
                 };
-                error!("Snapshot {rel} is corrupt and was moved to {moved}; treating as empty ({err})");
+                storage::report_problem(&format!("Snapshot {rel} is corrupt and was moved to {moved}; treating as empty ({err})"));
                 None
             }
         },
         Err(err) => {
-            error!("Failed to read snapshot {rel}: {err}; treating as empty");
+            storage::report_problem(&format!("Failed to read snapshot {rel}: {err}; treating as empty"));
             None
         }
     };
@@ -195,7 +195,7 @@ pub fn put(cell: i32, mut snapshot: Snapshot) {
         );
     });
 
-    if save_snapshot_to_disk(cell, &to_save) {
+    if save_snapshot_to_disk(cell, &to_save, true) {
         state::with_snapshots(|cache| {
             if let Some(entry) = cache.entries.get_mut(&cell)
                 && entry.snapshot.version() == version
@@ -307,7 +307,7 @@ fn evict_if_needed() {
             EvictStep::Done => break,
             EvictStep::EvictedClean => continue,
             EvictStep::SaveThenEvict(cell, version, snap) => {
-                if save_snapshot_to_disk(cell, &snap) {
+                if save_snapshot_to_disk(cell, &snap, true) {
                     state::with_snapshots(|cache| {
                         if let Some(entry) = cache.entries.get(&cell)
                             && entry.snapshot.version() == version
@@ -369,7 +369,7 @@ pub fn flush_dirty(force: bool) {
         due.into_iter().map(|(_, cell, version, snap)| (cell, version, snap)).collect();
 
     for (cell, version, snap) in due {
-        if save_snapshot_to_disk(cell, &snap) {
+        if save_snapshot_to_disk(cell, &snap, force) {
             state::with_snapshots(|cache| {
                 if let Some(entry) = cache.entries.get_mut(&cell)
                     && entry.snapshot.version() == version
@@ -388,10 +388,15 @@ pub fn tick_flush(_server: &Server, _budget: &mut Budget) {
     flush_dirty(false);
 }
 
-fn save_snapshot_to_disk(cell: i32, snap: &Snapshot) -> bool {
+fn save_snapshot_to_disk(cell: i32, snap: &Snapshot, durable: bool) -> bool {
     let bytes = snapshot_codec::encode(snap, &palette::state_to_string);
     let rel = cell_file(cell);
-    match storage::write_atomic_bytes(&rel, &bytes) {
+    let written = if durable {
+        storage::write_atomic_bytes(&rel, &bytes)
+    } else {
+        storage::write_atomic_bytes_unsynced(&rel, &bytes)
+    };
+    match written {
         Ok(()) => {
             debug!(
                 "snapshot saved cell={cell} sections={} block_entities={}",
@@ -765,7 +770,7 @@ pub fn step_compose(_server: &Server, budget: &mut Budget) {
 }
 
 /// Returns `true` if there is still compose work remaining after this call.
-fn advance_compose_job_by_token(token: u64, mut budget: Option<&mut Budget>) -> bool {
+fn advance_compose_job_by_token(token: u64, budget: Option<&mut Budget>) -> bool {
     let mut active = state::with_snapshots(|cache| {
         let pos = cache.compose_jobs.iter().position(|j| j.token == token)?;
         Some(cache.compose_jobs.remove(pos))
@@ -776,7 +781,7 @@ fn advance_compose_job_by_token(token: u64, mut budget: Option<&mut Budget>) -> 
         return state::with_snapshots(|c| !c.compose_jobs.is_empty()).unwrap_or(false);
     };
 
-    let finished = match budget.as_deref_mut() {
+    let finished = match budget {
         None => {
             // Synchronous first-step completion.
             job_entry.job.step(usize::MAX)

@@ -105,6 +105,7 @@ pub fn drop_stack(
     outcome.result
 }
 
+// UPSTREAM I1: drop an arbitrary stack: bat death-drop + barrel scatter (v0.2 world.drop-item)
 /// [`drop_stack`] that also reports the new entities and a copy of the stack (Plan 08 A4).
 ///
 /// With `natural = false` every new item entity is moved to exactly `pos` and gets `velocity`
@@ -121,7 +122,7 @@ pub fn drop_stack_ex(
     let Some(block) = floor_block(pos) else {
         return DropOutcome::failed(format!("non-finite or out-of-range drop position {pos:?}"));
     };
-    let Some(world) = server.get_world_by_name(world_name) else {
+    let Some(world) = crate::worlds::by_key(server, world_name) else {
         return DropOutcome::failed(format!("world '{world_name}' is not loaded"));
     };
     let Some(barrel) = barrel_state_id() else {

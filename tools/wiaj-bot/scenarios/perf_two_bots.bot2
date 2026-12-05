@@ -1,0 +1,32 @@
+# Plan 13 F: the occupant of perf_two_bots.scn.
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+console tellraw @a "PERF_B_READY"
+anchor
+expect_chat "PERF_A_PLACED" 60s
+move ~0.5 ~ ~0.5
+wait 10t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 20t
+cmd fill ~-4 ~ ~-4 ~4 ~4 ~4 minecraft:gold_block hollow
+wait 10t
+cmd summon minecraft:cow ~2 ~ ~2
+wait 1s
+save_pos inside
+console tellraw @a "PERF_B_INSIDE"
+walk $inside:2,0,0 0.1
+walk $inside:-2,0,0 0.1
+walk $inside:2,0,0 0.1
+walk $inside:-2,0,0 0.1
+walk $inside:2,0,0 0.1
+walk $inside:-2,0,0 0.1
+walk $inside:2,0,0 0.1
+walk $inside:-2,0,0 0.1
+walk $inside:2,0,0 0.1
+walk $inside:-2,0,0 0.1
+walk $inside:2,0,0 0.1
+walk $inside:-2,0,0 0.1
+expect_chat "PERF_A_DONE" 120s
+expect_connected

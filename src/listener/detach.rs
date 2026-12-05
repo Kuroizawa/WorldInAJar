@@ -28,7 +28,7 @@ use crate::{drop, hooks, items, lore, state};
 /// `detachPart(player, oldJar, clicked)` (spec03 §A.32 steps 1-4) followed by
 /// `applyDetachment`.
 pub fn detach_part(server: &Server, player: Option<&Player>, jar: &JarRecord, pos: [i32; 3]) {
-    let Some(world) = server.get_world_by_name(jar.world()) else {
+    let Some(world) = crate::worlds::by_key(server, jar.world()) else {
         return;
     };
     let fail = |message: Option<&str>| {

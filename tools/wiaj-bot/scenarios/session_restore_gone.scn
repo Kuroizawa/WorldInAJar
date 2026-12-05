@@ -1,0 +1,31 @@
+# file: sessions.json=fixtures/session_gone_jar.json
+# Plan 13 D4 + D5: a player whose jar was destroyed while they were offline.
+# sessions.json holds a session of a jar that does not exist (a legacy-style entry with the
+# fallback "world|minecraft:the_nether" 100.5 70 100.5). On join (Pumpkin puts the player into
+# the main world at the saved interior coordinates) the restore finds no jar: the player gets
+# "The jar you were in no longer exists." and is moved to the jar's last anchor, in the nether.
+# Then the give-up path of a restore (selftest hook) moves the player to its fallback too.
+
+# --- D4
+expect_world_change 15s
+expect_dimension minecraft:the_nether
+expect_chat "The jar you were in no longer exists."
+expect_near 100.5 70 100.5 6
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+
+# --- the session is gone: no restore on the next join (nothing pulls the player back)
+reconnect 2s
+wait 3s
+expect_no_chat "The jar you were in no longer exists." 2s
+
+# --- D5: the restore gave up (hook): moved to the fallback, with the message
+save_pos before_giveup
+console op {bot}
+wait 10t
+cmd jar selftest restore_giveup
+expect_log "SELFTEST OK restore_giveup"
+expect_chat "Your jar could not be loaded. You were moved to a safe location."
+expect_near $before_giveup:12,0,0 3
+expect_connected

@@ -27,6 +27,7 @@ mod recall;
 mod recipes;
 mod selftest;
 mod selftest_entities;
+mod selftest_hardening;
 mod selftest_mirrors;
 mod selftest_outside;
 mod selftest_preview;
@@ -38,6 +39,7 @@ mod spectator;
 mod state;
 mod storage;
 mod text;
+mod worlds;
 mod tick;
 mod transfer;
 
@@ -82,12 +84,16 @@ impl Plugin for WorldInAJar {
     }
 }
 
+// UPSTREAM S4: a trap kills the plugin until reload: panic-free code, no auto-restart (missing)
 fn load_inner(context: &Context) -> Result<(), String> {
     // Lifecycle order (Plan 02 K + Plan 03 B1 + Plan 04 C1/E5):
     // 1 init STATE (data folder) -> 2 config -> 3 repository, sessions, cells dir, deferred queue
     // -> 4 interior world & generator (before events/commands) -> 5 permissions -> 6 recipes
     // -> 7 events (recipes, interior, listener) -> 8 commands -> 9 tick task -> log summary.
     state::init(context.get_data_folder())?;
+    // World identity first: the persisted files are migrated to world keys while they are read.
+    let server = context.get_server();
+    worlds::init(&server);
     storage::load_config();
     storage::load_repo();
     preview::apply_config();
@@ -101,14 +107,10 @@ fn load_inner(context: &Context) -> Result<(), String> {
     interior::materialize::init();
     // Plan 10 C5: mirrors of a crashed run are orphans (needs the deferred queue).
     preview::mirrors::init();
-    let server = context.get_server();
     interior::init(&server);
     interior::materialize::warn_view_reach(&server);
     // Plan 11: the spectator return points (the first world's name is the default fallback).
-    let default_world = server
-        .get_all_worlds()
-        .first()
-        .map_or_else(|| "world".to_owned(), pumpkin_plugin_api::World::get_name);
+    let default_world = worlds::default_key(&server);
     let spectators = storage::load_spectators(&default_world);
     if spectators > 0 {
         info!("{spectators} spectator return point(s) loaded; the players are restored when they are online");

@@ -172,7 +172,7 @@ pub fn insert_into_attached_hoppers(
         Ok(p) if !p.is_empty() => p,
         _ => return (Some(stack), None),
     };
-    let Some(interior) = server.get_world_by_name(&world::world_name()) else {
+    let Some(interior) = crate::worlds::by_key(server, &world::world_name()) else {
         return (Some(stack), None);
     };
 

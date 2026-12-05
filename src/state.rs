@@ -141,6 +141,13 @@ pub struct JarScanCursor {
     pub hot: VecDeque<[i16; 3]>,
     pub hot_set: HashSet<[i16; 3]>,
     pub pending_be: VecDeque<[i32; 3]>,
+    /// A section changed since the round-robin pass began (plan 13 F quiet backoff).
+    pub pass_changed: bool,
+    /// Consecutive complete round-robin passes without any change.
+    pub quiet_passes: u32,
+    /// The round-robin pass does not start another section before this tick; hot (edited)
+    /// sections and a section in progress are never delayed.
+    pub next_pass_tick: u64,
 }
 
 /// A section scan in progress: rows `0..next_row` are in `states` (Workflow R4: the scanner never

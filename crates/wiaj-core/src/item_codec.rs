@@ -213,6 +213,55 @@ pub fn decode_parts(encoded: &[i32]) -> Result<JarAssembly, CoreError> {
     JarAssembly::new(parts)?.normalized()
 }
 
+/// Decodes the legacy flat 4-int part tuples `(x, z, width, depth)` (single layer: `y = 0`,
+/// `height = 1`) into a validated, normalized [`JarAssembly`].
+///
+/// Java: `JarItems.assembly` (legacy path, spec01 §13.5 step 4).
+pub fn decode_legacy_parts(encoded: &[i32]) -> Result<JarAssembly, CoreError> {
+    if encoded.is_empty() || !encoded.len().is_multiple_of(4) {
+        return Err(CoreError::InvalidArgument(
+            "Encoded legacy jar parts must be a non-empty multiple of 4 integers".to_owned(),
+        ));
+    }
+    let mut parts = Vec::with_capacity(encoded.len() / 4);
+    for &[x, z, w, d] in encoded.as_chunks::<4>().0 {
+        parts.push(JarPart::new(x, 0, z, w, 1, d)?);
+    }
+    JarAssembly::new(parts)?.normalized()
+}
+
+/// Recognizes a jar item's assembly exactly like Java `JarItems.assembly` (spec01 §13.5):
+///
+/// 1. `parts_version >= 2` with a non-empty `parts` array of a multiple of 6 ints: the v2 6-int
+///    tuples; invalid geometry (non-positive size, overlap, overflow) → `None`;
+/// 2. no or an older version with a non-empty array of a multiple of 4 ints: the legacy 4-int
+///    tuples; invalid geometry → `None`;
+/// 3. anything else (no array, empty array, a length that does not fit the version): the
+///    rectangle `width × depth` from `jar_width` / `jar_depth` (absent = `1`, at least `1`).
+#[must_use]
+pub fn decode_item_assembly(
+    parts_version: Option<i32>,
+    parts: Option<&[i32]>,
+    width: Option<i32>,
+    depth: Option<i32>,
+) -> Option<JarAssembly> {
+    if let (Some(v), Some(encoded)) = (parts_version, parts)
+        && v >= PARTS_FORMAT_VERSION
+        && !encoded.is_empty()
+        && encoded.len().is_multiple_of(6)
+    {
+        return decode_parts(encoded).ok();
+    }
+    if let Some(encoded) = parts
+        && parts_version.is_none_or(|v| v < PARTS_FORMAT_VERSION)
+        && !encoded.is_empty()
+        && encoded.len().is_multiple_of(4)
+    {
+        return decode_legacy_parts(encoded).ok();
+    }
+    JarAssembly::rectangle(width.unwrap_or(1).max(1), depth.unwrap_or(1).max(1)).ok()
+}
+
 /// What a stack is, as far as jar items go (plan 12 D). Every place that recognizes a jar item
 /// goes through the plugin's `items::classify`, which builds this value from the item's custom
 /// data and the repository's epoch for the jar.
@@ -293,6 +342,40 @@ mod tests {
                 JarPart::new(2, 0, 0, 2, 1, 1).unwrap(),
             ]
         );
+    }
+
+    // Plan 13 D2 (spec01 §13.5): the recognition order of Java's `JarItems.assembly`.
+    #[test]
+    fn item_assembly_follows_the_java_decision_order() {
+        let v2 = [0, 0, 0, 2, 1, 1, 0, 0, 1, 1, 1, 1];
+        let a = decode_item_assembly(Some(2), Some(&v2), Some(9), Some(9)).unwrap();
+        assert_eq!(a.parts().len(), 2);
+        // legacy 4-int tuples (x, z, w, d): flat parts, y = 0, height 1; no version or version 1
+        let legacy = [0, 0, 2, 1, 0, 1, 1, 1];
+        for version in [None, Some(1), Some(0), Some(-5)] {
+            let a = decode_item_assembly(version, Some(&legacy), None, None).unwrap();
+            assert_eq!(a.parts().len(), 2, "version {version:?}");
+            assert!(a.parts().iter().all(|p| p.y() == 0 && p.height() == 1));
+        }
+        // a v2 array under an old version is read as 4-int tuples only when 4 divides it
+        assert_eq!(decode_item_assembly(None, Some(&[0, 0, 0, 1, 1, 1]), Some(3), Some(2)).unwrap().parts().len(), 1);
+        let rect = decode_item_assembly(None, Some(&[0, 0, 0, 1, 1, 1]), Some(3), Some(2)).unwrap();
+        assert_eq!((rect.width(), rect.depth()), (3, 2), "6 ints without a version: the width x depth fallback");
+        // version 2 with a length that does not fit: the fallback rectangle
+        let f = decode_item_assembly(Some(2), Some(&[1, 2, 3, 4, 5]), Some(2), None).unwrap();
+        assert_eq!((f.width(), f.depth()), (2, 1));
+        // no data at all: a single cell; width/depth below 1 count as 1
+        assert_eq!(decode_item_assembly(None, None, None, None).unwrap(), JarAssembly::single());
+        let one = decode_item_assembly(Some(2), Some(&[]), Some(0), Some(-4)).unwrap();
+        assert_eq!((one.width(), one.depth()), (1, 1));
+        // invalid geometry in a recognized array is a refusal, not a fallback
+        assert!(decode_item_assembly(Some(2), Some(&[0, 0, 0, 0, 1, 1]), Some(2), Some(2)).is_none());
+        assert!(decode_item_assembly(None, Some(&[0, 0, 0, 1]), Some(2), Some(2)).is_none());
+        assert!(decode_item_assembly(None, Some(&[0, 0, 2, 1, 1, 0, 1, 1]), Some(2), Some(2)).is_none(), "overlap");
+        // overflow never panics
+        assert!(decode_item_assembly(Some(2), Some(&[i32::MAX, 0, 0, 2, 1, 1]), None, None).is_none());
+        // the decoder is the only way an old item is read: the 6-int path is unchanged
+        assert_eq!(decode_item_assembly(Some(2), Some(&encode_parts(&a)), None, None).unwrap(), a);
     }
 
     #[test]

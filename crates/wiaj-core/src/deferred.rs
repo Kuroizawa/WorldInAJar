@@ -85,7 +85,7 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, CoreError> {
     }
     let mut out = Vec::with_capacity((bytes.len() / 4).saturating_mul(3));
     let total_chunks = bytes.len() / 4;
-    for (chunk_idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (chunk_idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = chunk_idx + 1 == total_chunks;
         let c0 = chunk.first().copied().unwrap_or(0);
         let c1 = chunk.get(1).copied().unwrap_or(0);
@@ -798,7 +798,7 @@ impl Queue {
 
         for we in doc.entries {
             let action = we.action.into_action()?;
-            let wid = q.intern_world(&we.world);
+            let wid = q.intern_world(&crate::world_key::canonical(&we.world));
             let (cx, cz) = action.chunk_coords();
             if we.id > max_id {
                 max_id = we.id;
@@ -818,7 +818,7 @@ impl Queue {
                 max_id = ws.id;
             }
             q.stuck.push(StuckEntry {
-                world: ws.world,
+                world: crate::world_key::canonical(&ws.world),
                 id: ws.id,
                 created_tick_epoch: ws.created_tick_epoch,
                 attempts: ws.attempts,
@@ -1377,5 +1377,17 @@ mod tests {
         assert!(restored.remove_by_id(id_rm_item));
         assert!(restored.remove_by_id(id_rm_entity));
         assert!(restored.is_empty());
+    }
+
+    #[test]
+    fn legacy_bare_world_of_a_queued_action_means_the_overworld() {
+        let mut q = Queue::new();
+        q.push("world", Action::SetBlock { pos: [1, 64, 2], state: "minecraft:stone".into() });
+        let legacy = q.to_json().unwrap();
+        assert!(legacy.contains("\"world\""));
+        let mut back = Queue::from_json(&legacy).unwrap();
+        assert!(back.has_pending("world|minecraft:overworld", 0, 0));
+        assert!(!back.has_pending("world", 0, 0));
+        assert_eq!(back.take_chunk("world|minecraft:overworld", 0, 0).len(), 1);
     }
 }

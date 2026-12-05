@@ -17,6 +17,7 @@ use pumpkin_plugin_api::{Context, Server};
 use crate::permissions::perm;
 use crate::text::{self, msg};
 
+// UPSTREAM K3: only safe ArgumentTypes (Uuid and others trap) (missing)
 struct UsageHandler;
 
 impl CommandHandler for UsageHandler {
@@ -31,6 +32,7 @@ impl CommandHandler for UsageHandler {
     }
 }
 
+// UPSTREAM K2: CommandNode::require traps: permission checks inside handlers (missing)
 /// Registers `/jar` (aliases `worldinajar`, `wiaj`) and its full subcommand tree.
 ///
 /// Permissions are checked inside every handler (not via `CommandNode::require*`, which traps).
@@ -92,6 +94,8 @@ pub fn register_all(context: &Context) -> Result<(), String> {
                     .execute(selftest::LiveCheckHandler { content: true }),
             )
             .then(CommandNode::literal("legacy").execute(selftest::LegacyHandler))
+            .then(CommandNode::literal("styled_item").execute(selftest::StyledItemHandler))
+            .then(CommandNode::literal("restore_giveup").execute(selftest::RestoreGiveUpHandler))
             .then(
                 CommandNode::literal("marker").then(
                     CommandNode::argument("spec", &ArgumentType::String(StringType::Greedy))

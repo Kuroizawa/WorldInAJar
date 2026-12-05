@@ -150,7 +150,7 @@ pub fn check_idle(server: &Server) -> Result<(), String> {
     let before = outside::stats();
     let calls_before = crate::preview::stats().host_calls;
     outside::transport_block("selftest_nowhere", [0, 0, 0]);
-    outside::transport_block("world", [i32::MAX / 2, 64, i32::MAX / 2]);
+    outside::transport_block("world|minecraft:overworld", [i32::MAX / 2, 64, i32::MAX / 2]);
     for _ in 0..5 {
         outside::tick(server, &mut budget());
     }

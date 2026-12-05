@@ -407,7 +407,7 @@ pub fn lookup(jar: JarId, layout: &Layout, offsets: &[[i32; 3]]) -> Option<Arc<V
             if expected {
                 warn!("Outside cache {rel} is corrupt (expected by the selftest) and was moved to {moved} ({err})");
             } else {
-                error!("Outside cache {rel} is corrupt and was moved to {moved}; it is rebuilt at the next capture ({err})");
+                storage::report_problem(&format!("Outside cache {rel} is corrupt and was moved to {moved}; it is rebuilt at the next capture ({err})"));
             }
             state::with_outside(|o| o.cache.mark_absent(jar));
             None
@@ -450,7 +450,12 @@ pub fn flush(force: bool) {
         };
         let encode_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let rel = file_of(jar);
-        match storage::write_atomic_bytes(&rel, &bytes) {
+        let written = if force {
+            storage::write_atomic_bytes(&rel, &bytes)
+        } else {
+            storage::write_atomic_bytes_unsynced(&rel, &bytes)
+        };
+        match written {
             Ok(()) => {
                 let budget = cache_budget();
                 state::with_outside(|o| {
@@ -599,7 +604,7 @@ fn begin(server: &Server, cfg: &wiaj_core::config::Config, jar: JarId, now: u64)
             }
         }
     };
-    let Some(world) = server.get_world_by_name(rec.world()) else {
+    let Some(world) = crate::worlds::by_key(server, rec.world()) else {
         count_host(1);
         return;
     };
@@ -667,7 +672,7 @@ fn step_jobs(server: &Server, budget: &mut Budget, cfg: &wiaj_core::config::Conf
         let Some(mut cr) = state::with_outside(|o| o.jobs.remove(&jar)).flatten() else {
             continue;
         };
-        let Some(world) = server.get_world_by_name(&cr.layout.world) else {
+        let Some(world) = crate::worlds::by_key(server, &cr.layout.world) else {
             count_host(1);
             continue;
         };

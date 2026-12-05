@@ -84,6 +84,7 @@ impl CommandHandler for BackHandler {
     }
 }
 
+// UPSTREAM G4: no API to close a GUI (v0.2 player.close-inventory)
 /// `open(player)` (spec02 §5.5): the jars whose last holder is the player, sorted by the jar id's
 /// string. Nothing to show: `§cNo jars remember you as their last holder.`
 pub fn open(player: &Player) {
@@ -117,7 +118,7 @@ fn display_item(jar: &JarRecord) -> ItemStack {
     let stack = ItemStack::new(item_codec::JAR_MATERIAL, 1);
     stack.set_custom_name(Some(text::legacy(jar.name().unwrap_or(item_codec::ITEM_NAME))));
     let second = if jar.placed() {
-        msg::back_placed(jar.world(), jar.x(), jar.y(), jar.z())
+        msg::back_placed(&wiaj_core::world_key::display_name(jar.world()), jar.x(), jar.y(), jar.z())
     } else {
         msg::BACK_LORE_LOOSE.to_owned()
     };
@@ -135,6 +136,7 @@ fn named_item(key: &str, name: &str) -> ItemStack {
     stack
 }
 
+// UPSTREAM G3: no GUI identity in click events: per-player open-menu map (missing)
 /// Opens page `page` of the menu for `jars` (the whole sorted list) and remembers it. A page past
 /// the end shows the last one. An empty list (the last remembered jar was just recalled) shows an
 /// info item instead of closing, because a plugin cannot close a menu.
@@ -190,6 +192,7 @@ fn slot_u32(slot: usize) -> u32 {
 
 struct BackClick;
 
+// UPSTREAM G2: click events apply only `cancelled` (missing)
 impl EventHandler<InventoryClickEvent> for BackClick {
     fn handle(&self, _server: Server, mut event: EventData<InventoryClickEvent>) -> EventData<InventoryClickEvent> {
         let pid = pid_of(&event.player);

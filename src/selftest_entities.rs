@@ -61,7 +61,7 @@ pub fn check_item_tracking_idle(server: &Server) -> Result<(), String> {
         // A pending drop that is not due yet costs nothing.
         let pending = PendingDrop {
             player: 1,
-            world: "world".to_owned(),
+            world: "world|minecraft:overworld".to_owned(),
             eye: [0.0, 64.0, 0.0],
             item_key: "stone".to_owned(),
             event_count: 1,
@@ -92,7 +92,7 @@ pub fn check_item_tracking_idle(server: &Server) -> Result<(), String> {
         // The tracking rules, with real stack handles.
         let entry = |id: u32, key: &str| Tracked {
             entity: id,
-            world: "world".to_owned(),
+            world: "world|minecraft:overworld".to_owned(),
             item_key: key.to_owned(),
             count: 2,
             pos: [5_000_000.0, 64.0, 5_000_000.0],
@@ -154,7 +154,7 @@ pub fn check_mob_scan_idle(server: &Server) -> Result<(), String> {
     let far = mobs::run_phase(
         server,
         &[
-            snapshot(PlayerId::from_u128(PLAYER_FAR), "world", [5_000_000.5, 70.0, 5_000_000.5]),
+            snapshot(PlayerId::from_u128(PLAYER_FAR), "world|minecraft:overworld", [5_000_000.5, 70.0, 5_000_000.5]),
             snapshot(PlayerId::from_u128(PLAYER_FAR), world::world_name().as_str(), [9_000_000.5, 70.0, 5.5]),
         ],
         now,
@@ -169,7 +169,7 @@ pub fn check_mob_scan_idle(server: &Server) -> Result<(), String> {
     let layout = world::active_layout();
     let occupant = PlayerId::from_u128(PLAYER_OCCUPANT);
     let jar = JarId::from_u128(ID_MOB);
-    let rec = record(jar, CELL_MOB, Some(Face::North), &JarAssembly::single(), false, "world")?;
+    let rec = record(jar, CELL_MOB, Some(Face::North), &JarAssembly::single(), false, "world|minecraft:overworld")?;
     let geo = wiaj_core::interior_geo::CellGeo::from_record_with_layout(&rec, layout.stride, layout.gap, layout.base_y);
     state::with_repo(|r| r.put(rec));
     state::with_sessions(|s| {
@@ -455,7 +455,7 @@ pub fn check_hopper_live(server: &Server) -> Result<bool, String> {
     }
     let jars: Vec<wiaj_core::record::JarRecord> = state::with_repo(|r| r.all().filter(|j| j.has_portal()).cloned().collect())
         .unwrap_or_default();
-    let Some(interior) = server.get_world_by_name(&world::world_name()) else {
+    let Some(interior) = crate::worlds::by_key(server, &world::world_name()) else {
         return Ok(false);
     };
     for rec in jars {
@@ -522,7 +522,7 @@ pub fn check_drop_live(server: &Server) -> Result<bool, String> {
     let Some(player) = server
         .get_all_players()
         .into_iter()
-        .find(|p| p.get_world().get_name() == interior_name)
+        .find(|p| crate::worlds::key_of(&p.get_world()) == interior_name)
     else {
         return Ok(false);
     };

@@ -803,7 +803,7 @@ pub fn prepare_entry(server: &Server, rec: &JarRecord) {
     if state::with_preview(|p| p.interior.scenes.get(&id).is_none_or(|s| s.job.is_some())).unwrap_or(true) {
         return;
     }
-    let Some(outside) = server.get_world_by_name(rec.world()) else {
+    let Some(outside) = crate::worlds::by_key(server, rec.world()) else {
         return;
     };
     let min_y = outside.get_min_y();
@@ -1000,7 +1000,7 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
         ctx.viewer_pos = viewer_anchor(jid);
 
         // The outside world must be there, and every chunk of the box loaded (R3).
-        let outside = server.get_world_by_name(&ctx.world);
+        let outside = crate::worlds::by_key(server, &ctx.world);
         note_host_calls(1);
         let Some(outside) = outside else {
             state::with_preview(|p| {

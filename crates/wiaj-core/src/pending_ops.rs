@@ -503,7 +503,7 @@ mod tests {
         JarRecord::new(
             JarId::from_u128(id),
             None,
-            "world",
+            "world|minecraft:overworld",
             10,
             64,
             20,

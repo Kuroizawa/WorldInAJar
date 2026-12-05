@@ -441,13 +441,13 @@ fn ensure_map(cell: i32, geo: &CellGeo) {
             }
             Err(err) => {
                 let moved = storage::quarantine(&rel).unwrap_or_else(|_| format!("{rel} (quarantine failed)"));
-                error!("{rel} is corrupt and was moved to {moved}; the cell is treated as unmaterialized ({err})");
+                storage::report_problem(&format!("{rel} is corrupt and was moved to {moved}; the cell is treated as unmaterialized ({err})"));
                 None
             }
         },
         Ok(None) => None,
         Err(err) => {
-            error!("failed to read {rel}: {err}; the cell is treated as unmaterialized");
+            storage::report_problem(&format!("failed to read {rel}: {err}; the cell is treated as unmaterialized"));
             None
         }
     };
@@ -664,7 +664,7 @@ fn tick_guards(server: &Server, world: &World, pitch: i32, now: u64) {
             state::with_materialize(|m| m.guards.remove(&id));
             continue;
         };
-        let in_interior = player.get_world().get_name() == interior_name;
+        let in_interior = crate::worlds::key_of(&player.get_world()) == interior_name;
         if !in_interior {
             // A frozen player who left the interior world (exit, death...) is released at once; a
             // player whose world change is still in flight is waited for.
@@ -780,8 +780,8 @@ fn discover(world: &World, players: &[(i32, i32)], vd: i32, pitch: i32) {
     for &(pcx, pcz) in players {
         let x0 = pcx.saturating_sub(reach).saturating_mul(16).max(0);
         let z0 = pcz.saturating_sub(reach).saturating_mul(16).max(0);
-        let x1 = pcx.saturating_add(reach + 1).saturating_mul(16);
-        let z1 = pcz.saturating_add(reach + 1).saturating_mul(16);
+        let x1 = pcx.saturating_add(reach.saturating_add(1)).saturating_mul(16);
+        let z1 = pcz.saturating_add(reach.saturating_add(1)).saturating_mul(16);
         // Every pitch square the window overlaps.
         for gz in (z0 / pitch)..=(z1 / pitch) {
             for gx in (x0 / pitch)..=(x1 / pitch) {
@@ -851,7 +851,7 @@ pub fn tick(server: &Server, budget: &mut Budget) {
         (m.active.is_some() || !m.pending.is_empty(), !m.guards.is_empty())
     })
     .unwrap_or((false, false));
-    let discovery_due = now % DISCOVERY_INTERVAL_TICKS == 0;
+    let discovery_due = now.is_multiple_of(DISCOVERY_INTERVAL_TICKS);
     if !busy && !guarded && !discovery_due {
         return;
     }
@@ -871,7 +871,7 @@ pub fn tick(server: &Server, budget: &mut Budget) {
     if chunk_positions.is_empty() && !busy && !guarded {
         return;
     }
-    let Some(world) = server.get_world_by_name(&interior_name) else {
+    let Some(world) = crate::worlds::by_key(server, &interior_name) else {
         return;
     };
     let pitch = interior_world::active_layout().pitch();
@@ -1169,7 +1169,7 @@ fn run_writes(world: &World, job: &mut ActiveJob, deadline: Instant, barrier: u1
                     world.set_block_state(bp, state, cheap_flags());
                     job.writes += 1;
                     job.content_writes += 1;
-                    if job.content_writes % WRITES_PER_LOAD_CHECK == 0
+                    if job.content_writes.is_multiple_of(WRITES_PER_LOAD_CHECK)
                         && world.get_chunk(job.cx, job.cz).is_none()
                     {
                         result = RunResult::Unloaded;
