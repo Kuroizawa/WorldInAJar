@@ -101,6 +101,14 @@ reviewer can diff behavior against the spec.
   forbidden: other servers (the owner's playtest server, other agents' test servers) run on this
   machine. Stop only processes whose PID you started yourself (the scripts do this for you).
 
+- **R15 Never write to `/tmp`.** `/tmp` is a RAM disk on this machine; build output, clones and
+  server copies there exhaust memory (it has crashed the owner's machine). This includes any
+  session "scratchpad" directory under `/tmp` that your harness offers — do not use it for
+  anything larger than a few kilobytes of notes. Put every scratch file, clone, extra
+  `CARGO_TARGET_DIR`, server copy and download under `~/.cache/wiaj-scratch/<your-task>/`
+  (on disk) or under the repository's git-ignored `target/` directory, and delete what you no
+  longer need when you finish.
+
 ## 5. Testing
 There is no human at a Minecraft client during your task, but there **is** a headless bot client:
 - `scripts/bot-test.sh [scenario…]` builds the plugin from the working tree, starts a throwaway
