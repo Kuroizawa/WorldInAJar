@@ -21,9 +21,11 @@ mod items;
 mod listener;
 mod lore;
 mod permissions;
+mod preview;
 mod recipes;
 mod selftest;
 mod selftest_entities;
+mod selftest_preview;
 mod selftest_transfer;
 mod state;
 mod storage;
@@ -60,8 +62,9 @@ impl Plugin for WorldInAJar {
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+    fn on_unload(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
         tick::stop();
+        preview::flush_all(&context.get_server());
         storage::force_save();
         info!("WorldInAJar {} unloaded", env!("CARGO_PKG_VERSION"));
         Ok(())
@@ -76,6 +79,7 @@ fn load_inner(context: &Context) -> Result<(), String> {
     state::init(context.get_data_folder())?;
     storage::load_config();
     storage::load_repo();
+    preview::apply_config();
     storage::load_sessions();
     if let Err(err) = storage::ensure_dir(storage::CELLS_DIR) {
         warn!("Failed to create cells directory '{}': {err}", storage::CELLS_DIR);

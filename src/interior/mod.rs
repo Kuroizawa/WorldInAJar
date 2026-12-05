@@ -9,14 +9,16 @@ pub mod scanner;
 pub mod service;
 pub mod world;
 
-/// Hook points invoked when a scanned interior section changes (Plan 04 D6; Plan 07 binds preview
-/// updates here).
+/// Hook points invoked when a scanned interior section changes (Plan 04 D6; Plan 09 binds the
+/// exterior preview here).
 pub mod preview_hooks {
     use wiaj_core::ids::JarId;
 
     /// Called after a section of `jar` changes during live scanning.
     #[inline]
-    pub fn section_changed(_jar: JarId, _section_key: [i16; 3]) {}
+    pub fn section_changed(jar: JarId, section_key: [i16; 3]) {
+        crate::preview::section_changed(jar, section_key);
+    }
 }
 
 #[allow(unused_imports)]

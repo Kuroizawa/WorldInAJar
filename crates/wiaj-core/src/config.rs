@@ -68,11 +68,13 @@ combination-max-millis-per-tick = 2.0
 # Viewer visibility and full entity-state reconciliation run on this interval.
 # Movement of previewed entities and player markers is synced every server tick.
 update-ticks = 5
-# Delay for event-driven block preview updates. 1 refreshes on the next server tick.
-# Nearby changes are coalesced into one refresh to keep rapid building responsive.
+# Minimum ticks between two resamples of one jar's miniature. 1 refreshes on the next server
+# tick; changes in between are coalesced into one resample and applied as a diff (only the
+# changed blocks are sent).
 block-update-ticks = 1
-# Block scenes use fingerprints and are only rebuilt when sampled block data changes.
-# This slower full scan catches block changes that do not emit a handled place/break event.
+# Accepted for compatibility with the Java config and ignored on Pumpkin: the miniature is built
+# from the jar's snapshot and the live interior scanner is the only source of changes, so no
+# periodic full rescan is needed.
 block-refresh-ticks = 100
 
 [preview.exterior]

@@ -6,6 +6,7 @@
 //!
 //! Exit code: 0 all assertions passed, 1 an assertion failed, 2 setup/connection error.
 
+mod entities;
 mod net;
 mod scenario;
 

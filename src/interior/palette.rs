@@ -181,3 +181,57 @@ fn query_state_facts_host(state_id: u16) -> (bool, bool) {
         None => (state_id == 0, false),
     }
 }
+
+/// Block names (without namespace) the exterior miniature never draws (spec04 §8.6
+/// `renderable(.., includeGlass = false)`: plain glass, barrier, structure void; air is excluded by
+/// the `is-air` flag). The host's `block-state.block-name` is the bare registry name (`glass`),
+/// not `minecraft:glass`; both spellings are accepted.
+const UNDRAWN_BLOCKS: [&str; 3] = ["glass", "barrier", "structure_void"];
+
+/// Records the exterior-preview facts of every state in `states` that is not known yet, one host
+/// lookup per distinct state (Plan 09 A1). Returns the number of host calls made.
+///
+/// * `occluding` (Bukkit `Material.isOccluding`: a full **opaque** cube) =
+///   `is-full-cube && opacity >= 15` of the host's `block-state` record (the light opacity is 15
+///   exactly for opaque full cubes). Glass (opacity 0), leaves and ice (1) and the barrier are full
+///   cubes that do not occlude. `is-solid-block` (the redstone-conductor flag) is *not* used: it is
+///   true for the barrier, which would make a solid jar look hollow.
+/// * `renderable_exterior` = not `is-air` and `block-name` not in [`UNDRAWN_BLOCKS`].
+///
+/// A state the host does not know (`None`) is recorded as neither occluding nor drawn.
+pub fn ensure_preview_facts(states: &[u16]) -> u32 {
+    let mut calls: u32 = 0;
+    for &state_id in states {
+        if state_id == 0 {
+            continue;
+        }
+        let known = state::with_palette(|p| p.facts.is_preview_known(state_id)).unwrap_or(true);
+        if known {
+            continue;
+        }
+        // Host lookup strictly outside any lock.
+        let (occluding, renderable) = match world::get_block_state_by_id(state_id) {
+            Some(bs) => (
+                bs.is_full_cube && bs.opacity >= 15,
+                !bs.is_air
+                    && !UNDRAWN_BLOCKS
+                        .contains(&bs.block_name.strip_prefix("minecraft:").unwrap_or(&bs.block_name)),
+            ),
+            None => (false, false),
+        };
+        calls = calls.saturating_add(1);
+        state::with_palette(|p| p.facts.record_preview(state_id, occluding, renderable));
+    }
+    calls
+}
+
+/// Returns the recorded `(occluding, renderable_exterior)` facts of `state_id` (selftest).
+#[must_use]
+pub fn preview_facts_of(state_id: u16) -> Option<(bool, bool)> {
+    state::with_palette(|p| {
+        p.facts
+            .is_preview_known(state_id)
+            .then(|| (p.facts.is_occluding(state_id), p.facts.is_renderable_exterior(state_id)))
+    })
+    .flatten()
+}

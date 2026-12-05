@@ -10,49 +10,63 @@ use wiaj_core::ids::JarId;
 use crate::state;
 use crate::tick::{self, Job};
 
-/// Preview-service hooks (filled in by Plan 07).
+/// Preview-service hooks (bodies in `crate::preview`, Plan 09).
 pub mod preview {
     use wiaj_core::ids::JarId;
 
-    /// Whether the preview service wants block-change notifications (Plan 07 flips this).
+    /// Whether the preview service wants block-change notifications.
     ///
     /// Handlers on the hot place/break paths only resolve the world name for
-    /// [`transport_block`] when this is `true`, so unrelated blocks cost no host call.
+    /// [`transport_block`] when this is `true`, so unrelated blocks cost no host call. The
+    /// exterior preview is driven by the interior scanner (`section_changed`) instead, so this
+    /// stays `false` (the interior view of plan 10 turns it on).
     #[inline]
     #[must_use]
     pub const fn active() -> bool {
         false
     }
 
-    /// Java: `PreviewService.transportBlock` (Plan 07).
+    /// Java: `PreviewService.transportBlock` (outside-world edits only matter to the interior view, Plan 10).
     #[inline]
     pub fn transport_block(_world: &str, _pos: [i32; 3]) {}
 
-    /// Java: `PreviewService.invalidate` (Plan 07).
+    /// Java: `PreviewService.invalidate`.
     #[inline]
-    pub fn invalidate(_jar: JarId) {}
+    pub fn invalidate(jar: JarId) {
+        crate::preview::invalidate(jar);
+    }
 
-    /// Java: `PreviewService.refresh` (Plan 07).
+    /// Java: `PreviewService.refresh`.
     #[inline]
-    pub fn refresh(_jar: JarId) {}
+    pub fn refresh(jar: JarId) {
+        crate::preview::refresh(jar);
+    }
 
-    /// Java: `PreviewService.remove` (Plan 07).
+    /// Java: `PreviewService.remove`.
     #[inline]
-    pub fn remove(_jar: JarId) {}
+    pub fn remove(jar: JarId) {
+        crate::preview::remove(jar);
+    }
 
-    /// Java: `PreviewService.seal` (Plan 07).
+    /// Java: `PreviewService.seal`.
     #[inline]
-    pub fn seal(_jar: JarId) {}
+    pub fn seal(jar: JarId) {
+        crate::preview::seal(jar);
+    }
 
     /// Java: `PreviewService.forget(player)` (spec03 §A.8 step 5, Plan 07 D6): called when a
     /// player quits so per-viewer preview state is dropped.
     #[inline]
-    pub fn forget(_player: wiaj_core::ids::PlayerId) {}
+    pub fn forget(player: wiaj_core::ids::PlayerId) {
+        crate::preview::forget(player);
+    }
 
     /// Java: `PreviewService.preparePlayerTransition(player)` (spec03 §A.12 / §A.14): called
     /// before a respawn or a cross-world teleport so the viewer's scene is rebuilt.
     #[inline]
-    pub fn prepare_player_transition(_player: wiaj_core::ids::PlayerId) {}
+    pub fn prepare_player_transition(player: wiaj_core::ids::PlayerId) {
+        crate::preview::prepare_player_transition(player);
+    }
 }
 
 /// Spectator-service hooks (filled in by Plan 09).

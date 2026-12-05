@@ -21,7 +21,7 @@ use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::java::client::config::{CFinishConfig, CKnownPacks};
 use pumpkin_protocol::java::client::login::{CLoginSuccess, CSetCompression};
 use pumpkin_protocol::java::client::play::{
-    CBlockUpdate, CChunkBatchEnd, CCombatDeath, CKeepAlive, CLogin, CMultiBlockUpdate,
+    CBlockUpdate, CSetEntityMetadata, CChunkBatchEnd, CCombatDeath, CKeepAlive, CLogin, CMultiBlockUpdate,
     CPlayDisconnect, CPlayPing, CPlayerPosition, CRemoveEntities, CRespawn, CSetContainerContent,
     CSetContainerSlot, CSetHealth, CSetPlayerInventory, CSetSelectedSlot, CSpawnEntity,
     CStartConfiguration, CSystemChatMessage, CTakeItemEntity, CActionBar, CTitleText,
@@ -43,6 +43,7 @@ use pumpkin_protocol::packet::MultiVersionJavaPacket;
 use pumpkin_protocol::ser::{NetworkReadExt, NetworkReadSliceExt, NetworkWriteExt};
 use pumpkin_protocol::{ClientPacket, ConnectionState, PositionFlag, RawPacket, ServerPacket};
 use pumpkin_util::math::position::BlockPos;
+use crate::entities::{self, TrackedEntity};
 use pumpkin_util::math::vector3::Vector3;
 use tokio::io::{BufReader, BufWriter};
 use tokio::net::TcpStream;
@@ -174,6 +175,17 @@ pub struct State {
     pub item_entities: Vec<ItemEntity>,
     pub pickups: Vec<Pickup>,
     pub blocks: HashMap<(i32, i32, i32), String>,
+    /// Every entity the server spawned for this client (and has not removed), by id. Cleared on
+    /// a respawn / world-change packet: plan 09 B4 models the client forgetting virtual entities.
+    pub entities: HashMap<i32, TrackedEntity>,
+    /// Every entity spawn packet in arrival order: `(entity id, protocol type id)`.
+    pub spawn_log: Vec<(i32, i32)>,
+    /// Number of remove-entities packets and removed ids in arrival order.
+    pub remove_log: Vec<i32>,
+    /// Spawns of an id the client already had live (a duplicate).
+    pub duplicate_spawns: Vec<i32>,
+    /// Malformed block-display packets (strict metadata decoding, spawn layout).
+    pub packet_errors: Vec<String>,
     pub disconnected: Option<String>,
     needs_loaded: bool,
 }
@@ -730,6 +742,8 @@ async fn reader_loop(
     let id_death = id_of::<CCombatDeath>();
     let id_start_config = id_of::<CStartConfiguration>();
     let item_type = i32::from(EntityType::ITEM.id);
+    let block_display_type = entities::block_display_type();
+    let id_entity_metadata = id_of::<CSetEntityMetadata>();
     let id_entity_pos = id_of::<CUpdateEntityPos>();
     let id_entity_pos_rot = id_of::<CUpdateEntityPosRot>();
     let id_entity_sync = id_of::<CEntityPositionSync>();
@@ -790,6 +804,12 @@ async fn reader_loop(
                 st.gamemode = r.player_spawn_info.game_mode;
                 st.needs_loaded = true;
                 st.dead = false;
+                // Plan 09 B4: the client forgets virtual entities on a world change / respawn.
+                let forgotten = st.entities.len();
+                st.entities.clear();
+                if forgotten > 0 {
+                    tr.log(&format!("<< client forgot {forgotten} entities (respawn/world change)"));
+                }
                 tr.log(&format!(
                     "<< respawn/world change #{}: dimension {} gamemode {}",
                     st.world_changes, st.dimension, st.gamemode
@@ -890,6 +910,23 @@ async fn reader_loop(
                     tr.log(&format!("<< item entity {eid} spawned at {x:.2} {y:.2} {z:.2}"));
                     lock(&state).item_entities.push(ItemEntity { id: eid, pos: Vector3::new(x, y, z), removed: false });
                 }
+                {
+                    let mut st = lock(&state);
+                    st.spawn_log.push((eid, ty));
+                    if st.entities.insert(eid, TrackedEntity::new(eid, ty, Vector3::new(x, y, z))).is_some()
+                        && ty == block_display_type
+                    {
+                        st.duplicate_spawns.push(eid);
+                        tr.log(&format!("!! duplicate spawn of block display {eid}"));
+                    }
+                    if ty == block_display_type {
+                        // velocity (zero vector = 1 byte), pitch, yaw, head yaw, data (VarInt)
+                        let rest = s.len();
+                        if rest != 5 {
+                            st.packet_errors.push(format!("block display {eid}: spawn packet has {rest} trailing byte(s), expected 5"));
+                        }
+                    }
+                }
             } else if id == id_entity_pos || id == id_entity_pos_rot {
                 // Only item entities are tracked (for `pickup`).
                 let (eid, d) = if id == id_entity_pos {
@@ -925,6 +962,26 @@ async fn reader_loop(
                     for e in st.item_entities.iter_mut().filter(|e| e.id == eid) {
                         e.removed = true;
                         tr.log(&format!("<< item entity {eid} removed"));
+                    }
+                    st.remove_log.push(eid);
+                    st.entities.remove(&eid);
+                }
+            } else if id == id_entity_metadata {
+                let eid = s.get_var_int().map_err(|e| e.to_string())?.0;
+                let mut st = lock(&state);
+                // Only block displays are decoded (strictly); everything else is the server's own.
+                if st.entities.get(&eid).is_some_and(|e| e.ty == block_display_type) {
+                    match entities::decode_block_display(s) {
+                        Ok(meta) => {
+                            if let Some(e) = st.entities.get_mut(&eid) {
+                                entities::apply(e, &meta);
+                            }
+                        }
+                        Err(err) => {
+                            let msg = format!("block display {eid}: malformed metadata: {err} (bytes {s:02x?})");
+                            tr.log(&format!("!! {msg}"));
+                            st.packet_errors.push(msg);
+                        }
                     }
                 }
             } else if id == id_take_item {

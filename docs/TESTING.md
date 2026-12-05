@@ -970,3 +970,108 @@ jar (and an empty source slot is left to vanilla); an item thrown at the inner w
 jar lands in the carrier's inventory; a hopper at the door wall accepts the stack.
 Not reachable with one bot: a throw that meets a **loaded** destination chunk on the first try
 (the interior is unloaded while nobody is inside), which is why `drop_live` exists.
+
+## Plan 09 — Exterior preview: the miniature of a jar's interior inside its glass
+
+What exists now: players within `preview.exterior.viewer-distance` (6 blocks) of a **placed** jar
+see its interior as tiny block displays inside the glass, plus the portal face; the miniature
+follows changes made inside within a moment. Everything is drawn from the jar's **snapshot**
+(chunks of an empty jar are unloaded), as client-only entities sent as raw packets to each viewer
+(never real entities: nothing is saved to disk, nothing is left behind). Java players only.
+The headless bot covers the packet level (entity counts, block states, scale, translation,
+removals, no duplicates, no churn: `scenarios/preview_exterior.scn`); this script is for what
+only eyes can judge. **Everything below that depends on the real client is UNVERIFIED** (no real
+client was available while writing the plan): the first run is the verification.
+
+### Manual test script
+
+Setup: operator, survival, a flat area. `/jar create`, place the jar so the portal faces you.
+
+1. **Blank jar.** Right after placing, stand 2 blocks in front. Expect: only the purple portal
+   face (a thin plane) just inside the front glass, no blocks.
+2. **Build inside.** Enter (right-click the portal), build: a 3x3x3 stone cube, a grass block, a
+   stair and a log (pointing in different directions), a glass block, a torch, a chest; leave a
+   fully enclosed block in the middle of the cube. Leave with `/jar exit`.
+   Expect, within a second: a tiny copy of what you built inside the glass.
+   * **Alignment:** every tiny block sits on the interior's block grid, flush with the glass, and
+     the whole copy fills exactly the jar's cube (not shifted half a block, not floating above or
+     below the glass). Look from all four sides and from above.
+   * **Not stretched:** tiny blocks are cubes (a log is as tall as wide), textures are not smeared.
+   * **Orientation:** stairs face the same way as inside, logs lie along the same axis, a chest
+     looks like a chest (not a missing-texture cube), the grass block has its green top.
+   * **Hidden things:** the glass block you placed is **not** drawn (plain glass and barrier never
+     are); the enclosed centre block is not drawn (you cannot see it); the torch and the stair are.
+   * **Lighting:** the tiny blocks are lit like the surroundings of the jar; at night they are not
+     glowing, in daylight not dark. (Java does not override the brightness either.) Note any block
+     that looks wrong; tell the maintainer which.
+   * **No z-fighting:** no flickering between the tiny blocks and the glass or between touching
+     tiny blocks.
+3. **Portal face side.** Stand in front of the portal side, then walk around the jar to the
+   opposite side. Expect: in front the purple plane is just inside the glass (0.3 blocks behind
+   the front face); behind the jar it stays at the portal tile but pushed the other way so it is
+   visible and not cut by the glass. Crossing the line in front of the portal (0.1 block dead
+   zone) flips it within a quarter second, without any other block flickering.
+4. **Walk away / come back.** Walk 10 blocks away: the miniature disappears (at about 6 blocks
+   from the jar's centre); walk back: it reappears (nearest blocks first), once, not doubled.
+5. **Changes follow.** Have a friend inside break and place a few blocks while you watch from
+   outside: each change shows up within a moment, only that block flickers (nothing else is
+   redrawn). Placing a block next to an enclosed one makes the enclosed block appear if it became
+   visible.
+6. **Leaving and re-entering.** Enter and leave the jar several times, each time changing something
+   inside. After every exit the miniature matches the interior; **no stray tiny blocks hang in the
+   air or beside the jar and none are doubled** (the plugin assumes the client forgets its
+   client-side entities on a world change/respawn; if stray blocks remain after leaving, report it:
+   the fix is to send removes in `preview::prepare_player_transition`).
+   Die inside a jar next to a second jar and respawn: same expectation.
+7. **A 3x1x1 combined jar.** Combine three jars in a row (Plan 06). Expect: one continuous
+   miniature across all three parts, no seam or missing column at the interfaces between parts,
+   the portal face on the right part. The miniature of a part you detach disappears from the
+   old jar and the detached jar (when placed) shows only its own part.
+8. **Several jars side by side.** Place 6 jars in a row, each with a different build, and walk
+   along them. Expect: smooth frame rate; each jar shows its own build; nothing from a
+   neighbouring jar bleeds in. Run `/jar selftest` and look for `Tick loop EMA` warnings in the
+   log (there should be none while walking).
+9. **Big jar.** A jar with more than `preview.exterior.max-blocks` (2048) visible blocks shows the
+   first 2048 in scan order (lowest layers first) and the server log says once: `Jar ... has more
+   visible blocks than preview.exterior.max-blocks (2048); the miniature is truncated.`
+10. **Pick up / re-place / relog.** Pick the jar up (all tiny blocks disappear at once); place it
+    again (the miniature of the kept interior comes back); log out and in next to it (shown once,
+    no doubles).
+11. **Switches.** `preview.exterior.enabled = false` + `/jar reload`: all miniatures disappear and
+    never come back; `true` + reload: they return. A smaller `preview.exterior.max-blocks` or
+    `viewer-distance` applies after `/jar reload`. `preview.block-refresh-ticks` is accepted and
+    ignored (documented in the config: the scanner is the only change source).
+12. **Bedrock** (if you have one): a Bedrock player sees no miniature and nothing breaks.
+
+### Cost (what to expect in the log at `debug`)
+
+* No placed jar, or nobody within 6 blocks: the preview phases make **zero host calls** and hold
+  no memory (`/jar selftest`: `preview_idle`).
+* One viewer, static jar: zero packets per tick after the initial spawn (bot: `still_a`..`still_b`).
+* One changed block: remove + metadata update + spawn = 4 packets, never a respawn
+  (`preview_incremental`).
+* The first spawn of a full 2048-block miniature is spread over `ceil(4098 / packets-per-tick)`
+  ticks (9 ticks at the default 512) so a viewer never receives a burst (the server disconnects a
+  client with more than 64 MB queued).
+
+### Selftest lines added by this plan
+
+`preview_wire_golden` (the exact metadata bytes of one block display), `preview_idle`,
+`portal_state_resolved`, `sample_job_budget` (also logs the sampling time of a 2048-sample scene),
+`viewer_index` and `preview_incremental` (logs the packet counts of the initial spawn and of one
+changed block). They need no player; `preview_idle` and `preview_incremental` skip themselves while
+real viewers are being shown a miniature.
+
+### Observed with the headless bot
+
+`scenarios/preview_exterior.scn` (50 assertions): the blank jar shows exactly the portal face, with
+the plane at the documented offset; after building inside, exactly 29 displays are drawn (26 stone
+of the 3x3x3 cube without its enclosed centre, gold, emerald, the portal), none for the glass or
+the barrier, every miniature block is 1/32 - 0.001 wide, two interior blocks two apart are 2/32
+apart outside; one spawn per display; the portal flips between z+0.301 and z+0.601 with metadata
+only; walking 10 blocks away removes everything, coming back spawns everything once; removing one
+block inside gives 28; picking the jar up removes everything; relog shows 28 again; no duplicate
+spawn, no malformed metadata, nothing sent while the jar is static.
+Not reachable with one bot: a block changing while the same player watches from outside (every trip
+through the interior is a world change, after which the client has to be sent everything again);
+the incremental update is covered by the `preview_incremental` selftest and the diff unit tests.

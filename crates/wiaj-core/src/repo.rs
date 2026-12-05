@@ -129,7 +129,13 @@ pub struct JarRepository {
     footprint: HashMap<(u32, i32, i32, i32), FootprintEntry>,
     /// Spatial hash of **placed, portal-bearing** jars: `(world id, chunk x, chunk z)` -> jar ids
     /// whose exterior scan box overlaps that chunk (Plan 07 B1).
-    portal_chunks: HashMap<(u32, i32, i32), Vec<JarId>>,
+    portal_chunks: ChunkIndex,
+    /// Spatial hash of **placed** jars for exterior-preview viewer discovery (Plan 09 A5):
+    /// `(world id, chunk x, chunk z)` -> jar ids whose `center +- viewer_radius` box overlaps that
+    /// chunk. A viewer is found by looking up the chunk it stands in, never by players x jars.
+    viewer_chunks: ChunkIndex,
+    /// Radius the `viewer_chunks` index was built for (`preview.exterior.viewer-distance`).
+    viewer_radius: f64,
     doomed: DoomedList,
     sightings: CarrierIndex,
 }
@@ -158,7 +164,9 @@ impl JarRepository {
             world_ids: HashMap::new(),
             next_world_id: 0,
             footprint: HashMap::new(),
-            portal_chunks: HashMap::new(),
+            portal_chunks: ChunkIndex::default(),
+            viewer_chunks: ChunkIndex::default(),
+            viewer_radius: DEFAULT_VIEWER_RADIUS,
             doomed: DoomedList::new(),
             sightings: CarrierIndex::new(),
         }
@@ -551,6 +559,7 @@ impl JarRepository {
         }
         self.remove_footprint(&removed);
         self.remove_portal_chunks(&removed);
+        self.remove_viewer_chunks(&removed);
         if self.sightings.forget(id) {
             self.dirty = true;
         }
@@ -563,7 +572,7 @@ impl JarRepository {
     /// Whether any placed jar has a portal (cheap pre-test of the walk-through phase).
     #[must_use]
     pub fn has_placed_portals(&self) -> bool {
-        !self.portal_chunks.is_empty()
+        !self.portal_chunks.map.is_empty()
     }
 
     /// Placed portal-bearing jars whose exterior scan box overlaps chunk `(cx, cz)` of `world`
@@ -573,10 +582,7 @@ impl JarRepository {
         let Some(&world_id) = self.world_ids.get(world) else {
             return Vec::new();
         };
-        self.portal_chunks
-            .get(&(world_id, cx, cz))
-            .cloned()
-            .unwrap_or_default()
+        self.portal_chunks.get(world_id, cx, cz).to_vec()
     }
 
     /// Recomputes the portal spatial index from the records and compares it to the maintained
@@ -598,18 +604,7 @@ impl JarRepository {
                 }
             }
         }
-        if expected.len() != self.portal_chunks.len() {
-            return false;
-        }
-        expected.iter().all(|(key, ids)| {
-            self.portal_chunks.get(key).is_some_and(|have| {
-                let mut a = have.clone();
-                let mut b = ids.clone();
-                a.sort();
-                b.sort();
-                a == b
-            })
-        })
+        expected_matches(&expected, &self.portal_chunks)
     }
 
     // ---- Plan 07: jar location sightings --------------------------------------------------
@@ -996,6 +991,7 @@ impl JarRepository {
             }
             self.remove_footprint(&old);
             self.remove_portal_chunks(&old);
+            self.remove_viewer_chunks(&old);
         }
         if record.has_portal() {
             self.portal_ids.insert(id);
@@ -1005,6 +1001,7 @@ impl JarRepository {
         self.cell_index.insert(record.cell(), id);
         self.add_footprint(&record);
         self.add_portal_chunks(&record);
+        self.add_viewer_chunks(&record);
         self.records.insert(id, record);
     }
 
@@ -1013,21 +1010,8 @@ impl JarRepository {
             return;
         }
         let world_id = self.intern_world(record.world());
-        let (cx0, cz0, cx1, cz1) = portal_chunk_range(record);
-        // Bounded: a jar is at most a few chunks wide; guard against absurd ranges anyway.
-        let span_x = i64::from(cx1) - i64::from(cx0);
-        let span_z = i64::from(cz1) - i64::from(cz0);
-        if span_x < 0 || span_z < 0 || span_x > 64 || span_z > 64 {
-            return;
-        }
-        for cx in cx0..=cx1 {
-            for cz in cz0..=cz1 {
-                let list = self.portal_chunks.entry((world_id, cx, cz)).or_default();
-                if !list.contains(&record.id()) {
-                    list.push(record.id());
-                }
-            }
-        }
+        self.portal_chunks
+            .add(world_id, portal_chunk_range(record), record.id());
     }
 
     fn remove_portal_chunks(&mut self, record: &JarRecord) {
@@ -1037,24 +1021,81 @@ impl JarRepository {
         let Some(&world_id) = self.world_ids.get(record.world()) else {
             return;
         };
-        let (cx0, cz0, cx1, cz1) = portal_chunk_range(record);
-        let span_x = i64::from(cx1) - i64::from(cx0);
-        let span_z = i64::from(cz1) - i64::from(cz0);
-        if span_x < 0 || span_z < 0 || span_x > 64 || span_z > 64 {
+        self.portal_chunks
+            .remove(world_id, portal_chunk_range(record), record.id());
+    }
+
+    fn add_viewer_chunks(&mut self, record: &JarRecord) {
+        if !record.placed() {
             return;
         }
-        for cx in cx0..=cx1 {
-            for cz in cz0..=cz1 {
-                let key = (world_id, cx, cz);
-                let empty = self.portal_chunks.get_mut(&key).is_some_and(|list| {
-                    list.retain(|x| *x != record.id());
-                    list.is_empty()
-                });
-                if empty {
-                    self.portal_chunks.remove(&key);
+        let world_id = self.intern_world(record.world());
+        let range = viewer_chunk_range(record, self.viewer_radius);
+        self.viewer_chunks.add(world_id, range, record.id());
+    }
+
+    fn remove_viewer_chunks(&mut self, record: &JarRecord) {
+        if !record.placed() {
+            return;
+        }
+        let Some(&world_id) = self.world_ids.get(record.world()) else {
+            return;
+        };
+        let range = viewer_chunk_range(record, self.viewer_radius);
+        self.viewer_chunks.remove(world_id, range, record.id());
+    }
+
+    // ---- Plan 09: exterior-preview viewer index ------------------------------------------
+
+    /// Radius the viewer index is built for.
+    #[must_use]
+    pub const fn viewer_radius(&self) -> f64 {
+        self.viewer_radius
+    }
+
+    /// Sets the exterior viewer distance and rebuilds the viewer index when it changed.
+    pub fn set_viewer_radius(&mut self, radius: f64) {
+        let radius = if radius.is_finite() { radius.clamp(0.5, MAX_VIEWER_RADIUS) } else { DEFAULT_VIEWER_RADIUS };
+        if (radius - self.viewer_radius).abs() < f64::EPSILON {
+            return;
+        }
+        self.viewer_radius = radius;
+        self.viewer_chunks = ChunkIndex::default();
+        let records: Vec<JarRecord> = self.records.values().filter(|r| r.placed()).cloned().collect();
+        for record in &records {
+            self.add_viewer_chunks(record);
+        }
+    }
+
+    /// Placed jars whose exterior-viewer box overlaps chunk `(cx, cz)` of `world`: the candidates
+    /// for a player standing in that chunk (usually empty or a single id).
+    #[must_use]
+    pub fn viewer_jars_in_chunk(&self, world: &str, cx: i32, cz: i32) -> &[JarId] {
+        match self.world_ids.get(world) {
+            Some(&world_id) => self.viewer_chunks.get(world_id, cx, cz),
+            None => &[],
+        }
+    }
+
+    /// Recomputes the viewer index from the records and compares it to the maintained one.
+    #[must_use]
+    pub fn viewer_index_is_consistent(&self) -> bool {
+        let mut expected: HashMap<(u32, i32, i32), Vec<JarId>> = HashMap::new();
+        for record in self.records.values() {
+            if !record.placed() {
+                continue;
+            }
+            let Some(&world_id) = self.world_ids.get(record.world()) else {
+                return false;
+            };
+            let (cx0, cz0, cx1, cz1) = viewer_chunk_range(record, self.viewer_radius);
+            for cx in cx0..=cx1 {
+                for cz in cz0..=cz1 {
+                    expected.entry((world_id, cx, cz)).or_default().push(record.id());
                 }
             }
         }
+        expected_matches(&expected, &self.viewer_chunks)
     }
 
     fn add_footprint(&mut self, record: &JarRecord) {
@@ -1101,6 +1142,85 @@ impl JarRepository {
             }
         }
     }
+}
+
+/// Default exterior viewer distance (`preview.exterior.viewer-distance`).
+const DEFAULT_VIEWER_RADIUS: f64 = 6.0;
+/// Largest radius the viewer index supports (a jar registers at most 64 chunks per axis).
+const MAX_VIEWER_RADIUS: f64 = 256.0;
+
+/// Spatial hash `(world id, chunk x, chunk z)` -> jar ids (portal index and viewer index).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ChunkIndex {
+    map: HashMap<(u32, i32, i32), Vec<JarId>>,
+}
+
+impl ChunkIndex {
+    /// Largest chunk span (per axis) a single jar may register; guards absurd ranges.
+    const MAX_SPAN: i64 = 64;
+
+    fn spans(range: (i32, i32, i32, i32)) -> bool {
+        let span_x = i64::from(range.2) - i64::from(range.0);
+        let span_z = i64::from(range.3) - i64::from(range.1);
+        (0..=Self::MAX_SPAN).contains(&span_x) && (0..=Self::MAX_SPAN).contains(&span_z)
+    }
+
+    fn add(&mut self, world_id: u32, range: (i32, i32, i32, i32), id: JarId) {
+        if !Self::spans(range) {
+            return;
+        }
+        for cx in range.0..=range.2 {
+            for cz in range.1..=range.3 {
+                let list = self.map.entry((world_id, cx, cz)).or_default();
+                if !list.contains(&id) {
+                    list.push(id);
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, world_id: u32, range: (i32, i32, i32, i32), id: JarId) {
+        if !Self::spans(range) {
+            return;
+        }
+        for cx in range.0..=range.2 {
+            for cz in range.1..=range.3 {
+                let key = (world_id, cx, cz);
+                let empty = self.map.get_mut(&key).is_some_and(|list| {
+                    list.retain(|x| *x != id);
+                    list.is_empty()
+                });
+                if empty {
+                    self.map.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn get(&self, world_id: u32, cx: i32, cz: i32) -> &[JarId] {
+        self.map.get(&(world_id, cx, cz)).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Whether `index` holds exactly `expected` (order of ids ignored).
+fn expected_matches(expected: &HashMap<(u32, i32, i32), Vec<JarId>>, index: &ChunkIndex) -> bool {
+    if expected.len() != index.map.len() {
+        return false;
+    }
+    expected.iter().all(|(key, ids)| {
+        index.map.get(key).is_some_and(|have| {
+            let mut a = have.clone();
+            let mut b = ids.clone();
+            a.sort();
+            b.sort();
+            a == b
+        })
+    })
+}
+
+/// Chunk range overlapped by the exterior viewer box `center +- r` of `record` (Plan 09 A5).
+fn viewer_chunk_range(record: &JarRecord, radius: f64) -> (i32, i32, i32, i32) {
+    crate::preview::viewer::viewer_chunk_range(record.outside_center(), radius)
 }
 
 /// Chunk range overlapped by the exterior scan box of `record` (spatial hash key set).
@@ -2344,6 +2464,64 @@ mod tests {
         let outcome = JarRepository::from_json(&v.to_string()).expect("load");
         assert_eq!(outcome.skipped.len(), 1);
         assert_eq!(outcome.repo.len(), 1);
+    }
+
+    // ---- Plan 09 A5: exterior viewer index ------------------------------------------------
+
+    #[test]
+    fn viewer_index_tracks_place_pickup_move_radius_and_remove() {
+        let mut repo = JarRepository::empty();
+        let single = JarAssembly::single();
+        // Not placed yet (carried): never indexed.
+        assert!(repo.viewer_index_is_consistent());
+        let rec = make_placed(&mut repo, 1, "world", 10, 20, &single);
+        assert!(repo.viewer_index_is_consistent());
+        // centre (10.5, 20.5), radius 6 -> x/z in [4.5, 16.5] -> chunks x 0..=1, z 0..=1.
+        for (cx, cz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            assert_eq!(repo.viewer_jars_in_chunk("world", cx, cz), &[jid(1)], "chunk {cx} {cz}");
+        }
+        assert!(repo.viewer_jars_in_chunk("world", 2, 1).is_empty());
+        assert!(repo.viewer_jars_in_chunk("other", 0, 0).is_empty());
+
+        // a player anywhere inside the exact box stands in an indexed chunk
+        let c = rec.outside_center();
+        for dx in [-6.0, 0.0, 6.0] {
+            for dz in [-6.0, 0.0, 6.0] {
+                let (px, pz) = (c[0] + dx, c[2] + dz);
+                let (cx, cz) = ((px / 16.0).floor() as i32, (pz / 16.0).floor() as i32);
+                assert!(repo.viewer_jars_in_chunk("world", cx, cz).contains(&jid(1)));
+            }
+        }
+
+        // radius change rebuilds
+        repo.set_viewer_radius(40.0);
+        assert!(repo.viewer_index_is_consistent());
+        assert!(!repo.viewer_jars_in_chunk("world", -2, 0).is_empty());
+        repo.set_viewer_radius(6.0);
+        assert!(repo.viewer_index_is_consistent());
+        assert!(repo.viewer_jars_in_chunk("world", -2, 0).is_empty());
+        repo.set_viewer_radius(f64::NAN);
+        assert!(repo.viewer_index_is_consistent());
+
+        // picked up: leaves the index; placed elsewhere: moves
+        let carried = rec.picked_up().expect("picked up");
+        repo.put(carried.clone());
+        assert!(repo.viewer_jars_in_chunk("world", 0, 0).is_empty());
+        assert!(repo.viewer_index_is_consistent());
+        let moved = carried.moved_to("world", 200, 64, -40, Some(Face::South)).expect("moved");
+        repo.put(moved);
+        assert!(repo.viewer_index_is_consistent());
+        assert!(!repo.viewer_jars_in_chunk("world", 12, -3).is_empty());
+
+        // a jar without a portal is indexed too; removal clears it
+        let second = repo.create(jid(2), None, "world", 300, 64, 300, Face::North, 16, &single).expect("second");
+        repo.put(second.without_portal().expect("no portal"));
+        assert!(repo.viewer_index_is_consistent());
+        assert!(!repo.viewer_jars_in_chunk("world", 18, 18).is_empty());
+        let _ = repo.remove(jid(2));
+        let _ = repo.remove(jid(1));
+        assert!(repo.viewer_index_is_consistent());
+        assert!(repo.viewer_jars_in_chunk("world", 18, 18).is_empty());
     }
 
 }

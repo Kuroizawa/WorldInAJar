@@ -26,7 +26,7 @@ use crate::interior::{content, palette, scanner};
 use crate::permissions::{self, perm};
 use crate::text::{self, msg};
 use crate::tick::{self, Budget, Job};
-use crate::{combine, deferred, doomed, hooks, interior, items, recipes, selftest_entities, selftest_transfer, state, storage};
+use crate::{combine, deferred, doomed, hooks, interior, items, recipes, selftest_entities, selftest_preview, selftest_transfer, state, storage};
 
 const STEP_TICK_ADVANCES: u32 = 1;
 const STEP_WAIT_ASYNC: u32 = 2;
@@ -384,6 +384,13 @@ pub fn run(server: &Server) {
         Ok(false) => info!("SELFTEST SKIP hopper_live (needs a player inside a jar with a hopper at its door wall)"),
         Err(reason) => record_check(&mut ok, &mut fail, "hopper_live", Err(reason)),
     }
+    // Plan 09 checks.
+    record_check(&mut ok, &mut fail, "preview_wire_golden", selftest_preview::check_wire_golden());
+    record_check(&mut ok, &mut fail, "preview_idle", selftest_preview::check_idle(server));
+    record_check(&mut ok, &mut fail, "portal_state_resolved", selftest_preview::check_portal_state());
+    record_check(&mut ok, &mut fail, "sample_job_budget", selftest_preview::check_sample_job_budget());
+    record_check(&mut ok, &mut fail, "viewer_index", selftest_preview::check_viewer_index());
+    record_check(&mut ok, &mut fail, "preview_incremental", selftest_preview::check_incremental());
     let (recovery_op, recovery_done) = match selftest_transfer::start_pending_op_recovery(server) {
         Ok(op_id) => (Some(op_id), false),
         Err(reason) => {

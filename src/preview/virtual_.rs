@@ -1,0 +1,230 @@
+//! The virtual display layer on the Pumpkin side (Plan 09 B): entity payloads, the packets built
+//! from them, and the per-tick send phase.
+//!
+//! Virtual entities exist only on the client: they are sent per viewer as raw packets through
+//! `JavaPlayer::send_packet` and never spawned in a world. The bookkeeping lives in
+//! [`wiaj_core::preview::Layer`] (natively tested); this module turns its output into packets.
+//! Only packet variants the host really serializes are used (`CSpawnEntity`,
+//! `CSetEntityMetadata`, `CRemoveEntities`).
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
+use pumpkin_plugin_api::Server;
+use pumpkin_plugin_api::java_packets::{CRemoveEntities, CSetEntityMetadata, CSpawnEntity, ClientboundPacket};
+use pumpkin_plugin_api::player::JavaPlayer;
+use pumpkin_plugin_api::uuid::Uuid;
+use tracing::debug;
+use wiaj_core::ids::PlayerId;
+use wiaj_core::preview::Out;
+use wiaj_core::preview::wire::{
+    self, BlockDisplaySpec, block_display_metadata, block_display_spawn, block_state_metadata,
+    translation_metadata,
+};
+
+use crate::state::{self, PreviewState};
+use crate::tick::{self, Budget};
+
+/// Units one viewer may use per round-robin turn of the send phase (16 spawns).
+const SEND_QUANTUM: u32 = 32;
+
+/// What a virtual entity is.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EntityKind {
+    /// One block of the miniature.
+    Block,
+    /// The portal face; its translation depends on the side the viewer stands on.
+    Portal,
+}
+
+/// Payload of one virtual block display.
+#[derive(Clone, Debug)]
+pub struct EntityData {
+    /// Block or portal face.
+    pub kind: EntityKind,
+    /// Entity position.
+    pub pos: [f64; 3],
+    /// Runtime block state id.
+    pub state: u16,
+    /// Translation (variant 0 for a portal: the viewer is behind the door plane).
+    pub translation: [f32; 3],
+    /// Translation of the portal for viewers on the door side (variant 1).
+    pub inset_translation: [f32; 3],
+    /// Scale.
+    pub scale: [f32; 3],
+}
+
+impl EntityData {
+    /// Wire spec for `variant` (only the portal has two).
+    #[must_use]
+    pub fn spec(&self, variant: u8) -> BlockDisplaySpec {
+        let translation = if self.kind == EntityKind::Portal && variant == 1 {
+            self.inset_translation
+        } else {
+            self.translation
+        };
+        BlockDisplaySpec {
+            pos: self.pos,
+            state: self.state,
+            translation,
+            scale: self.scale,
+        }
+    }
+
+    /// World-space centre of the drawn box (distance sorting only).
+    #[must_use]
+    pub fn center(&self) -> [f64; 3] {
+        let c = |i: usize| -> f64 {
+            let p = self.pos.get(i).copied().unwrap_or(0.0);
+            let t = self.translation.get(i).copied().unwrap_or(0.0);
+            let s = self.scale.get(i).copied().unwrap_or(1.0);
+            p + f64::from(t) + f64::from(s) * 0.5
+        };
+        [c(0), c(1), c(2)]
+    }
+}
+
+fn uuid_of(id: i32) -> Uuid {
+    let (high, low) = wire::entity_uuid(id);
+    Uuid { high, low }
+}
+
+/// The *Add Entity* + *Set Entity Data* packets of entity `id` (used by the send phase and the
+/// `preview_wire_golden` selftest).
+#[must_use]
+pub fn spawn_packets(id: i32, data: &EntityData, variant: u8) -> [ClientboundPacket; 2] {
+    let spec = data.spec(variant);
+    let f = block_display_spawn(id, spec.pos);
+    [
+        ClientboundPacket::CSpawnEntity(CSpawnEntity {
+            entity_id: f.entity_id,
+            entity_uuid: uuid_of(id),
+            r_type: f.r_type,
+            position: (f.position[0], f.position[1], f.position[2]),
+            velocity: f.velocity.to_owned(),
+            pitch: f.pitch,
+            yaw: f.yaw,
+            head_yaw: f.head_yaw,
+            data: f.data,
+        }),
+        ClientboundPacket::CSetEntityMetadata(CSetEntityMetadata {
+            entity_id: id,
+            metadata: block_display_metadata(&spec),
+        }),
+    ]
+}
+
+/// The *Set Entity Data* packet of an in-place update.
+#[must_use]
+pub fn meta_packet(id: i32, data: &EntityData, variant: u8) -> ClientboundPacket {
+    let metadata = match data.kind {
+        EntityKind::Block => block_state_metadata(data.state),
+        EntityKind::Portal => translation_metadata(data.spec(variant).translation),
+    };
+    ClientboundPacket::CSetEntityMetadata(CSetEntityMetadata {
+        entity_id: id,
+        metadata,
+    })
+}
+
+fn send(java: &JavaPlayer, packet: &ClientboundPacket) {
+    java.send_packet(packet);
+}
+
+/// Records `n` host calls made by a preview phase.
+pub fn note_host_calls(n: u64) {
+    state::with_preview(|p| p.host_calls = p.host_calls.saturating_add(n));
+}
+
+/// Tick phase: sends queued preview packets within `performance.packets-per-tick`.
+pub fn tick_send(server: &Server, _budget: &mut Budget) {
+    let packets = u32::try_from(state::config().performance.packets_per_tick.max(1)).unwrap_or(512);
+    send_pass(server, packets);
+}
+
+/// `on_unload`: removes every scene and delivers the removes at once, so viewers are not left
+/// with orphaned displays.
+pub fn flush_all(server: &Server) {
+    state::with_preview(super::exterior::drop_all_scenes);
+    send_pass(server, u32::MAX);
+}
+
+/// Sends at most `packets` queued packets (see [`tick_send`]).
+fn send_pass(server: &Server, packets: u32) {
+    if !state::with_preview(|p| p.layer.has_queued()).unwrap_or(false) {
+        return;
+    }
+    let mut out: Vec<(PlayerId, Out<EntityData>)> = Vec::new();
+    // Plan first, host calls later: the lock is released before the first `send_packet`.
+    state::with_preview(|p| p.layer.drain(packets, SEND_QUANTUM, &mut out));
+    if out.is_empty() {
+        return;
+    }
+    let players = tick::cached_players(server);
+
+    let mut handles: HashMap<PlayerId, Option<JavaPlayer>> = HashMap::new();
+    let mut gone: Vec<PlayerId> = Vec::new();
+    let mut sent: u32 = 0;
+    let mut calls: u64 = 0;
+    for (viewer, op) in out {
+        if gone.contains(&viewer) {
+            continue;
+        }
+        if let Entry::Vacant(slot) = handles.entry(viewer) {
+            // World change is detected from the shared cache: the client forgot everything.
+            let world_ok = {
+                let viewer_world = state::with_preview(|p| p.layer.viewer_world(viewer).map(str::to_owned)).flatten();
+                match (viewer_world, players.iter().find(|s| s.id == viewer)) {
+                    (_, None) => false,
+                    (Some(w), Some(s)) => w == s.world_name,
+                    (None, Some(_)) => true,
+                }
+            };
+            let handle = if world_ok {
+                calls += 2;
+                server
+                    .get_player_by_uuid(state::uuid_from_player_id(viewer))
+                    .and_then(|pl| pl.as_java())
+            } else {
+                None
+            };
+            if handle.is_none() {
+                gone.push(viewer);
+            }
+            slot.insert(handle);
+        }
+        let Some(Some(java)) = handles.get(&viewer) else {
+            continue;
+        };
+        match op {
+            Out::Remove(ids) => {
+                send(
+                    java,
+                    &ClientboundPacket::CRemoveEntities(CRemoveEntities { entity_ids: ids }),
+                );
+                sent = sent.saturating_add(1);
+            }
+            Out::Spawn { id, variant, data } => {
+                for packet in &spawn_packets(id, &data, variant) {
+                    send(java, packet);
+                }
+                sent = sent.saturating_add(2);
+            }
+            Out::Meta { id, variant, data } => {
+                send(java, &meta_packet(id, &data, variant));
+                sent = sent.saturating_add(1);
+            }
+        }
+    }
+    calls += u64::from(sent);
+    drop(handles);
+    for viewer in gone {
+        debug!("preview: viewer {viewer} left or changed world; dropping its preview state");
+        super::forget_player(viewer, false);
+    }
+    state::with_preview(|p: &mut PreviewState| {
+        p.host_calls = p.host_calls.saturating_add(calls);
+        p.packets_sent = p.packets_sent.saturating_add(u64::from(sent));
+        p.last_send_packets = sent;
+    });
+}

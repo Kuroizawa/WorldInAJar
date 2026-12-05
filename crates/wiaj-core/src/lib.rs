@@ -45,6 +45,7 @@ pub mod occlusion;
 pub mod pending_ops;
 pub mod planner;
 pub mod portal_geometry;
+pub mod preview;
 pub mod preview_math;
 pub mod record;
 pub mod relocate;

@@ -1,0 +1,248 @@
+//! Client-side entity tracking for scenario assertions: every entity the server spawns for the
+//! bot (by type), removals, and the **strict** decoding of the entity metadata of
+//! `block_display` entities (index, serializer id, value) so a wrong byte of the plugin's raw
+//! metadata is a test failure here instead of a disconnect on a real client.
+//!
+//! Index/serializer tables come from `pumpkin_data::tracked_data::block_display` of the server
+//! commit (f8a6960), i.e. from the same generated data the server writes with.
+
+use std::collections::BTreeMap;
+
+use pumpkin_data::entity::EntityType;
+use pumpkin_data::tracked_data::block_display as bd;
+use pumpkin_util::math::vector3::Vector3;
+
+/// A live (or removed) entity the server spawned for this client.
+#[derive(Clone, Debug)]
+pub struct TrackedEntity {
+    pub id: i32,
+    pub ty: i32,
+    pub pos: Vector3<f64>,
+    pub removed: bool,
+    /// Block display: block state id (metadata index 23).
+    pub block_state: Option<i32>,
+    /// Block display: translation (index 11), default `0,0,0`.
+    pub translation: Option<[f32; 3]>,
+    /// Block display: scale (index 12), default `1,1,1`.
+    pub scale: Option<[f32; 3]>,
+    /// Block display: no gravity flag (index 5).
+    pub no_gravity: Option<bool>,
+    /// Block display: view range (index 17).
+    pub view_range: Option<f32>,
+    /// Number of metadata packets applied.
+    pub meta_updates: u32,
+}
+
+impl TrackedEntity {
+    pub fn new(id: i32, ty: i32, pos: Vector3<f64>) -> Self {
+        Self {
+            id,
+            ty,
+            pos,
+            removed: false,
+            block_state: None,
+            translation: None,
+            scale: None,
+            no_gravity: None,
+            view_range: None,
+            meta_updates: 0,
+        }
+    }
+
+    /// Effective scale (vanilla default `1,1,1`).
+    pub fn scale_or_default(&self) -> [f32; 3] {
+        self.scale.unwrap_or([1.0; 3])
+    }
+
+    /// Minimum corner of the drawn box: `pos + translation` (block models start at the origin).
+    pub fn min_corner(&self) -> [f64; 3] {
+        let t = self.translation.unwrap_or([0.0; 3]);
+        [
+            self.pos.x + f64::from(t[0]),
+            self.pos.y + f64::from(t[1]),
+            self.pos.z + f64::from(t[2]),
+        ]
+    }
+}
+
+/// Protocol id of an entity type name (`block_display`, `item`, ...).
+pub fn type_id(name: &str) -> Option<i32> {
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    EntityType::from_name(name).map(|t| i32::from(t.id))
+}
+
+/// Protocol id of `block_display`.
+pub fn block_display_type() -> i32 {
+    i32::from(EntityType::BLOCK_DISPLAY.id)
+}
+
+/// One decoded metadata value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Byte(u8),
+    Int(i32),
+    Float(f32),
+    Bool(bool),
+    BlockState(i32),
+    Vec3([f32; 3]),
+    Quat([f32; 4]),
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+}
+
+impl Reader<'_> {
+    fn u8(&mut self) -> Result<u8, String> {
+        let (first, rest) = self.b.split_first().ok_or("truncated metadata")?;
+        self.b = rest;
+        Ok(*first)
+    }
+
+    fn varint(&mut self) -> Result<i32, String> {
+        let mut v: u32 = 0;
+        for i in 0..5 {
+            let byte = self.u8()?;
+            v |= u32::from(byte & 0x7F) << (7 * i);
+            if byte & 0x80 == 0 {
+                return Ok(i32::from_ne_bytes(v.to_ne_bytes()));
+            }
+        }
+        Err("VarInt longer than 5 bytes".into())
+    }
+
+    fn f32(&mut self) -> Result<f32, String> {
+        let mut a = [0u8; 4];
+        for slot in &mut a {
+            *slot = self.u8()?;
+        }
+        Ok(f32::from_be_bytes(a))
+    }
+}
+
+/// `(index, serializer type id)` pairs of a block display (the base entity and display fields
+/// plus the block state), straight from the server's generated tables.
+fn expected_type(index: u8) -> Option<i32> {
+    let table = [
+        (bd::DATA_SHARED_FLAGS_ID.id.0, bd::DATA_SHARED_FLAGS_ID.r#type.id),
+        (bd::DATA_AIR_SUPPLY_ID.id.0, bd::DATA_AIR_SUPPLY_ID.r#type.id),
+        (bd::DATA_CUSTOM_NAME.id.0, bd::DATA_CUSTOM_NAME.r#type.id),
+        (bd::DATA_CUSTOM_NAME_VISIBLE.id.0, bd::DATA_CUSTOM_NAME_VISIBLE.r#type.id),
+        (bd::DATA_SILENT.id.0, bd::DATA_SILENT.r#type.id),
+        (bd::DATA_NO_GRAVITY.id.0, bd::DATA_NO_GRAVITY.r#type.id),
+        (bd::DATA_POSE.id.0, bd::DATA_POSE.r#type.id),
+        (bd::DATA_TICKS_FROZEN.id.0, bd::DATA_TICKS_FROZEN.r#type.id),
+        (
+            bd::DATA_TRANSFORMATION_INTERPOLATION_START_DELTA_TICKS_ID.id.0,
+            bd::DATA_TRANSFORMATION_INTERPOLATION_START_DELTA_TICKS_ID.r#type.id,
+        ),
+        (
+            bd::DATA_TRANSFORMATION_INTERPOLATION_DURATION_ID.id.0,
+            bd::DATA_TRANSFORMATION_INTERPOLATION_DURATION_ID.r#type.id,
+        ),
+        (
+            bd::DATA_POS_ROT_INTERPOLATION_DURATION_ID.id.0,
+            bd::DATA_POS_ROT_INTERPOLATION_DURATION_ID.r#type.id,
+        ),
+        (bd::DATA_TRANSLATION_ID.id.0, bd::DATA_TRANSLATION_ID.r#type.id),
+        (bd::DATA_SCALE_ID.id.0, bd::DATA_SCALE_ID.r#type.id),
+        (bd::DATA_LEFT_ROTATION_ID.id.0, bd::DATA_LEFT_ROTATION_ID.r#type.id),
+        (bd::DATA_RIGHT_ROTATION_ID.id.0, bd::DATA_RIGHT_ROTATION_ID.r#type.id),
+        (
+            bd::DATA_BILLBOARD_RENDER_CONSTRAINTS_ID.id.0,
+            bd::DATA_BILLBOARD_RENDER_CONSTRAINTS_ID.r#type.id,
+        ),
+        (bd::DATA_BRIGHTNESS_OVERRIDE_ID.id.0, bd::DATA_BRIGHTNESS_OVERRIDE_ID.r#type.id),
+        (bd::DATA_VIEW_RANGE_ID.id.0, bd::DATA_VIEW_RANGE_ID.r#type.id),
+        (bd::DATA_SHADOW_RADIUS_ID.id.0, bd::DATA_SHADOW_RADIUS_ID.r#type.id),
+        (bd::DATA_SHADOW_STRENGTH_ID.id.0, bd::DATA_SHADOW_STRENGTH_ID.r#type.id),
+        (bd::DATA_WIDTH_ID.id.0, bd::DATA_WIDTH_ID.r#type.id),
+        (bd::DATA_HEIGHT_ID.id.0, bd::DATA_HEIGHT_ID.r#type.id),
+        (bd::DATA_GLOW_COLOR_OVERRIDE_ID.id.0, bd::DATA_GLOW_COLOR_OVERRIDE_ID.r#type.id),
+        (bd::DATA_BLOCK_STATE_ID.id.0, bd::DATA_BLOCK_STATE_ID.r#type.id),
+    ];
+    table.iter().find(|(i, _)| *i == index).map(|(_, t)| *t)
+}
+
+/// Decodes the raw metadata of a block display (`entries..., 0xFF`), strictly: every entry must
+/// be a known index of a block display with its exact serializer id, values must parse, the
+/// terminator must be the last byte.
+pub fn decode_block_display(bytes: &[u8]) -> Result<BTreeMap<u8, Value>, String> {
+    let mut r = Reader { b: bytes };
+    let mut out = BTreeMap::new();
+    loop {
+        let index = r.u8().map_err(|_| "missing 0xFF terminator".to_string())?;
+        if index == 0xFF {
+            if !r.b.is_empty() {
+                return Err(format!("{} byte(s) after the terminator", r.b.len()));
+            }
+            return Ok(out);
+        }
+        let ty = r.varint()?;
+        let want = expected_type(index).ok_or_else(|| format!("index {index} is not a block display field"))?;
+        if ty != want {
+            return Err(format!("index {index}: serializer {ty}, a block display uses {want}"));
+        }
+        let value = match ty {
+            0 => Value::Byte(r.u8()?),
+            1 => Value::Int(r.varint()?),
+            3 => Value::Float(r.f32()?),
+            8 => match r.u8()? {
+                0 => Value::Bool(false),
+                1 => Value::Bool(true),
+                other => return Err(format!("index {index}: boolean byte {other}")),
+            },
+            14 => Value::BlockState(r.varint()?),
+            39 => Value::Vec3([r.f32()?, r.f32()?, r.f32()?]),
+            40 => Value::Quat([r.f32()?, r.f32()?, r.f32()?, r.f32()?]),
+            other => return Err(format!("index {index}: serializer {other} not supported by the bot")),
+        };
+        if out.insert(index, value).is_some() {
+            return Err(format!("index {index} twice"));
+        }
+    }
+}
+
+/// Applies decoded metadata to a tracked block display.
+pub fn apply(entity: &mut TrackedEntity, meta: &BTreeMap<u8, Value>) {
+    for (index, value) in meta {
+        match (*index, value) {
+            (i, Value::BlockState(s)) if i == bd::DATA_BLOCK_STATE_ID.id.0 => entity.block_state = Some(*s),
+            (i, Value::Vec3(v)) if i == bd::DATA_TRANSLATION_ID.id.0 => entity.translation = Some(*v),
+            (i, Value::Vec3(v)) if i == bd::DATA_SCALE_ID.id.0 => entity.scale = Some(*v),
+            (i, Value::Bool(b)) if i == bd::DATA_NO_GRAVITY.id.0 => entity.no_gravity = Some(*b),
+            (i, Value::Float(f)) if i == bd::DATA_VIEW_RANGE_ID.id.0 => entity.view_range = Some(*f),
+            _ => {}
+        }
+    }
+    entity.meta_updates += 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_the_golden_block_display_bytes_of_the_plugin() {
+        let bytes: Vec<u8> = vec![
+            0x05, 0x08, 0x01, 0x0B, 0x27, 0x3E, 0x80, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x3F, 0x40, 0x00,
+            0x00, 0x0C, 0x27, 0x3F, 0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x11,
+            0x03, 0x43, 0x00, 0x00, 0x00, 0x17, 0x0E, 0x01, 0xFF,
+        ];
+        let m = decode_block_display(&bytes).unwrap();
+        assert_eq!(m.get(&5), Some(&Value::Bool(true)));
+        assert_eq!(m.get(&11), Some(&Value::Vec3([0.25, 0.5, 0.75])));
+        assert_eq!(m.get(&12), Some(&Value::Vec3([0.5, 0.5, 0.5])));
+        assert_eq!(m.get(&17), Some(&Value::Float(128.0)));
+        assert_eq!(m.get(&23), Some(&Value::BlockState(1)));
+    }
+
+    #[test]
+    fn rejects_wrong_serializers_unknown_indices_and_missing_terminator() {
+        assert!(decode_block_display(&[0x17, 0x01, 0x01, 0xFF]).is_err()); // block state as int
+        assert!(decode_block_display(&[0x63, 0x01, 0x01, 0xFF]).is_err()); // index 99
+        assert!(decode_block_display(&[0x17, 0x0E, 0x01]).is_err()); // no terminator
+        assert!(decode_block_display(&[0x17, 0x0E, 0x01, 0xFF, 0x00]).is_err()); // trailing byte
+        assert!(decode_block_display(&[0xFF]).unwrap().is_empty());
+    }
+}

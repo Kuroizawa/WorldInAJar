@@ -14,7 +14,8 @@ use pumpkin_protocol::java::server::play::SPlayerInput;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 
-use crate::net::{Bot, lock};
+use crate::entities::{self, TrackedEntity};
+use crate::net::{Bot, State, lock};
 
 pub struct Step {
     pub line: usize,
@@ -108,6 +109,8 @@ pub struct Ctx {
     pickup_cursor: usize,
     world_cursor: u32,
     death_cursor: u32,
+    /// Labels set by `mark <label>`: `(spawn_log index, remove_log index)`.
+    labels: HashMap<String, (usize, usize)>,
     pub passed: usize,
     pub failed: usize,
     report: Option<std::fs::File>,
@@ -171,6 +174,7 @@ impl Ctx {
             pickup_cursor: 0,
             world_cursor: worlds,
             death_cursor: deaths,
+            labels: HashMap::new(),
             passed: 0,
             failed: 0,
             report: report.and_then(|p| std::fs::File::create(p).ok()),
@@ -465,6 +469,7 @@ impl Ctx {
                 let new_bot = Bot::connect(&self.host, self.port, &name, transcript).await?;
                 self.bot = new_bot;
                 let s = lock(&self.bot.state);
+                self.labels.clear();
                 self.msg_cursor = 0;
                 self.entity_cursor = 0;
                 self.entity_mark = 0;
@@ -481,6 +486,9 @@ impl Ctx {
             }
             "mark" => {
                 let s = lock(&bot.state);
+                if let Some(label) = a.first() {
+                    self.labels.insert(label.clone(), (s.spawn_log.len(), s.remove_log.len()));
+                }
                 self.msg_cursor = s.messages.len();
                 self.entity_cursor = s.item_entities.len();
                 self.entity_mark = s.item_entities.len();
@@ -831,6 +839,179 @@ impl Ctx {
                     Some(r) => Outcome::Fail(r),
                 })
             }
+            // ------------------------------------------------- entities (plan 09)
+            "expect_entities" => {
+                // expect_entities <type> <cmp> <n> [within <radius> of <pos>] [timeout]
+                let ty_name = a.first().ok_or(ENTITIES_USAGE)?.clone();
+                let ty = entities::type_id(&ty_name).ok_or(format!("unknown entity type '{ty_name}'"))?;
+                let cmp = Cmp::parse(a.get(1).ok_or(ENTITIES_USAGE)?)?;
+                let n: usize = a.get(2).ok_or(ENTITIES_USAGE)?.parse().map_err(|_| "bad count")?;
+                let mut i = 3;
+                let mut area: Option<(f64, Vector3<f64>)> = None;
+                if a.get(i).map(String::as_str) == Some("within") {
+                    let r: f64 = a.get(i + 1).ok_or(ENTITIES_USAGE)?.parse().map_err(|_| "bad radius")?;
+                    if a.get(i + 2).map(String::as_str) != Some("of") {
+                        return Err(ENTITIES_USAGE.into());
+                    }
+                    let (p, used) = self.pos_arg(&a, i + 3)?;
+                    area = Some((r, p));
+                    i += 3 + used;
+                }
+                let t = Self::timeout_arg(&a, i, 3.0)?;
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        let count = live_entities(&s, ty, area).len();
+                        (cmp.holds(count, n) && health(&s).is_none()).then_some(count)
+                    })
+                    .await;
+                let s = lock(&self.bot.state);
+                let count = live_entities(&s, ty, area).len();
+                Ok(match (found, health(&s)) {
+                    (Some(c), _) => Outcome::Pass(format!("{c} {ty_name}")),
+                    (None, Some(problem)) => Outcome::Fail(problem),
+                    (None, None) => Outcome::Fail(format!(
+                        "{count} live {ty_name}{}, wanted {} {n}",
+                        area.map_or(String::new(), |(r, p)| format!(" within {r} of {:.1} {:.1} {:.1}", p.x, p.y, p.z)),
+                        cmp.name()
+                    )),
+                })
+            }
+            "expect_entity_spawns_between" => {
+                // expect_entity_spawns_between <label_a> <label_b> <type> <cmp> <n>
+                let usage = "expect_entity_spawns_between <label_a> <label_b> <type> <cmp> <n>";
+                let la = a.first().ok_or(usage)?;
+                let lb = a.get(1).ok_or(usage)?;
+                let ty_name = a.get(2).ok_or(usage)?.clone();
+                let ty = entities::type_id(&ty_name).ok_or(format!("unknown entity type '{ty_name}'"))?;
+                let cmp = Cmp::parse(a.get(3).ok_or(usage)?)?;
+                let n: usize = a.get(4).ok_or(usage)?.parse().map_err(|_| "bad count")?;
+                let (sa, _) = *self.labels.get(la).ok_or(format!("no mark labelled '{la}'"))?;
+                let (sb, _) = *self.labels.get(lb).ok_or(format!("no mark labelled '{lb}'"))?;
+                let s = lock(&self.bot.state);
+                let count = s.spawn_log.get(sa..sb.max(sa)).unwrap_or_default().iter().filter(|(_, t)| *t == ty).count();
+                Ok(if cmp.holds(count, n) {
+                    Outcome::Pass(format!("{count} {ty_name} spawn packet(s) between '{la}' and '{lb}'"))
+                } else {
+                    Outcome::Fail(format!("{count} {ty_name} spawn packet(s) between '{la}' and '{lb}', wanted {} {n}", cmp.name()))
+                })
+            }
+            "expect_display_scale" => {
+                // expect_display_scale ≈ <v> [tol=0.0005] [count=<n>]: live block displays whose scale
+                // is v on all three axes (exactly n of them with count=, else at least one).
+                let rest: Vec<&String> = a.iter().filter(|t| t.as_str() != "\u{2248}" && t.as_str() != "~=").collect();
+                let v: f32 = rest.first().ok_or("expect_display_scale ≈ <v> [tol=..] [count=n]")?.parse().map_err(|_| "bad scale")?;
+                let tol: f32 = rest.iter().find_map(|t| t.strip_prefix("tol=")).map_or(Ok(0.0005), |t| t.parse().map_err(|_| "bad tol"))?;
+                let want: Option<usize> = rest.iter().find_map(|t| t.strip_prefix("count=")).map(|t| t.parse().map_err(|_| "bad count")).transpose()?;
+                let t = Duration::from_secs(3);
+                let ty = entities::block_display_type();
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        let n = displays_with_scale(&s, ty, v, tol);
+                        (want.map_or(n >= 1, |w| n == w) && health(&s).is_none()).then_some(n)
+                    })
+                    .await;
+                let s = lock(&self.bot.state);
+                Ok(match (found, health(&s)) {
+                    (Some(n), _) => Outcome::Pass(format!("{n} block display(s) with scale {v} (tol {tol})")),
+                    (None, Some(problem)) => Outcome::Fail(problem),
+                    (None, None) => {
+                        let all: Vec<String> = s.entities.values().filter(|e| e.ty == ty).take(5).map(|e| format!("#{}:{:?}", e.id, e.scale)).collect();
+                        Outcome::Fail(format!(
+                            "{} block display(s) with scale {v} (tol {tol}), wanted {}; first scales: {}",
+                            displays_with_scale(&s, ty, v, tol),
+                            want.map_or("at least 1".into(), |w| w.to_string()),
+                            all.join(" ")
+                        ))
+                    }
+                })
+            }
+            "expect_display_block" => {
+                // expect_display_block <block name> <cmp> <n> [timeout]
+                let usage = "expect_display_block <block name> <cmp> <n> [timeout]";
+                let name = a.first().ok_or(usage)?.clone();
+                let cmp = Cmp::parse(a.get(1).ok_or(usage)?)?;
+                let n: usize = a.get(2).ok_or(usage)?.parse().map_err(|_| "bad count")?;
+                let t = Self::timeout_arg(&a, 3, 3.0)?;
+                let ty = entities::block_display_type();
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        let count = displays_of_block(&s, ty, &name).len();
+                        (cmp.holds(count, n) && health(&s).is_none()).then_some(count)
+                    })
+                    .await;
+                let s = lock(&self.bot.state);
+                Ok(match (found, health(&s)) {
+                    (Some(c), _) => Outcome::Pass(format!("{c} display(s) of {name}")),
+                    (None, Some(problem)) => Outcome::Fail(problem),
+                    (None, None) => Outcome::Fail(format!("{} display(s) of {name}, wanted {} {n}", displays_of_block(&s, ty, &name).len(), cmp.name())),
+                })
+            }
+            "expect_display_pos" => {
+                // expect_display_pos <block> <pos> [tol=0.002]: the single display of <block> has its
+                // minimum corner (spawn position + translation) at <pos>.
+                let usage = "expect_display_pos <block> <pos> [tol=0.002]";
+                let name = a.first().ok_or(usage)?.clone();
+                let (want, used) = self.pos_arg(&a, 1)?;
+                let tol: f64 = a.get(1 + used).and_then(|t| t.strip_prefix("tol=")).map_or(Ok(0.002), |t| t.parse().map_err(|_| "bad tol"))?;
+                let ty = entities::block_display_type();
+                let check = |s: &State| -> Option<Result<String, String>> {
+                    let found = displays_of_block(s, ty, &name);
+                    let e = found.first()?;
+                    if found.len() != 1 {
+                        return Some(Err(format!("{} displays of {name}, expected one", found.len())));
+                    }
+                    let m = e.min_corner();
+                    let ok = (m[0] - want.x).abs() <= tol && (m[1] - want.y).abs() <= tol && (m[2] - want.z).abs() <= tol;
+                    let msg = format!("{name} min corner {:.4} {:.4} {:.4} (wanted {:.4} {:.4} {:.4})", m[0], m[1], m[2], want.x, want.y, want.z);
+                    Some(if ok { Ok(msg) } else { Err(msg) })
+                };
+                let found = self
+                    .poll(Duration::from_secs(3), |c| match check(&lock(&c.bot.state)) {
+                        Some(Ok(m)) => Some(m),
+                        _ => None,
+                    })
+                    .await;
+                Ok(match found {
+                    Some(m) => Outcome::Pass(m),
+                    None => Outcome::Fail(match check(&lock(&self.bot.state)) {
+                        Some(Ok(m)) | Some(Err(m)) => m,
+                        None => format!("no display of {name}"),
+                    }),
+                })
+            }
+            "expect_display_offset" => {
+                // expect_display_offset <blockA> <blockB> <dx> <dy> <dz> [tol=0.001]: the minimum
+                // corner of the (single) display of B minus that of A, in outside blocks.
+                let usage = "expect_display_offset <blockA> <blockB> <dx> <dy> <dz> [tol=0.001]";
+                let (na, nb) = (a.first().ok_or(usage)?.clone(), a.get(1).ok_or(usage)?.clone());
+                let mut d = [0.0f64; 3];
+                for (k, slot) in d.iter_mut().enumerate() {
+                    *slot = a.get(2 + k).ok_or(usage)?.parse().map_err(|_| "bad offset")?;
+                }
+                let tol: f64 = a.get(5).and_then(|t| t.strip_prefix("tol=")).map_or(Ok(0.001), |t| t.parse().map_err(|_| "bad tol"))?;
+                let ty = entities::block_display_type();
+                let found = self
+                    .poll(Duration::from_secs(3), |c| {
+                        let s = lock(&c.bot.state);
+                        offset_between(&s, ty, &na, &nb, d, tol)
+                    })
+                    .await;
+                let s = lock(&self.bot.state);
+                Ok(match found {
+                    Some(Ok(msg)) => Outcome::Pass(msg),
+                    Some(Err(e)) => Outcome::Fail(e),
+                    None => {
+                        let got = match offset_between(&s, ty, &na, &nb, d, tol) {
+                            Some(Ok(m)) | Some(Err(m)) => m,
+                            None => "displays not found".into(),
+                        };
+                        Outcome::Fail(format!("offset {nb} - {na} is not {d:?} (tol {tol}): {got}"))
+                    }
+                })
+            }
             other => Err(format!("unknown step '{other}'")),
         }
     }
@@ -852,4 +1033,121 @@ pub fn strip_ansi(s: &str) -> String {
         }
     }
     out
+}
+
+const ENTITIES_USAGE: &str = "expect_entities <type> <cmp> <n> [within <radius> of <pos>] [timeout]";
+
+/// Comparison of an assertion (`==`, `!=`, `>=`, `<=`, `>`, `<`).
+#[derive(Clone, Copy)]
+enum Cmp {
+    Eq,
+    Ne,
+    Ge,
+    Le,
+    Gt,
+    Lt,
+}
+
+impl Cmp {
+    fn parse(s: &str) -> Result<Self, String> {
+        Ok(match s {
+            "==" | "=" | "eq" => Self::Eq,
+            "!=" | "ne" => Self::Ne,
+            ">=" | "ge" => Self::Ge,
+            "<=" | "le" => Self::Le,
+            ">" | "gt" => Self::Gt,
+            "<" | "lt" => Self::Lt,
+            other => return Err(format!("bad comparison '{other}' (== != >= <= > <)")),
+        })
+    }
+
+    fn holds(self, got: usize, want: usize) -> bool {
+        match self {
+            Self::Eq => got == want,
+            Self::Ne => got != want,
+            Self::Ge => got >= want,
+            Self::Le => got <= want,
+            Self::Gt => got > want,
+            Self::Lt => got < want,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Ge => ">=",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Lt => "<",
+        }
+    }
+}
+
+/// Position used for area tests: the drawn box's minimum corner for block displays, else the spawn position.
+fn entity_point(e: &TrackedEntity) -> Vector3<f64> {
+    if e.ty == entities::block_display_type() {
+        let m = e.min_corner();
+        Vector3::new(m[0], m[1], m[2])
+    } else {
+        e.pos
+    }
+}
+
+fn live_entities(s: &State, ty: i32, area: Option<(f64, Vector3<f64>)>) -> Vec<&TrackedEntity> {
+    s.entities
+        .values()
+        .filter(|e| e.ty == ty && !e.removed)
+        .filter(|e| {
+            area.is_none_or(|(r, c)| {
+                let p = entity_point(e);
+                ((p.x - c.x).powi(2) + (p.y - c.y).powi(2) + (p.z - c.z).powi(2)).sqrt() <= r
+            })
+        })
+        .collect()
+}
+
+/// Problems that make every entity assertion fail: malformed packets, duplicate spawns.
+fn health(s: &State) -> Option<String> {
+    if let Some(e) = s.packet_errors.first() {
+        return Some(format!("malformed packet: {e}"));
+    }
+    if let Some(id) = s.duplicate_spawns.first() {
+        return Some(format!("block display {id} was spawned twice ({} duplicate spawn(s))", s.duplicate_spawns.len()));
+    }
+    None
+}
+
+fn displays_with_scale(s: &State, ty: i32, v: f32, tol: f32) -> usize {
+    s.entities
+        .values()
+        .filter(|e| e.ty == ty && e.scale_or_default().iter().all(|c| (c - v).abs() <= tol))
+        .count()
+}
+
+fn displays_of_block<'a>(s: &'a State, ty: i32, name: &str) -> Vec<&'a TrackedEntity> {
+    let want = name.strip_prefix("minecraft:").unwrap_or(name);
+    s.entities
+        .values()
+        .filter(|e| e.ty == ty)
+        .filter(|e| {
+            e.block_state
+                .and_then(|b| u16::try_from(b).ok())
+                .and_then(pumpkin_data::BlockStateId::new)
+                .is_some_and(|id| pumpkin_data::Block::from_state_id(id).name == want)
+        })
+        .collect()
+}
+
+fn offset_between(s: &State, ty: i32, na: &str, nb: &str, want: [f64; 3], tol: f64) -> Option<Result<String, String>> {
+    let (da, db) = (displays_of_block(s, ty, na), displays_of_block(s, ty, nb));
+    let (ea, eb) = (da.first()?, db.first()?);
+    if da.len() != 1 || db.len() != 1 {
+        return Some(Err(format!("expected one display of {na} and one of {nb}, found {} and {}", da.len(), db.len())));
+    }
+    let (ma, mb) = (ea.min_corner(), eb.min_corner());
+    let got = [mb[0] - ma[0], mb[1] - ma[1], mb[2] - ma[2]];
+    let ok = got.iter().zip(want).all(|(g, w)| (g - w).abs() <= tol);
+    let msg = format!("{nb} - {na} = {:.4} {:.4} {:.4}", got[0], got[1], got[2]);
+    Some(if ok { Ok(msg) } else { Err(msg) })
 }

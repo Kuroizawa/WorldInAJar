@@ -1,0 +1,35 @@
+//! Pure model of the exterior preview (Plan 09): the miniature of a jar's interior drawn as
+//! client-only block displays inside the glass.
+//!
+//! Everything here is host independent and unit-tested natively:
+//!
+//! * [`sample`]    - which interior blocks are drawn (spec04 §8.6 `sampleInterior`), as an
+//!   incremental job over the jar's **snapshot** (never live blocks);
+//! * [`transform`] - the display transforms and the portal-face geometry (spec04 §11.1, §11.2);
+//! * [`diff`]      - incremental update of the drawn set (replaces Java's "fingerprint changed ->
+//!   respawn everything");
+//! * [`wire`]      - the raw entity-metadata and spawn-packet bytes (golden-byte tested);
+//! * [`ids`]       - the virtual entity id allocator;
+//! * [`outbox`]    - the per-tick packet budget with fairness across viewers;
+//! * [`viewer`]    - viewer geometry (spec04 §7.1).
+
+pub mod diff;
+pub mod ids;
+pub mod layer;
+pub mod outbox;
+pub mod sample;
+pub mod transform;
+pub mod viewer;
+pub mod wire;
+
+pub use diff::{Diff, diff};
+pub use ids::{IdAllocator, VIRTUAL_ID_BASE, is_virtual};
+pub use layer::{Layer, Out};
+pub use outbox::{Outbox, Packet};
+pub use sample::{Sample, SampleJob, sample_interior, unknown_states};
+pub use transform::{
+    BACK_PORTAL_INWARD, EXTERIOR_EPSILON, FRONT_PORTAL_INWARD, exterior_block_transform,
+    exterior_origin, on_portal_side, portal_axis, portal_origin, portal_transform,
+};
+pub use viewer::is_exterior_viewer;
+pub use wire::{BlockDisplaySpec, MetaWriter};

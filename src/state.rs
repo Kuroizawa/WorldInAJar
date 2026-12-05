@@ -7,6 +7,7 @@
 //!
 //! `repo` -> `sessions` -> `interior` -> `snapshots` -> `scanner` -> `deferred` -> `palette` -> `storage` -> `tick`
 //! -> `combine` (the combine table is only ever locked on its own)
+//! -> `preview` (Plan 09; only ever locked on its own: closures never lock another state)
 //! -> `transfer` / `entity_transfer` / `carrier` / `isolation` (Plan 07/08; each is only ever locked on its own)
 //!
 //! `config` is independent and must only be locked long enough to clone or swap the `Arc<Config>`.
@@ -33,6 +34,7 @@ use wiaj_core::config::Config;
 use wiaj_core::deferred::Queue as DeferredQueue;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::pending_ops::PendingOps;
+use wiaj_core::preview::Layer;
 use wiaj_core::repo::{JarRepository, LayoutConfig};
 use wiaj_core::sessions::Sessions;
 use wiaj_core::snapshot::{ComposeJob, Snapshot, StateFacts};
@@ -40,6 +42,7 @@ use wiaj_core::item_track::{Pending, Table};
 use wiaj_core::transfer::Cooldowns;
 
 use crate::combine::PendingOp;
+use crate::preview::{EntityData, Scene};
 use crate::tick::ScheduledJob;
 
 /// Snapshot of an online player's world and pose, refreshed at most once per server tick.
@@ -367,6 +370,44 @@ pub struct IsolationState {
     pub seen_inside: HashSet<PlayerId>,
 }
 
+/// Exterior-preview runtime state (Plan 09): the virtual display layer, the scenes, and the small
+/// per-viewer bookkeeping tables. Everything is empty (and unallocated) while nobody is near a jar.
+#[derive(Debug, Default)]
+pub struct PreviewState {
+    /// Virtual entities, per-viewer shown state and the packet outbox.
+    pub layer: Layer<PlayerId, JarId, EntityData>,
+    /// One scene per placed jar that currently has an exterior viewer.
+    pub scenes: HashMap<JarId, Scene>,
+    /// Players that are candidate viewers: `player -> first tick seen` (a viewer is shown the
+    /// scene one viewer-tick after it became a candidate, so a joining client is never sent
+    /// entities before it finished loading).
+    pub candidates: HashMap<PlayerId, u64>,
+    /// Players that must not be shown anything before this tick (respawn / world change).
+    pub quiet_until: HashMap<PlayerId, u64>,
+    /// Java check memo: `true` = Java player, `false` = Bedrock (never a viewer).
+    pub java: HashMap<PlayerId, bool>,
+    /// Tick of the last viewer pass.
+    pub last_viewer_tick: u64,
+    /// Host calls made by the preview phases (`get_player_by_uuid`, `send_packet`, block-state
+    /// lookups); the selftest asserts that it does not move while nobody can see a jar.
+    pub host_calls: u64,
+    /// Packets sent by the preview phases.
+    pub packets_sent: u64,
+    /// Packets sent by the most recent send pass.
+    pub last_send_packets: u32,
+}
+
+impl PreviewState {
+    /// Whether the preview holds no scene, entity, viewer state or queued packet.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.scenes.is_empty()
+            && self.layer.is_idle()
+            && self.candidates.is_empty()
+            && self.quiet_until.is_empty()
+    }
+}
+
 struct State {
     data_folder: String,
     config: Mutex<Arc<Config>>,
@@ -388,6 +429,7 @@ struct State {
     entity_transfer: Mutex<EntityTransferState>,
     carrier: Mutex<CarrierState>,
     isolation: Mutex<IsolationState>,
+    preview: Mutex<PreviewState>,
     current_tick: AtomicU64,
 }
 
@@ -416,6 +458,7 @@ pub fn init(data_folder: String) -> Result<(), String> {
         entity_transfer: Mutex::new(EntityTransferState::default()),
         carrier: Mutex::new(CarrierState::default()),
         isolation: Mutex::new(IsolationState::default()),
+        preview: Mutex::new(PreviewState::default()),
         current_tick: AtomicU64::new(0),
     };
     STATE
@@ -622,6 +665,15 @@ pub fn with_carrier<R>(f: impl FnOnce(&mut CarrierState) -> R) -> Option<R> {
 pub fn with_isolation<R>(f: impl FnOnce(&mut IsolationState) -> R) -> Option<R> {
     let s = STATE.get()?;
     let mut guard = s.isolation.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`PreviewState`] (Plan 09).
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function or lock another state.
+pub fn with_preview<R>(f: impl FnOnce(&mut PreviewState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.preview.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(&mut guard))
 }
 

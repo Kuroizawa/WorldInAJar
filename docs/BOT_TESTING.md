@@ -63,6 +63,7 @@ The upstream tool is a test runner, not a reusable client: it starts an **in-pro
 | Sneak / sprint / jump input, hotbar slot | no | yes |
 | Use item on block face (aims at the face first), use item, break block (survival dig), drop (Q / Ctrl-Q), swap hands, click container slots, respawn | no | yes |
 | Own position, world changes, health, deaths, inventory (with item name, lore, custom data), item entities (spawn, movement, removal), pickups, block updates | no | yes |
+| Every entity the server spawns for it, by type (spawn / remove log, duplicate-spawn detection), and the **strict** decoding of `block_display` metadata (index, serializer id, value: block state, translation, scale, ...) | no | yes (plan 09) |
 | Disconnect / reconnect as the same player (offline UUID) | no | yes |
 
 Nothing of `pumpkin-headless-client-bot` itself is used; wiaj-bot reuses its approach and the
@@ -105,7 +106,7 @@ Actions:
 | `respawn` | the respawn button after a death |
 | `disconnect` / `reconnect [delay=1s]` | quit / quit and join again as the same player |
 | `pickup [radius=6] [timeout=5s]` | walk onto the nearest item entity that appeared since the last `mark`, following it, until the server reports this bot picked something up (PASS/FAIL) |
-| `mark` | move every "seen since" cursor (chat, item entities, pickups, world changes, deaths, server log) to now |
+| `mark [label]` | move every "seen since" cursor (chat, item entities, pickups, world changes, deaths, server log) to now; with a label also remember the entity spawn/remove position for `expect_entity_spawns_between` |
 | `print_state`, `echo <text>` | write the bot state / a note to the report |
 
 Assertions (all poll until they hold or the timeout, default in brackets, runs out):
@@ -125,6 +126,12 @@ Assertions (all poll until they hold or the timeout, default in brackets, runs o
 | `expect_block <block> <name> [3s]` | the last block update received for that block names `<name>` (only changes after the chunk was sent are seen) |
 | `expect_log <text> [5s]` / `expect_no_log <text>` | a server-log line after the log cursor contains / no line contains `<text>` |
 | `expect_dead [5s]`, `expect_health <min>`, `expect_connected [wait]` | death, health, still connected |
+| `expect_entities <type> <cmp> <n> [within <radius> of <pos>] [timeout]` | the number of live entities of `<type>` (`block_display`, `item`, ...; `<cmp>` is `== != >= <= > <`) that the server spawned for the bot and did not remove holds, optionally only those within a radius (block displays are located by the minimum corner of their drawn box). Fails at once when a malformed block-display packet or a duplicate block-display spawn was seen |
+| `expect_entity_spawns_between <label_a> <label_b> <type> <cmp> <n>` | the number of spawn packets of `<type>` that arrived between the `mark <label_a>` and `mark <label_b>` points |
+| `expect_display_scale ≈ <v> [tol=0.0005] [count=<n>]` | live block displays whose scale is `<v>` on all three axes (default scale 1): exactly `n` of them with `count=`, else at least one (`~=` works instead of `≈`) |
+| `expect_display_block <block> <cmp> <n> [timeout]` | the number of block displays whose decoded block state is `<block>` (`stone`, `minecraft:gold_block`) |
+| `expect_display_pos <block> <pos> [tol=0.002]` | the single display of `<block>` has its box minimum corner (spawn position + decoded translation) at `<pos>` |
+| `expect_display_offset <blockA> <blockB> <dx> <dy> <dz> [tol=0.001]` | the minimum corner of the single display of B minus that of A |
 
 Example (from `tools/wiaj-bot/scenarios/jar_lifecycle.scn`):
 
@@ -172,6 +179,7 @@ get a jar id (`cmd jar admin info` then `capture_chat jar_id "Id: "`).
 | `jar_lifecycle` | create, place, right-click enter, `/jar admin info`, `/jar exit`, break, item drop + pickup with lore, inventory clicks, Q-drop and pickup |
 | `jar_portal` | non-portal face ignored, walk-through enter and exit, right-click enter and inner-wall exit, teleport guard (`/tp` inside the interior world, `execute in … tp` out of it), death inside a jar → respawn inside, relog inside a jar, portal side remove / pick up / install on another face |
 | `jar_combine` | two jars, sneak-attach on a face, enter the 2x1x1 jar, break → one combined item, re-place, sneak-break the part without the portal → detached jar item |
+| `preview_exterior` | the exterior miniature (plan 09): blank jar = portal face only; build inside (gold, emerald, glass, barrier, a 3x3x3 stone cube with an enclosed centre) → exit → exactly the visible blocks as scaled block displays with decoded block state, scale and translation; one spawn per display; static jar = no packets; portal face flips with metadata only; walk away → removed, back → shown once; break one block → 28; pick up → removed; re-place; relog → shown again without duplicates |
 
 ## Timing guidance
 
@@ -206,6 +214,12 @@ get a jar id (`cmd jar admin info` then `capture_chat jar_id "Id: "`).
 - **One player per scenario.** Everything that needs a second player (a friend inside, carrying a
   jar, two-client races) needs multi-bot support (several `Bot`s in one scenario, steps prefixed
   with the bot name) — not implemented yet.
+- **Client-side entities are modelled.** The bot clears its entity table when a respawn / world-change
+  packet arrives (plan 09 B4: "the client forgets virtual entities"). Whether a real client does so
+  when both worlds share a dimension type is UNVERIFIED; the plugin follows the plan (its shown state
+  is dropped without removes). A block that changes while the *same* bot watches from outside cannot
+  be tested: the only way to change the interior is to be inside, and every trip is a world change.
+  The incremental update is covered by the `preview_incremental` selftest instead.
 - **No GUI semantics.** Container windows other than the player inventory are logged but not
   stored; no anvil rename, crafting result or chest reading yet.
 - **No config overrides / restarts.** A scenario cannot edit `plugins/data/WorldInAJar/config.toml`

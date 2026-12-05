@@ -138,6 +138,15 @@ pub struct StateFacts {
     pub air: BitVec,
     /// Whether blocks of this state id carry a block entity.
     pub has_block_entity: BitVec,
+    /// Whether the preview facts below (`occluding`, `renderable_exterior`) were recorded for
+    /// this state id (Plan 09 A1).
+    pub preview_known: BitVec,
+    /// Equivalent of Bukkit `Material.isOccluding()`: a full opaque cube (Plan 09 A1; the plugin
+    /// derives it from the host's `is-full-cube && opacity >= 15`).
+    pub occluding: BitVec,
+    /// spec04 §8.6 `renderable(.., includeGlass = false)`: not air, not `minecraft:glass`, not
+    /// `minecraft:barrier`, not `minecraft:structure_void` (Plan 09 A1).
+    pub renderable_exterior: BitVec,
 }
 
 impl StateFacts {
@@ -175,6 +184,36 @@ impl StateFacts {
         self.known.set(idx, true);
         self.air.set(idx, is_air);
         self.has_block_entity.set(idx, has_block_entity);
+    }
+
+    /// Returns whether the preview facts for `state_id` have been recorded.
+    #[inline]
+    #[must_use]
+    pub fn is_preview_known(&self, state_id: u16) -> bool {
+        self.preview_known.get(usize::from(state_id))
+    }
+
+    /// Returns whether `state_id` is occluding (`Material.isOccluding`). Air (id 0) never is.
+    #[inline]
+    #[must_use]
+    pub fn is_occluding(&self, state_id: u16) -> bool {
+        self.occluding.get(usize::from(state_id))
+    }
+
+    /// Returns whether `state_id` is drawn in the exterior miniature.
+    #[inline]
+    #[must_use]
+    pub fn is_renderable_exterior(&self, state_id: u16) -> bool {
+        self.renderable_exterior.get(usize::from(state_id))
+    }
+
+    /// Records the preview facts for `state_id` (Plan 09 A1).
+    #[inline]
+    pub fn record_preview(&mut self, state_id: u16, occluding: bool, renderable_exterior: bool) {
+        let idx = usize::from(state_id);
+        self.preview_known.set(idx, true);
+        self.occluding.set(idx, occluding);
+        self.renderable_exterior.set(idx, renderable_exterior);
     }
 }
 

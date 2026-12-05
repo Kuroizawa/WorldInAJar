@@ -1,0 +1,148 @@
+# Plan 09: the exterior preview (the miniature of a jar's interior inside its glass).
+#
+#   place a jar -> only the portal face is drawn -> enter, build a few things inside (including a
+#   fully enclosed block, glass and a barrier) -> exit -> exactly the visible blocks are drawn as
+#   scaled block displays (metadata decoded strictly by the bot) -> walk away: all removed -> come
+#   back: all shown again, one spawn per display -> a static jar costs no packets -> the portal
+#   face flips sides without a respawn -> enter, remove one block, exit: one display less, no
+#   duplicates, no leftovers -> pick the jar up: all removed -> place it again -> relog: shown
+#   again without duplicates.
+#
+# The bot has no physics; the viewer is shown a scene one viewer-tick (5 ticks) after it becomes a
+# candidate, so assertions allow a few seconds. The bot models the client forgetting virtual
+# entities on a respawn / world-change packet (plan 09 B4); interior edits are made with
+# server-side commands relative to the bot (`~`), the scenario anchor stays outside.
+#
+# jar scale 32: miniature edge = 1/32 - 0.001 = 0.03025; two interior blocks = 0.0625 outside.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+
+# --- a blank jar: only the portal face (jar block at anchor + (0, 0, -2), door faces south)
+expect_entities block_display == 1 within 1.5 of $outside:0,0.5,-2 5s
+expect_display_block nether_portal == 1
+# standing south of the door (door side): the portal plane is pushed 0.2 into the jar -> z + 0.301
+# (the jar block is at anchor + (0, 0, -2); $outside is the middle of the anchor block, so its
+# origin is $outside + (-0.5, 0, -2.5))
+expect_display_pos nether_portal $outside:-0.5,0,-2.199
+
+# --- go in, build: gold and emerald two blocks apart, glass and a barrier (never drawn), a 3x3x3
+# stone cube whose centre block is fully enclosed
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+expect_entities block_display == 0 1s
+cmd setblock ~-4 ~ ~ minecraft:gold_block
+wait 5t
+cmd setblock ~-2 ~ ~ minecraft:emerald_block
+wait 5t
+cmd setblock ~-4 ~1 ~ minecraft:glass
+wait 5t
+cmd setblock ~-2 ~1 ~ minecraft:barrier
+wait 5t
+cmd fill ~2 ~ ~-1 ~4 ~2 ~1 minecraft:stone
+wait 30t
+
+# --- out again: 26 stone + gold + emerald + the portal face, exactly one spawn each
+mark pre_exit
+cmd jar exit
+expect_world_change
+expect_near $outside:0,0,0 3 5s
+expect_entities block_display == 29 5s
+mark post_exit
+expect_entity_spawns_between pre_exit post_exit block_display == 29
+expect_entities block_display == 29 within 0.9 of $outside:0,0.5,-2
+expect_display_block stone == 26
+expect_display_block gold_block == 1
+expect_display_block emerald_block == 1
+expect_display_block glass == 0
+expect_display_block barrier == 0
+expect_display_block nether_portal == 1
+# every miniature block is 1/32 - 0.001 wide (the portal face keeps scale 1)
+expect_display_scale ≈ 0.03025 tol=0.0002 count=28
+expect_display_scale ≈ 1 tol=0.0002 count=1
+# gold and emerald were two interior blocks apart on x: 2/32 outside
+expect_display_offset gold_block emerald_block 0.0625 0 0 tol=0.0015
+
+# --- a static jar costs nothing
+mark still_a
+wait 3s
+mark still_b
+expect_entity_spawns_between still_a still_b block_display == 0
+expect_entities block_display == 29
+
+# --- walking around the jar flips the portal face with a metadata update, not a respawn
+mark flip_a
+move $outside:0,0,-4.5
+# behind the door: the portal plane is pushed 0.1 outwards -> z + 0.601 (origin z -2.5 + 0.601)
+expect_display_pos nether_portal $outside:-0.5,0,-1.899
+move $outside:0,0,0
+expect_display_pos nether_portal $outside:-0.5,0,-2.199
+mark flip_b
+expect_entity_spawns_between flip_a flip_b block_display == 0
+expect_entities block_display == 29
+
+# --- walk 10 blocks away: everything is removed; come back: everything is shown again
+walk $outside:0,0,10 0.5
+expect_entities block_display == 0 5s
+mark back_a
+walk $outside:0,0,0 0.5
+expect_entities block_display == 29 5s
+mark back_b
+expect_entity_spawns_between back_a back_b block_display == 29
+
+# --- go in, remove the gold block, come out: one display less, nothing left over
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+cmd setblock ~-4 ~ ~ minecraft:air
+wait 30t
+cmd jar exit
+expect_world_change
+expect_entities block_display == 28 5s
+expect_display_block gold_block == 0
+expect_display_block stone == 26
+expect_display_block emerald_block == 1
+expect_display_scale ≈ 0.03025 tol=0.0002 count=27
+mark again_a
+wait 3s
+mark again_b
+expect_entity_spawns_between again_a again_b block_display == 0
+
+# --- pick the jar up: every display is removed
+mark pick
+break ~0 ~ ~-2 south 12
+expect_entities block_display == 0 5s
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_inv "World in a Jar"
+
+# --- put it down again: the interior is kept, the miniature comes back
+hotbar 0
+move ~0.5 ~ ~0.5
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+expect_entities block_display == 28 5s
+
+# --- relog next to the jar: shown again, no duplicates
+reconnect 1s
+expect_entities block_display == 28 8s
+expect_display_block stone == 26
+mark relog_a
+wait 3s
+mark relog_b
+expect_entity_spawns_between relog_a relog_b block_display == 0
+expect_entities block_display == 28 within 0.9 of $outside:0,0.5,-2

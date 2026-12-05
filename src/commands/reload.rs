@@ -9,9 +9,10 @@ use crate::permissions::{self, perm};
 use crate::storage;
 use crate::text::{self, msg};
 
-/// Extension hook called at the end of `/jar reload` (Plan 03 D3; later plans restart previews).
+/// Extension hook called at the end of `/jar reload` (Plan 03 D3, Plan 09: previews restart).
 pub fn reload_hooks(server: &Server) {
     interior::apply_reload(server);
+    crate::preview::on_reload();
 }
 
 pub struct ReloadHandler;

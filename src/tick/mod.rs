@@ -10,7 +10,7 @@ use tracing::warn;
 use wiaj_core::ids::{JarId, PlayerId};
 
 use crate::state::PlayerSnapshot;
-use crate::{carrier, combine, deferred, doomed, interior, listener, lore, recipes, selftest, state, storage, transfer};
+use crate::{carrier, combine, deferred, doomed, interior, listener, lore, preview, recipes, selftest, state, storage, transfer};
 
 /// Hard cap on delayed jobs executed in a single server tick (Plan C4).
 const MAX_JOBS_PER_TICK: usize = 256;
@@ -130,6 +130,13 @@ impl Budget {
         }
     }
 
+    /// Checks the wall-clock deadline right now (always queries `Instant::now()`), for loops
+    /// that already slice their work into coarse chunks (Plan 09 sampling: every 256 blocks).
+    pub fn check_time(&mut self) -> bool {
+        self.cached_has_time = Instant::now() < self.deadline;
+        self.cached_has_time
+    }
+
     /// Checks whether the wall-clock deadline has not yet passed.
     ///
     /// Queries `Instant::now()` only every 64th invocation and caches the result in between.
@@ -154,6 +161,9 @@ const PHASES: &[fn(&Server, &mut Budget)] = &[
     transfer::items::tick,
     transfer::mobs::tick,
     interior::scanner::tick_scan,
+    preview::tick_viewers,
+    preview::tick_sample,
+    preview::tick_send,
     deferred::tick_probe,
     listener::protect::tick_integrity_sweep,
     carrier::tick_scan,
