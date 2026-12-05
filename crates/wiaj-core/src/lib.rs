@@ -1,0 +1,71 @@
+//! Pure logic of World in a Jar.
+//!
+//! This crate must never depend on `pumpkin-plugin-api` so that it compiles identically for
+//! `wasm32-wasip2` and the native host target, and can be unit-tested natively via
+//! `scripts/dev.sh test`.
+
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
+pub mod assembly;
+pub mod boundary;
+pub mod config;
+pub mod doorway;
+pub mod error;
+pub mod face;
+pub mod ids;
+pub mod item_codec;
+pub mod layout;
+pub mod lore;
+pub mod occlusion;
+pub mod planner;
+pub mod portal_geometry;
+pub mod preview_math;
+pub mod record;
+pub mod repo;
+pub mod spectator_recovery;
+
+#[cfg(test)]
+mod send_sync_check {
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn public_types_are_send_and_sync() {
+        assert_send_sync::<crate::error::CoreError>();
+        assert_send_sync::<crate::face::Face>();
+        assert_send_sync::<crate::ids::JarId>();
+        assert_send_sync::<crate::ids::PlayerId>();
+        assert_send_sync::<crate::layout::Cell>();
+        assert_send_sync::<crate::assembly::JarPart>();
+        assert_send_sync::<crate::assembly::Cell>();
+        assert_send_sync::<crate::assembly::JarAssembly>();
+        assert_send_sync::<crate::record::RespawnPoint>();
+        assert_send_sync::<crate::record::JarRecord>();
+        assert_send_sync::<crate::repo::LoadOutcome>();
+        assert_send_sync::<crate::repo::JarRepository>();
+        assert_send_sync::<crate::planner::AttachmentCandidate>();
+        assert_send_sync::<crate::planner::DetachmentPlan>();
+        assert_send_sync::<crate::doorway::Aabb>();
+        assert_send_sync::<crate::portal_geometry::BlockPosition>();
+        assert_send_sync::<crate::occlusion::OccluderGrid>();
+        assert_send_sync::<crate::occlusion::OcclusionJob>();
+        assert_send_sync::<crate::spectator_recovery::GameMode>();
+        assert_send_sync::<crate::spectator_recovery::Kind>();
+        assert_send_sync::<crate::spectator_recovery::SpectatorRecovery>();
+        assert_send_sync::<crate::config::Config>();
+    }
+}

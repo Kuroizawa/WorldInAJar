@@ -1,0 +1,1555 @@
+//! Pure in-memory jar repository, O(1) footprint index, and JSON codec.
+//!
+//! File I/O is intentionally outside `wiaj-core`; the plugin handles atomic file writes.
+//!
+//! Java: `JarRepository` (adapted per plan R6: JSON schema, quarantine, O(1) footprint index).
+
+use crate::assembly::{JarAssembly, JarPart};
+use crate::error::CoreError;
+use crate::face::Face;
+use crate::ids::{JarId, PlayerId};
+use crate::lore::cmp_case_insensitive;
+use crate::record::{JarRecord, RespawnPoint};
+use serde_json::{Map, Value};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Current `jars.json` schema version.
+pub const REPO_SCHEMA_VERSION: i64 = 1;
+
+/// Result of parsing a `jars.json` document into a [`JarRepository`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadOutcome {
+    /// Loaded repository (with any invalid individual records preserved in quarantine).
+    pub repo: JarRepository,
+    /// Human-readable reason for each invalid individual record that was quarantined.
+    pub skipped: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FootprintEntry {
+    One(JarId),
+    Many(Vec<JarId>),
+}
+
+impl FootprintEntry {
+    fn insert(&mut self, id: JarId) {
+        match self {
+            Self::One(existing) => {
+                if *existing != id {
+                    let first = *existing;
+                    *self = Self::Many(vec![first, id]);
+                }
+            }
+            Self::Many(list) => {
+                if !list.contains(&id) {
+                    list.push(id);
+                }
+            }
+        }
+    }
+
+    /// Removes `id`; returns `true` if the entry is now empty and should be deleted.
+    fn remove(&mut self, id: JarId) -> bool {
+        match self {
+            Self::One(existing) => *existing == id,
+            Self::Many(list) => {
+                list.retain(|x| *x != id);
+                match list.len() {
+                    0 => true,
+                    1 => {
+                        if let Some(&remaining) = list.first() {
+                            *self = Self::One(remaining);
+                        }
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    fn first(&self) -> Option<JarId> {
+        match self {
+            Self::One(id) => Some(*id),
+            Self::Many(list) => list.first().copied(),
+        }
+    }
+}
+
+/// Pure in-memory store of all [`JarRecord`]s with O(1) footprint lookup and JSON codec.
+///
+/// Java: `JarRepository`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JarRepository {
+    records: BTreeMap<JarId, JarRecord>,
+    portal_ids: BTreeSet<JarId>,
+    next_cell: i32,
+    dirty: bool,
+    poisoned: bool,
+    quarantined: Vec<Value>,
+    world_ids: HashMap<String, u32>,
+    next_world_id: u32,
+    footprint: HashMap<(u32, i32, i32, i32), FootprintEntry>,
+}
+
+impl Default for JarRepository {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl JarRepository {
+    /// Creates an empty repository with `next_cell = 0`.
+    ///
+    /// Java: `new JarRepository(...)` (before `load`).
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            records: BTreeMap::new(),
+            portal_ids: BTreeSet::new(),
+            next_cell: 0,
+            dirty: false,
+            poisoned: false,
+            quarantined: Vec::new(),
+            world_ids: HashMap::new(),
+            next_world_id: 0,
+            footprint: HashMap::new(),
+        }
+    }
+
+    /// Parses a `jars.json` document.
+    ///
+    /// Returns `Err(CoreError::Parse)` if the document is not valid JSON, lacks `"version"`, or
+    /// has `"version" != 1` (so the caller can quarantine the file instead of overwriting it).
+    /// Individual invalid jar entries are kept verbatim under `"quarantined"`, described in
+    /// [`LoadOutcome::skipped`], and still reserve their `cell` number in `next_cell`.
+    ///
+    /// Java: `JarRepository.load` (adapted to JSON with quarantine).
+    pub fn from_json(text: &str) -> Result<LoadOutcome, CoreError> {
+        let root: Value = serde_json::from_str(text)
+            .map_err(|e| CoreError::Parse(format!("Invalid jars.json syntax: {e}")))?;
+        let obj = root
+            .as_object()
+            .ok_or_else(|| CoreError::Parse("jars.json root must be a JSON object".to_owned()))?;
+
+        let version = obj
+            .get("version")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                CoreError::Parse("jars.json is missing integer 'version' field".to_owned())
+            })?;
+        if version != REPO_SCHEMA_VERSION {
+            return Err(CoreError::Parse(format!(
+                "Unsupported jars.json version: {version} (supported: {REPO_SCHEMA_VERSION})"
+            )));
+        }
+
+        let stored_next_cell = match obj.get("next_cell") {
+            None => 0i32,
+            Some(v) => v
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| {
+                    CoreError::Parse("jars.json 'next_cell' must be a 32-bit integer".to_owned())
+                })?,
+        };
+
+        let mut repo = Self::empty();
+        let mut skipped = Vec::new();
+        let mut max_next_cell = stored_next_cell;
+
+        if let Some(existing_q) = obj.get("quarantined") {
+            let arr = existing_q.as_array().ok_or_else(|| {
+                CoreError::Parse("jars.json 'quarantined' must be an array".to_owned())
+            })?;
+            for item in arr {
+                if let Some(cell) = extract_readable_cell(item) {
+                    max_next_cell = max_next_cell.max(cell.saturating_add(1));
+                }
+                repo.quarantined.push(item.clone());
+            }
+        }
+
+        if let Some(jars_val) = obj.get("jars") {
+            let arr = jars_val
+                .as_array()
+                .ok_or_else(|| CoreError::Parse("jars.json 'jars' must be an array".to_owned()))?;
+            for (idx, entry) in arr.iter().enumerate() {
+                match parse_jar_record(entry) {
+                    Ok(record) => {
+                        max_next_cell = max_next_cell.max(record.cell().saturating_add(1));
+                        repo.store_internal(record);
+                    }
+                    Err(reason) => {
+                        if let Some(cell) = extract_readable_cell(entry) {
+                            max_next_cell = max_next_cell.max(cell.saturating_add(1));
+                        }
+                        let id_hint = entry
+                            .as_object()
+                            .and_then(|m| m.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("<unknown>");
+                        skipped.push(format!(
+                            "Skipping invalid jar record #{idx} ({id_hint}): {reason}"
+                        ));
+                        repo.quarantined.push(entry.clone());
+                    }
+                }
+            }
+        }
+
+        repo.next_cell = max_next_cell;
+        repo.dirty = false;
+        Ok(LoadOutcome { repo, skipped })
+    }
+
+    /// Serializes the repository deterministically (records sorted by canonical UUID string),
+    /// pretty-printed with a trailing newline.
+    ///
+    /// Preserves any quarantined records verbatim under `"quarantined"`.
+    ///
+    /// Java: `JarRepository.write` (JSON format).
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut root = Map::new();
+        root.insert("version".to_owned(), Value::from(REPO_SCHEMA_VERSION));
+        root.insert("next_cell".to_owned(), Value::from(self.next_cell));
+        let jars: Vec<Value> = self.records.values().map(record_to_json).collect();
+        root.insert("jars".to_owned(), Value::Array(jars));
+        if !self.quarantined.is_empty() {
+            root.insert(
+                "quarantined".to_owned(),
+                Value::Array(self.quarantined.clone()),
+            );
+        }
+        let mut out = serde_json::to_string_pretty(&Value::Object(root))
+            .unwrap_or_else(|_| "{}".to_owned());
+        out.push('\n');
+        out
+    }
+
+    /// Returns `true` once if any mutation occurred since the last call, then clears the flag.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.dirty, false)
+    }
+
+    /// Returns whether there are unsaved mutations.
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Returns whether this repository is poisoned (e.g. corrupt file on disk; refuse cell allocation).
+    #[must_use]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Sets the poisoned state (used by the plugin if `jars.json` failed to parse).
+    pub fn set_poisoned(&mut self, poisoned: bool) {
+        self.poisoned = poisoned;
+    }
+
+    /// Returns the next interior cell index that will be allocated.
+    ///
+    /// Java: `JarRepository.nextCell`.
+    #[must_use]
+    pub const fn next_cell(&self) -> i32 {
+        self.next_cell
+    }
+
+    /// Allocates and consumes the next monotonic interior cell index using checked addition.
+    ///
+    /// Fails with [`CoreError::InvalidState`] if poisoned or [`CoreError::Overflow`] if `next_cell`
+    /// would overflow `i32`.
+    ///
+    /// Java: `nextCell++` in `JarRepository`.
+    pub fn allocate_cell(&mut self) -> Result<i32, CoreError> {
+        if self.poisoned {
+            return Err(CoreError::InvalidState(
+                "Jar repository is poisoned; refusing to allocate a new cell".to_owned(),
+            ));
+        }
+        let allocated = self.next_cell;
+        self.next_cell = self
+            .next_cell
+            .checked_add(1)
+            .ok_or_else(|| CoreError::Overflow("Cell index overflow".to_owned()))?;
+        Ok(allocated)
+    }
+
+    /// Creates and stores a new placed jar record using [`JarRecord::default_portal_cell`].
+    ///
+    /// Validates `default_portal_cell` *before* allocating a cell index (matching Java).
+    ///
+    /// Java: `JarRepository.create`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        &mut self,
+        id: JarId,
+        owner: Option<PlayerId>,
+        world: impl Into<String>,
+        x: i32,
+        y: i32,
+        z: i32,
+        door: Face,
+        scale: i32,
+        assembly: &JarAssembly,
+    ) -> Result<JarRecord, CoreError> {
+        let normalized = assembly.normalized()?;
+        let portal = JarRecord::default_portal_cell(&normalized, Some(door))?;
+        let cell = self.allocate_cell()?;
+        let record = JarRecord::new(
+            id,
+            owner,
+            world,
+            x,
+            y,
+            z,
+            Some(door),
+            portal.x(),
+            portal.y(),
+            portal.z(),
+            cell,
+            scale,
+            normalized.parts().to_vec(),
+            true,
+        )?;
+        self.store_internal(record.clone());
+        self.dirty = true;
+        Ok(record)
+    }
+
+    /// Creates and stores a new unplaced (carried) jar record.
+    ///
+    /// Consumes a cell index before validating the record (matching Java quirk §17 #22).
+    ///
+    /// Java: `JarRepository.createCarried`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_carried(
+        &mut self,
+        id: JarId,
+        owner: Option<PlayerId>,
+        world: impl Into<String>,
+        x: i32,
+        y: i32,
+        z: i32,
+        door: Option<Face>,
+        door_x: i32,
+        door_y: i32,
+        door_z: i32,
+        scale: i32,
+        assembly: &JarAssembly,
+    ) -> Result<JarRecord, CoreError> {
+        let cell = self.allocate_cell()?;
+        let normalized = assembly.normalized()?;
+        let record = JarRecord::new(
+            id,
+            owner,
+            world,
+            x,
+            y,
+            z,
+            door,
+            door_x,
+            door_y,
+            door_z,
+            cell,
+            scale,
+            normalized.parts().to_vec(),
+            false,
+        )?;
+        self.store_internal(record.clone());
+        self.dirty = true;
+        Ok(record)
+    }
+
+    /// Replaces `previous` in a brand-new interior cell while preserving `id`, `owner`, `scale`,
+    /// and metadata (`name`, `last_holder`, `respawn`).
+    ///
+    /// Consumes a cell index before validating the new record (matching Java quirk §17 #22).
+    ///
+    /// Java: `JarRepository.replaceInNewCell`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_in_new_cell(
+        &mut self,
+        previous: &JarRecord,
+        world: impl Into<String>,
+        x: i32,
+        y: i32,
+        z: i32,
+        door: Option<Face>,
+        door_x: i32,
+        door_y: i32,
+        door_z: i32,
+        assembly: &JarAssembly,
+        placed: bool,
+    ) -> Result<JarRecord, CoreError> {
+        let cell = self.allocate_cell()?;
+        let normalized = assembly.normalized()?;
+        let meta_source = self.records.get(&previous.id()).unwrap_or(previous);
+        let record = JarRecord::new_with_meta(
+            previous.id(),
+            previous.owner(),
+            world,
+            x,
+            y,
+            z,
+            door,
+            door_x,
+            door_y,
+            door_z,
+            cell,
+            previous.scale(),
+            normalized.parts().to_vec(),
+            placed,
+            meta_source.name().map(str::to_owned),
+            meta_source.last_holder(),
+            meta_source.respawn(),
+        )?;
+        self.store_internal(record.clone());
+        self.dirty = true;
+        Ok(record)
+    }
+
+    /// Inserts or replaces a jar record by id. Does not mark dirty if identical to the stored record.
+    ///
+    /// Java: `JarRepository.put`.
+    pub fn put(&mut self, record: JarRecord) {
+        if self.records.get(&record.id()) == Some(&record) {
+            return;
+        }
+        self.store_internal(record);
+        self.dirty = true;
+    }
+
+    /// Removes a jar record by id and marks dirty only if a record existed.
+    ///
+    /// Java: `JarRepository.remove`.
+    pub fn remove(&mut self, id: JarId) -> Option<JarRecord> {
+        let removed = self.records.remove(&id)?;
+        self.portal_ids.remove(&id);
+        self.remove_footprint(&removed);
+        self.dirty = true;
+        Some(removed)
+    }
+
+    /// Looks up a jar record by id.
+    ///
+    /// Java: `JarRepository.byId`.
+    #[must_use]
+    pub fn by_id(&self, id: JarId) -> Option<&JarRecord> {
+        self.records.get(&id)
+    }
+
+    /// O(1) lookup of a placed jar occupying `(world, x, y, z)`.
+    ///
+    /// Java: `JarRepository.at` (upgraded from linear scan to O(1) footprint index).
+    #[must_use]
+    pub fn placed_at(&self, world: &str, x: i32, y: i32, z: i32) -> Option<&JarRecord> {
+        let &world_id = self.world_ids.get(world)?;
+        let entry = self.footprint.get(&(world_id, x, y, z))?;
+        let id = entry.first()?;
+        self.records.get(&id)
+    }
+
+    /// Alias for [`Self::placed_at`].
+    ///
+    /// Java: `JarRepository.at`.
+    #[must_use]
+    pub fn at(&self, world: &str, x: i32, y: i32, z: i32) -> Option<&JarRecord> {
+        self.placed_at(world, x, y, z)
+    }
+
+    /// Iterates over all jar records whose outside world equals `world`.
+    pub fn jars_in_world<'a>(&'a self, world: &'a str) -> impl Iterator<Item = &'a JarRecord> + 'a {
+        self.records.values().filter(move |r| r.world() == world)
+    }
+
+    /// Iterates over all jar records in deterministic UUID string order.
+    ///
+    /// Java: `JarRepository.all`.
+    pub fn all(&self) -> impl Iterator<Item = &JarRecord> {
+        self.records.values()
+    }
+
+    /// Number of valid jar records stored.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Whether no valid jar records are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// Iterates over all jar records that currently have a portal.
+    ///
+    /// Java: `JarRepository.withPortals`.
+    pub fn with_portals(&self) -> impl Iterator<Item = &JarRecord> {
+        self.portal_ids
+            .iter()
+            .filter_map(|id| self.records.get(id))
+    }
+
+    /// Returns the custom name for `id`, if set.
+    ///
+    /// Java: `JarRepository.name`.
+    #[must_use]
+    pub fn name(&self, id: JarId) -> Option<&str> {
+        self.records.get(&id).and_then(JarRecord::name)
+    }
+
+    /// Updates the custom name for `id`.
+    ///
+    /// Blank/whitespace-only strings clear the name (`None`); non-blank strings are kept verbatim
+    /// without trimming. Does not set `dirty` if the record does not exist or the name is unchanged.
+    ///
+    /// Java: `JarRepository.rename` (dirty flag suppressed on no-op per plan R6 #6).
+    pub fn rename(&mut self, id: JarId, name: Option<&str>) -> bool {
+        let Some(existing) = self.records.get(&id) else {
+            return false;
+        };
+        let stored: Option<String> = match name {
+            None => None,
+            Some(s) if s.trim().is_empty() => None,
+            Some(s) => Some(s.to_owned()),
+        };
+        if existing.name() == stored.as_deref() {
+            return false;
+        }
+        if let Ok(updated) = existing.with_name(stored) {
+            self.records.insert(id, updated);
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    /// Finds the first jar whose custom name matches `name` case-insensitively.
+    ///
+    /// Java: `JarRepository.byName`.
+    #[must_use]
+    pub fn by_name(&self, name: &str) -> Option<&JarRecord> {
+        self.records.values().find(|r| {
+            r.name()
+                .is_some_and(|n| cmp_case_insensitive(n, name) == Ordering::Equal)
+        })
+    }
+
+    /// Returns all non-null jar custom names (duplicates kept).
+    ///
+    /// Java: `JarRepository.names`.
+    #[must_use]
+    pub fn names(&self) -> Vec<&str> {
+        self.records.values().filter_map(JarRecord::name).collect()
+    }
+
+    /// Returns the last holder player id for `id`, if set.
+    ///
+    /// Java: `JarRepository.lastHolder`.
+    #[must_use]
+    pub fn last_holder(&self, id: JarId) -> Option<PlayerId> {
+        self.records.get(&id).and_then(JarRecord::last_holder)
+    }
+
+    /// Sets or clears the last holder for `id`. Does not set `dirty` on no-op.
+    ///
+    /// Java: `JarRepository.setLastHolder` (dirty flag suppressed on no-op per plan R6 #6).
+    pub fn set_last_holder(&mut self, id: JarId, player: Option<PlayerId>) -> bool {
+        let Some(existing) = self.records.get(&id) else {
+            return false;
+        };
+        if existing.last_holder() == player {
+            return false;
+        }
+        if let Ok(updated) = existing.with_last_holder(player) {
+            self.records.insert(id, updated);
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    /// Returns the saved interior respawn point for `id`, if set.
+    ///
+    /// Java: `JarRepository.respawn`.
+    #[must_use]
+    pub fn respawn(&self, id: JarId) -> Option<RespawnPoint> {
+        self.records.get(&id).and_then(JarRecord::respawn)
+    }
+
+    /// Sets the interior respawn point for `id`. Does not set `dirty` on no-op.
+    ///
+    /// Java: `JarRepository.setRespawn` (dirty flag suppressed on no-op per plan R6 #6).
+    pub fn set_respawn(&mut self, id: JarId, point: RespawnPoint) -> bool {
+        let Some(existing) = self.records.get(&id) else {
+            return false;
+        };
+        if existing.respawn() == Some(point) {
+            return false;
+        }
+        if let Ok(updated) = existing.with_respawn(Some(point)) {
+            self.records.insert(id, updated);
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    /// Raw JSON values of invalid individual records quarantined during load.
+    #[must_use]
+    pub fn quarantined(&self) -> &[Value] {
+        &self.quarantined
+    }
+
+    fn intern_world(&mut self, world: &str) -> u32 {
+        if let Some(&id) = self.world_ids.get(world) {
+            return id;
+        }
+        let id = self.next_world_id;
+        self.next_world_id = self.next_world_id.wrapping_add(1);
+        self.world_ids.insert(world.to_owned(), id);
+        id
+    }
+
+    fn store_internal(&mut self, record: JarRecord) {
+        let id = record.id();
+        if let Some(old) = self.records.get(&id).cloned() {
+            self.remove_footprint(&old);
+        }
+        if record.has_portal() {
+            self.portal_ids.insert(id);
+        } else {
+            self.portal_ids.remove(&id);
+        }
+        self.add_footprint(&record);
+        self.records.insert(id, record);
+    }
+
+    fn add_footprint(&mut self, record: &JarRecord) {
+        if !record.placed() {
+            return;
+        }
+        let world_id = self.intern_world(record.world());
+        let id = record.id();
+        for &cell in record.assembly().cells() {
+            let key = (
+                world_id,
+                record.x().wrapping_add(cell.x),
+                record.y().wrapping_add(cell.y),
+                record.z().wrapping_add(cell.z),
+            );
+            self.footprint
+                .entry(key)
+                .and_modify(|e| e.insert(id))
+                .or_insert(FootprintEntry::One(id));
+        }
+    }
+
+    fn remove_footprint(&mut self, record: &JarRecord) {
+        if !record.placed() {
+            return;
+        }
+        let Some(&world_id) = self.world_ids.get(record.world()) else {
+            return;
+        };
+        let id = record.id();
+        for &cell in record.assembly().cells() {
+            let key = (
+                world_id,
+                record.x().wrapping_add(cell.x),
+                record.y().wrapping_add(cell.y),
+                record.z().wrapping_add(cell.z),
+            );
+            let remove_key = self
+                .footprint
+                .get_mut(&key)
+                .is_some_and(|entry| entry.remove(id));
+            if remove_key {
+                self.footprint.remove(&key);
+            }
+        }
+    }
+}
+
+fn extract_readable_cell(value: &Value) -> Option<i32> {
+    value
+        .as_object()?
+        .get("cell")?
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+}
+
+fn parse_i32_field(obj: &Map<String, Value>, key: &str) -> Result<Option<i32>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("invalid integer field '{key}'")),
+    }
+}
+
+fn parse_required_i32(obj: &Map<String, Value>, key: &str) -> Result<i32, String> {
+    parse_i32_field(obj, key)?.ok_or_else(|| format!("missing required integer field '{key}'"))
+}
+
+fn parse_jar_record(value: &Value) -> Result<JarRecord, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "record entry is not a JSON object".to_owned())?;
+
+    let id_str = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required string field 'id'".to_owned())?;
+    let id = JarId::parse(id_str).ok_or_else(|| format!("invalid jar id '{id_str}'"))?;
+
+    let owner = match obj.get("owner") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "field 'owner' must be a UUID string or null".to_owned())?;
+            let parsed =
+                PlayerId::parse(s).ok_or_else(|| format!("invalid owner UUID '{s}'"))?;
+            Some(parsed)
+        }
+    };
+
+    let world = obj
+        .get("world")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required string field 'world'".to_owned())?
+        .to_owned();
+
+    let x = parse_i32_field(obj, "x")?.unwrap_or(0);
+    let y = parse_i32_field(obj, "y")?.unwrap_or(0);
+    let z = parse_i32_field(obj, "z")?.unwrap_or(0);
+
+    let cell = parse_required_i32(obj, "cell")?;
+    let scale = parse_required_i32(obj, "scale")?;
+
+    let parts_arr = obj
+        .get("parts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing required array field 'parts'".to_owned())?;
+    if parts_arr.is_empty() {
+        return Err("A jar assembly needs at least one part".to_owned());
+    }
+    let mut parts = Vec::with_capacity(parts_arr.len());
+    for part_val in parts_arr {
+        let tuple = part_val
+            .as_array()
+            .ok_or_else(|| "each entry in 'parts' must be a 6-int array".to_owned())?;
+        if tuple.len() != 6 {
+            return Err(format!(
+                "each entry in 'parts' must have 6 integers, got {}",
+                tuple.len()
+            ));
+        }
+        let mut nums = [0i32; 6];
+        for (slot, elem) in nums.iter_mut().zip(tuple.iter()) {
+            *slot = elem
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| "part element must be a 32-bit integer".to_owned())?;
+        }
+        let part =
+            JarPart::new(nums[0], nums[1], nums[2], nums[3], nums[4], nums[5])
+                .map_err(|e| e.to_string())?;
+        parts.push(part);
+    }
+
+    let assembly = JarAssembly::new(parts.clone()).map_err(|e| e.to_string())?;
+
+    let door = match obj.get("door") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "field 'door' must be a face name or null".to_owned())?;
+            if s.eq_ignore_ascii_case("NONE") {
+                None
+            } else {
+                let face =
+                    Face::from_name(s).ok_or_else(|| format!("unknown portal face '{s}'"))?;
+                Some(face)
+            }
+        }
+    };
+
+    let has_door_x = obj.get("door_x").is_some_and(|v| !v.is_null());
+    let has_door_y = obj.get("door_y").is_some_and(|v| !v.is_null());
+    let has_door_z = obj.get("door_z").is_some_and(|v| !v.is_null());
+
+    let (door_x, door_y, door_z) = if let Some(face) = door {
+        if has_door_x || has_door_y || has_door_z {
+            (
+                parse_i32_field(obj, "door_x")?.unwrap_or(0),
+                parse_i32_field(obj, "door_y")?.unwrap_or(0),
+                parse_i32_field(obj, "door_z")?.unwrap_or(0),
+            )
+        } else {
+            let default_cell = JarRecord::default_portal_cell(&assembly, Some(face))
+                .map_err(|e| e.to_string())?;
+            (default_cell.x(), default_cell.y(), default_cell.z())
+        }
+    } else {
+        (
+            parse_i32_field(obj, "door_x")?.unwrap_or(0),
+            parse_i32_field(obj, "door_y")?.unwrap_or(0),
+            parse_i32_field(obj, "door_z")?.unwrap_or(0),
+        )
+    };
+
+    let placed = match obj.get("placed") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| "field 'placed' must be a boolean".to_owned())?,
+    };
+
+    let name = match obj.get("name") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| "field 'name' must be a string or null".to_owned())?
+                .to_owned(),
+        ),
+    };
+
+    let last_holder = match obj.get("last_holder") {
+        None | Some(Value::Null) => None,
+        Some(v) => v.as_str().and_then(PlayerId::parse),
+    };
+
+    let respawn = match obj.get("respawn") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_respawn_point(v)?),
+    };
+
+    JarRecord::new_with_meta(
+        id,
+        owner,
+        world,
+        x,
+        y,
+        z,
+        door,
+        door_x,
+        door_y,
+        door_z,
+        cell,
+        scale,
+        parts,
+        placed,
+        name,
+        last_holder,
+        respawn,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn parse_respawn_point(val: &Value) -> Result<RespawnPoint, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "field 'respawn' must be an object".to_owned())?;
+    let (x, y, z) = if let Some(pos) = obj.get("position").and_then(Value::as_array) {
+        if pos.len() != 3 {
+            return Err("respawn.position must have 3 numbers".to_owned());
+        }
+        let px = pos
+            .first()
+            .and_then(Value::as_f64)
+            .ok_or_else(|| "respawn.position[0] must be a number".to_owned())?;
+        let py = pos
+            .get(1)
+            .and_then(Value::as_f64)
+            .ok_or_else(|| "respawn.position[1] must be a number".to_owned())?;
+        let pz = pos
+            .get(2)
+            .and_then(Value::as_f64)
+            .ok_or_else(|| "respawn.position[2] must be a number".to_owned())?;
+        (px, py, pz)
+    } else {
+        let px = obj
+            .get("x")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| "respawn missing numeric position".to_owned())?;
+        let py = obj.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+        let pz = obj.get("z").and_then(Value::as_f64).unwrap_or(0.0);
+        (px, py, pz)
+    };
+    let yaw = obj.get("yaw").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    let pitch = obj.get("pitch").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    Ok(RespawnPoint::with_pitch(x, y, z, yaw, pitch))
+}
+
+fn record_to_json(record: &JarRecord) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".to_owned(), Value::String(record.id().to_string()));
+    if let Some(owner) = record.owner() {
+        obj.insert("owner".to_owned(), Value::String(owner.to_string()));
+    }
+    obj.insert("world".to_owned(), Value::String(record.world().to_owned()));
+    obj.insert("x".to_owned(), Value::from(record.x()));
+    obj.insert("y".to_owned(), Value::from(record.y()));
+    obj.insert("z".to_owned(), Value::from(record.z()));
+    match record.door() {
+        Some(face) => {
+            obj.insert("door".to_owned(), Value::String(face.name().to_owned()));
+        }
+        None => {
+            obj.insert("door".to_owned(), Value::Null);
+        }
+    }
+    obj.insert("door_x".to_owned(), Value::from(record.door_x()));
+    obj.insert("door_y".to_owned(), Value::from(record.door_y()));
+    obj.insert("door_z".to_owned(), Value::from(record.door_z()));
+    obj.insert("cell".to_owned(), Value::from(record.cell()));
+    obj.insert("scale".to_owned(), Value::from(record.scale()));
+
+    let parts_json: Vec<Value> = record
+        .parts()
+        .iter()
+        .map(|p| {
+            Value::Array(vec![
+                Value::from(p.x()),
+                Value::from(p.y()),
+                Value::from(p.z()),
+                Value::from(p.width()),
+                Value::from(p.height()),
+                Value::from(p.depth()),
+            ])
+        })
+        .collect();
+    obj.insert("parts".to_owned(), Value::Array(parts_json));
+    obj.insert("placed".to_owned(), Value::from(record.placed()));
+
+    if let Some(name) = record.name() {
+        obj.insert("name".to_owned(), Value::String(name.to_owned()));
+    }
+    if let Some(holder) = record.last_holder() {
+        obj.insert(
+            "last_holder".to_owned(),
+            Value::String(holder.to_string()),
+        );
+    }
+    if let Some(respawn) = record.respawn() {
+        let mut r = Map::new();
+        r.insert(
+            "position".to_owned(),
+            Value::Array(vec![
+                Value::from(respawn.x()),
+                Value::from(respawn.y()),
+                Value::from(respawn.z()),
+            ]),
+        );
+        r.insert("yaw".to_owned(), Value::from(f64::from(respawn.yaw())));
+        r.insert("pitch".to_owned(), Value::from(f64::from(respawn.pitch())));
+        obj.insert("respawn".to_owned(), Value::Object(r));
+    }
+
+    Value::Object(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner::CombinationPlanner;
+
+    fn jid(n: u128) -> JarId {
+        JarId::from_u128(n)
+    }
+
+    fn pid(n: u128) -> PlayerId {
+        PlayerId::from_u128(n)
+    }
+
+    #[test]
+    fn json_round_trip_covers_single_multipart_portalless_named_carried_and_placed() {
+        let mut repo = JarRepository::empty();
+        // 1. Single-cell placed, named, with last_holder and respawn
+        let r1 = repo
+            .create(
+                JarId::parse("5b0c2d0e-6a51-4f0b-9c3e-2f6a1d7e8b90").unwrap(),
+                Some(pid(1)),
+                "world",
+                104,
+                71,
+                -238,
+                Face::East,
+                32,
+                &JarAssembly::single(),
+            )
+            .unwrap();
+        assert!(repo.rename(r1.id(), Some("Base")));
+        assert!(repo.set_last_holder(r1.id(), Some(pid(2))));
+        assert!(repo.set_respawn(r1.id(), RespawnPoint::new(12.5, 65.0, 40.5, 90.0)));
+
+        // 2. Multi-part placed with portal
+        let multi = JarAssembly::new(vec![
+            JarPart::new(0, 0, 0, 1, 1, 1).unwrap(),
+            JarPart::new(1, 0, 0, 1, 2, 1).unwrap(),
+        ])
+        .unwrap();
+        let _r2 = repo
+            .create(
+                JarId::parse("0f8fad5b-d9cb-469f-a165-70867728950e").unwrap(),
+                None,
+                "world_nether",
+                0,
+                64,
+                0,
+                Face::North,
+                64,
+                &multi,
+            )
+            .unwrap();
+
+        // 3. Portal-less carried jar
+        let _r3 = repo
+            .create_carried(
+                JarId::parse("9a1e7c44-3d2b-4c7e-8f10-b6d5a4c3e2f1").unwrap(),
+                Some(pid(3)),
+                "world_the_end",
+                5,
+                80,
+                -10,
+                None,
+                0,
+                0,
+                0,
+                16,
+                &JarAssembly::single(),
+            )
+            .unwrap();
+
+        let json = repo.to_json();
+        assert!(json.ends_with('\n'));
+        // Deterministic ordering: 0f8f... before 5b0c... before 9a1e...
+        let pos0 = json.find("0f8fad5b-d9cb-469f-a165-70867728950e").unwrap();
+        let pos1 = json.find("5b0c2d0e-6a51-4f0b-9c3e-2f6a1d7e8b90").unwrap();
+        let pos2 = json.find("9a1e7c44-3d2b-4c7e-8f10-b6d5a4c3e2f1").unwrap();
+        assert!(pos0 < pos1 && pos1 < pos2);
+
+        let loaded = JarRepository::from_json(&json).unwrap();
+        assert!(loaded.skipped.is_empty());
+        assert!(!loaded.repo.is_dirty());
+        assert_eq!(loaded.repo.next_cell(), 3);
+        assert_eq!(loaded.repo.len(), 3);
+        assert_eq!(loaded.repo.with_portals().count(), 2);
+        assert_eq!(loaded.repo.to_json(), json);
+        assert_eq!(
+            loaded.repo.placed_at("world", 104, 71, -238).map(JarRecord::id),
+            Some(r1.id())
+        );
+        assert_eq!(
+            loaded.repo.placed_at("world_nether", 1, 65, 0).map(JarRecord::scale),
+            Some(64)
+        );
+        assert!(loaded.repo.placed_at("world_the_end", 5, 80, -10).is_none());
+        assert_eq!(loaded.repo.jars_in_world("world").count(), 1);
+    }
+
+    #[test]
+    fn corrupt_top_level_json_returns_error() {
+        assert!(matches!(
+            JarRepository::from_json("{not json"),
+            Err(CoreError::Parse(_))
+        ));
+        assert!(matches!(
+            JarRepository::from_json("[]"),
+            Err(CoreError::Parse(_))
+        ));
+        assert!(matches!(
+            JarRepository::from_json(r#"{"next_cell": 0, "jars": []}"#),
+            Err(CoreError::Parse(_))
+        ));
+        assert!(matches!(
+            JarRepository::from_json(r#"{"version": 2, "next_cell": 0, "jars": []}"#),
+            Err(CoreError::Parse(_))
+        ));
+        assert!(matches!(
+            JarRepository::from_json(r#"{"version": 0, "next_cell": 0, "jars": []}"#),
+            Err(CoreError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_individual_records_are_quarantined_and_reserve_next_cell() {
+        let input = r#"{
+            "version": 1,
+            "next_cell": 2,
+            "jars": [
+                {
+                    "id": "5b0c2d0e-6a51-4f0b-9c3e-2f6a1d7e8b90",
+                    "world": "world",
+                    "cell": 4,
+                    "scale": 32,
+                    "parts": [[0, 0, 0, 1, 1, 1]],
+                    "placed": true,
+                    "unknown_extra": "ignored"
+                },
+                {
+                    "id": "9a1e7c44-3d2b-4c7e-8f10-b6d5a4c3e2f1",
+                    "world": "world",
+                    "cell": 10,
+                    "parts": [[0, 0, 0, 1, 1, 1]]
+                },
+                {
+                    "id": "not-a-uuid",
+                    "world": "world",
+                    "cell": 7,
+                    "scale": 32,
+                    "parts": [[0, 0, 0, 1, 1, 1]]
+                }
+            ]
+        }"#;
+        let outcome = JarRepository::from_json(input).unwrap();
+        assert_eq!(outcome.repo.len(), 1);
+        // Missing scale (no legacy 60!) and bad UUID are both skipped & quarantined
+        assert_eq!(outcome.skipped.len(), 2);
+        assert_eq!(outcome.repo.quarantined().len(), 2);
+        // next_cell = max(2, 4+1, 10+1, 7+1) = 11
+        assert_eq!(outcome.repo.next_cell(), 11);
+
+        // Quarantined records are written back verbatim and survive reload
+        let reserialized = outcome.repo.to_json();
+        let reloaded = JarRepository::from_json(&reserialized).unwrap();
+        assert_eq!(reloaded.repo.quarantined(), outcome.repo.quarantined());
+        assert_eq!(reloaded.repo.next_cell(), 11);
+    }
+
+    #[test]
+    fn dirty_flag_ignores_noop_mutations() {
+        let mut repo = JarRepository::empty();
+        assert!(!repo.take_dirty());
+
+        let rec = repo
+            .create(
+                jid(1),
+                Some(pid(1)),
+                "world",
+                0,
+                64,
+                0,
+                Face::North,
+                32,
+                &JarAssembly::single(),
+            )
+            .unwrap();
+        assert!(repo.take_dirty());
+        assert!(!repo.take_dirty());
+
+        // put identical record -> not dirty
+        repo.put(rec.clone());
+        assert!(!repo.take_dirty());
+
+        // rename to same (None / blank) -> not dirty
+        assert!(!repo.rename(rec.id(), None));
+        assert!(!repo.rename(rec.id(), Some("   ")));
+        assert!(!repo.take_dirty());
+
+        // rename to new name -> dirty; same name again -> not dirty
+        assert!(repo.rename(rec.id(), Some("Home")));
+        assert!(repo.take_dirty());
+        assert!(!repo.rename(rec.id(), Some("Home")));
+        assert!(!repo.take_dirty());
+
+        // set_last_holder same -> not dirty; new -> dirty; same again -> not dirty
+        assert!(!repo.set_last_holder(rec.id(), None));
+        assert!(!repo.take_dirty());
+        assert!(repo.set_last_holder(rec.id(), Some(pid(9))));
+        assert!(repo.take_dirty());
+        assert!(!repo.set_last_holder(rec.id(), Some(pid(9))));
+        assert!(!repo.take_dirty());
+
+        // set_respawn new -> dirty; same -> not dirty
+        let pt = RespawnPoint::new(1.0, 2.0, 3.0, 45.0);
+        assert!(repo.set_respawn(rec.id(), pt));
+        assert!(repo.take_dirty());
+        assert!(!repo.set_respawn(rec.id(), pt));
+        assert!(!repo.take_dirty());
+
+        // remove nonexistent -> not dirty
+        assert!(repo.remove(jid(999)).is_none());
+        assert!(!repo.take_dirty());
+        assert!(repo.remove(rec.id()).is_some());
+        assert!(repo.take_dirty());
+    }
+
+    // Spec §17 #22: Cell indices are never reused; createCarried/replaceInNewCell consume index
+    // even if JarRecord construction fails, while create validates defaultPortalCell first
+    #[test]
+    fn quirk_cell_allocation_consumed_on_failed_carried_and_replace_not_create() {
+        let mut repo = JarRepository::empty();
+        // create with Face::Up fails in default_portal_cell BEFORE allocate_cell
+        assert!(repo
+            .create(
+                jid(1),
+                None,
+                "world",
+                0,
+                64,
+                0,
+                Face::Up,
+                32,
+                &JarAssembly::single()
+            )
+            .is_err());
+        assert_eq!(repo.next_cell(), 0);
+
+        // create_carried with Face::Up consumes cell 0 before JarRecord::new fails
+        assert!(repo
+            .create_carried(
+                jid(1),
+                None,
+                "world",
+                0,
+                64,
+                0,
+                Some(Face::Up),
+                0,
+                0,
+                0,
+                32,
+                &JarAssembly::single()
+            )
+            .is_err());
+        assert_eq!(repo.next_cell(), 1);
+        assert!(repo.is_empty());
+
+        let ok = repo
+            .create(
+                jid(2),
+                None,
+                "world",
+                0,
+                64,
+                0,
+                Face::North,
+                32,
+                &JarAssembly::single(),
+            )
+            .unwrap();
+        assert_eq!(ok.cell(), 1);
+        assert_eq!(repo.next_cell(), 2);
+
+        // replace_in_new_cell with invalid portal consumes cell 2 before failing
+        assert!(repo
+            .replace_in_new_cell(
+                &ok,
+                "world",
+                0,
+                64,
+                0,
+                Some(Face::Down),
+                0,
+                0,
+                0,
+                &JarAssembly::single(),
+                true
+            )
+            .is_err());
+        assert_eq!(repo.next_cell(), 3);
+
+        // remove does not reuse cell index
+        repo.remove(ok.id());
+        assert_eq!(repo.next_cell(), 3);
+    }
+
+    // Spec §17 #23: replaceInNewCell keeps id, owner, scale, and metadata
+    #[test]
+    fn quirk_replace_in_new_cell_keeps_identity_and_metadata() {
+        let mut repo = JarRepository::empty();
+        let old = repo
+            .create(
+                jid(7),
+                Some(pid(11)),
+                "world",
+                10,
+                64,
+                10,
+                Face::North,
+                48,
+                &JarAssembly::single(),
+            )
+            .unwrap();
+        repo.rename(old.id(), Some("Workshop"));
+        repo.set_last_holder(old.id(), Some(pid(22)));
+        let pt = RespawnPoint::new(5.5, 66.0, 5.5, 180.0);
+        repo.set_respawn(old.id(), pt);
+
+        let replaced = repo
+            .replace_in_new_cell(
+                &old,
+                "world",
+                10,
+                64,
+                10,
+                Some(Face::North),
+                0,
+                0,
+                0,
+                &JarAssembly::rectangle(2, 1).unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(replaced.id(), old.id());
+        assert_eq!(replaced.owner(), Some(pid(11)));
+        assert_eq!(replaced.scale(), 48);
+        assert_eq!(replaced.cell(), 1);
+        assert_eq!(replaced.name(), Some("Workshop"));
+        assert_eq!(replaced.last_holder(), Some(pid(22)));
+        assert_eq!(replaced.respawn(), Some(pt));
+    }
+
+    // Spec §17 #25: byName is case-insensitive, names not trimmed, blank stored as None by rename
+    // while blank loaded from file is kept as-is
+    #[test]
+    fn quirk_repo_name_case_insensitive_untrimmed_blank_handling() {
+        let mut repo = JarRepository::empty();
+        let rec = repo
+            .create(
+                jid(1),
+                None,
+                "world",
+                0,
+                64,
+                0,
+                Face::North,
+                32,
+                &JarAssembly::single(),
+            )
+            .unwrap();
+        repo.rename(rec.id(), Some("  My Jar  "));
+        assert_eq!(repo.name(rec.id()), Some("  My Jar  "));
+        assert_eq!(repo.by_name("  my jar  ").map(JarRecord::id), Some(rec.id()));
+        assert_eq!(repo.names(), vec!["  My Jar  "]);
+
+        repo.rename(rec.id(), Some("   "));
+        assert_eq!(repo.name(rec.id()), None);
+
+        // Blank name already in file is loaded as-is
+        let blank_json = r#"{
+            "version": 1,
+            "next_cell": 1,
+            "jars": [{
+                "id": "5b0c2d0e-6a51-4f0b-9c3e-2f6a1d7e8b90",
+                "world": "world",
+                "cell": 0,
+                "scale": 32,
+                "parts": [[0, 0, 0, 1, 1, 1]],
+                "placed": false,
+                "name": "   "
+            }]
+        }"#;
+        let loaded = JarRepository::from_json(blank_json).unwrap();
+        assert_eq!(
+            loaded
+                .repo
+                .name(JarId::parse("5b0c2d0e-6a51-4f0b-9c3e-2f6a1d7e8b90").unwrap()),
+            Some("   ")
+        );
+    }
+
+    // Plan R6 #7: 500 pseudo-random mutations verifying O(1) footprint index against brute-force scan
+    #[test]
+    fn footprint_index_fuzz_matches_brute_force_across_500_mutations() {
+        struct XorShift64(u64);
+        impl XorShift64 {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn range(&mut self, bound: usize) -> usize {
+                (self.next() as usize) % bound
+            }
+        }
+
+        let mut rng = XorShift64(0x9e37_79b9_7f4a_7c15);
+        let mut repo = JarRepository::empty();
+        let worlds = ["world", "nether"];
+        let mut next_id: u128 = 1;
+        let mut active_ids: Vec<JarId> = Vec::new();
+
+        for _step in 0..500 {
+            let op = rng.range(6);
+            match op {
+                // Create placed single-cell or 2x1 jar
+                0 => {
+                    let id = JarId::from_u128(next_id);
+                    next_id += 1;
+                    let w = worlds[rng.range(worlds.len())];
+                    let x = rng.range(4) as i32;
+                    let y = rng.range(3) as i32;
+                    let z = rng.range(4) as i32;
+                    let asm = if rng.range(2) == 0 {
+                        JarAssembly::single()
+                    } else {
+                        JarAssembly::rectangle(2, 1).unwrap()
+                    };
+                    let face = Face::HORIZONTAL[rng.range(4)];
+                    let _ = repo.create(id, None, w, x, y, z, face, 32, &asm);
+                    active_ids.push(id);
+                }
+                // Move or pick up an existing jar
+                1 if !active_ids.is_empty() => {
+                    let id = active_ids[rng.range(active_ids.len())];
+                    if let Some(rec) = repo.by_id(id).cloned() {
+                        let updated = if rng.range(2) == 0 {
+                            let w = worlds[rng.range(worlds.len())];
+                            let x = rng.range(4) as i32;
+                            let y = rng.range(3) as i32;
+                            let z = rng.range(4) as i32;
+                            rec.moved_to(w, x, y, z, None).unwrap()
+                        } else {
+                            rec.picked_up().unwrap()
+                        };
+                        repo.put(updated);
+                    }
+                }
+                // Combine (replace in new cell with 2-part assembly)
+                2 if !active_ids.is_empty() => {
+                    let id = active_ids[rng.range(active_ids.len())];
+                    if let Some(rec) = repo.by_id(id).cloned() {
+                        let face = Face::ALL[rng.range(6)];
+                        let cands = CombinationPlanner::attachment_candidates(
+                            &rec,
+                            rec.x(),
+                            rec.y(),
+                            rec.z(),
+                            face,
+                            &JarAssembly::single(),
+                            4,
+                            320,
+                            256,
+                        );
+                        if let Some(cand) = cands.first() {
+                            let norm = cand.global().normalized().unwrap();
+                            let nx = cand.global().min_x();
+                            let ny = cand.global().min_y();
+                            let nz = cand.global().min_z();
+                            let (door, dx, dy, dz) = if let Some(d) = rec.door() {
+                                let shift_x = nx - rec.x();
+                                let shift_y = ny - rec.y();
+                                let shift_z = nz - rec.z();
+                                (
+                                    Some(d),
+                                    rec.door_x() - shift_x,
+                                    rec.door_y() - shift_y,
+                                    rec.door_z() - shift_z,
+                                )
+                            } else {
+                                (None, 0, 0, 0)
+                            };
+                            let _ = repo.replace_in_new_cell(
+                                &rec,
+                                rec.world().to_owned(),
+                                nx,
+                                ny,
+                                nz,
+                                door,
+                                dx,
+                                dy,
+                                dz,
+                                &norm,
+                                rec.placed(),
+                            );
+                        }
+                    }
+                }
+                // Detach a part from a multi-part jar
+                3 if !active_ids.is_empty() => {
+                    let id = active_ids[rng.range(active_ids.len())];
+                    if let Some(rec) = repo.by_id(id).cloned() {
+                        let cells = rec.assembly().cells();
+                        let cell = cells[rng.range(cells.len())];
+                        if let Ok(Some(plan)) =
+                            CombinationPlanner::detach(&rec, cell.x, cell.y, cell.z)
+                        {
+                            let _ = repo.replace_in_new_cell(
+                                &rec,
+                                rec.world().to_owned(),
+                                rec.x() + plan.shift_x,
+                                rec.y() + plan.shift_y,
+                                rec.z() + plan.shift_z,
+                                plan.remaining_portal,
+                                plan.remaining_portal_x,
+                                plan.remaining_portal_y,
+                                plan.remaining_portal_z,
+                                &plan.remaining,
+                                rec.placed(),
+                            );
+                        }
+                    }
+                }
+                // Remove a jar
+                4 if !active_ids.is_empty() => {
+                    let idx = rng.range(active_ids.len());
+                    let id = active_ids.swap_remove(idx);
+                    repo.remove(id);
+                }
+                // Create carried
+                _ => {
+                    let id = JarId::from_u128(next_id);
+                    next_id += 1;
+                    let w = worlds[rng.range(worlds.len())];
+                    let _ = repo.create_carried(
+                        id,
+                        None,
+                        w,
+                        0,
+                        0,
+                        0,
+                        None,
+                        0,
+                        0,
+                        0,
+                        32,
+                        &JarAssembly::single(),
+                    );
+                    active_ids.push(id);
+                }
+            }
+
+            // Brute-force check over the whole coordinate box [-2..=6] x [-2..=5] x [-2..=6]
+            for w in worlds {
+                for x in -2..=6 {
+                    for y in -2..=5 {
+                        for z in -2..=6 {
+                            let indexed = repo.placed_at(w, x, y, z);
+                            let brute: Vec<JarId> = repo
+                                .all()
+                                .filter(|r| r.is_at(w, x, y, z))
+                                .map(JarRecord::id)
+                                .collect();
+                            match indexed {
+                                None => assert!(
+                                    brute.is_empty(),
+                                    "index missed placed jar(s) {brute:?} at ({w}, {x}, {y}, {z})"
+                                ),
+                                Some(rec) => assert!(
+                                    brute.contains(&rec.id()),
+                                    "index returned stale jar {} at ({w}, {x}, {y}, {z}); actual={brute:?}",
+                                    rec.id()
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

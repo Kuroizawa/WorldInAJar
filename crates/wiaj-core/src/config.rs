@@ -1,0 +1,1072 @@
+//! Plugin TOML configuration model, parser with per-key fallback warnings, and derived helpers.
+//!
+//! Java: `config.yml` keys read across `JarItems`, `InteriorService`, `JarListener`,
+//! `JarBackService`, `PreviewService`, and `DistantHorizonsIntegration`.
+
+use crate::error::CoreError;
+use toml::{Table, Value};
+
+/// Full commented default `config.toml` shipped by the plugin.
+///
+/// Parsing this constant via [`Config::from_toml`] equals [`Config::default`] with zero warnings.
+pub const DEFAULT_CONFIG_TOML: &str = r#"# Entity preview backend: "manequeen" (built-in, alias "mannequin") or "protocol" (accepted with
+# a warning on Pumpkin; uses the built-in backend).
+entity-preview = "manequeen"
+
+# Distant Horizons (DH Support) is not available on Pumpkin. A [distant-horizons] section in an
+# imported config is accepted and ignored with a warning.
+
+# Interior edge length in blocks. Existing jars retain the scale they were created with.
+# Note: previewed players/entities are resized with Minecraft's scale attribute, which the
+# game clamps to 1/16..16 on every client. With scale above 16, blocks still scale fully
+# but previewed entities cap at 16x (and miniatures at 1/16th).
+[jar]
+scale = 32
+# Maximum exterior width, height, or depth, in glass blocks, for attached jar assemblies.
+# Horizontal size is also constrained by interior.allocation-stride; height is constrained
+# by the interior world's build limit.
+max-combined-size = 9
+# Minutes a player must continuously keep a jar item in their inventory before they become
+# its "last holder", allowing them to recall it later with /jar back.
+last-holder-minutes = 5
+
+# Isolation of jar interiors from the real world. Changes apply on /jar reload.
+[isolation]
+# Block external teleports (commands, other plugins, ender pearls, spectating) from crossing
+# between jar interiors and the outside world. Outside->inside teleports are redirected to the
+# jar's real-world location instead; inside->outside teleports are cancelled. Plugin-driven
+# movement (portals, spectating via jar items, /jar admin commands) is never affected.
+teleports = true
+# Deaths inside a jar respawn inside that jar, and right-clicking a bed inside a jar saves a
+# per-jar respawn point instead of setting a vanilla spawn. When disabled, vanilla respawn
+# rules apply everywhere.
+respawns = true
+
+[interior]
+world = "world_in_a_jar"
+base-y = 64
+cell-gap = 24
+# Fixed allocation spacing prevents cells created under different scale settings overlapping.
+# Keep this at least jar.scale * jar.max-combined-size.
+allocation-stride = 320
+mob-spawning = true
+# Combination world edits stay on the server thread but are distributed across ticks.
+# The runner stops when either limit is reached, whichever happens first.
+combination-blocks-per-tick = 2048
+combination-max-millis-per-tick = 2.0
+
+[preview]
+# Viewer visibility and full entity-state reconciliation run on this interval.
+# Movement of previewed entities and player markers is synced every server tick.
+update-ticks = 5
+# Delay for event-driven block preview updates. 1 refreshes on the next server tick.
+# Nearby changes are coalesced into one refresh to keep rapid building responsive.
+block-update-ticks = 1
+# Block scenes use fingerprints and are only rebuilt when sampled block data changes.
+# This slower full scan catches block changes that do not emit a handled place/break event.
+block-refresh-ticks = 100
+
+[preview.exterior]
+enabled = true
+# Only players in the jar's outside world and within this distance receive virtual entity packets.
+viewer-distance = 6.0
+# Hard caps for virtual interior block displays and occupant mannequins per jar.
+max-blocks = 2048
+max-player-markers = 16
+# Used by entity-preview: protocol. Includes players, mobs, items and projectiles.
+max-entities = 64
+
+[preview.interior]
+enabled = true
+# 3D radius of outside blocks around, above, and below the jar rendered for occupants.
+outside-radius = 12
+# Exact outside-world blocks visible to occupants. Keep this above the exposed block count
+# for the configured radius; blocks are never stretched or substituted to meet this limit.
+max-blocks = 4096
+max-player-markers = 16
+# Used by entity-preview: protocol. Includes players, mobs, items and projectiles.
+max-entities = 64
+# Represent nearby outside players with viewer-specific virtual mannequins.
+show-players = true
+
+# Hide outside blocks that cannot be seen from anywhere inside the jar. Minecraft does no
+# client-side occlusion culling for block displays, so every hidden block otherwise costs the
+# client a jar-sized cube to draw every frame. Visibility is traced incrementally and
+# cached, so it is only recomputed when the blocks around the jar change.
+[preview.interior.occlusion]
+enabled = true
+# Spacing, in interior blocks, between the eye points visibility is traced from. Smaller
+# keeps more blocks (safer, slower); the whole interior volume is covered either way.
+eye-spacing = 15
+# Upper bound on eye points. The spacing widens automatically to stay under it.
+max-eye-points = 128
+
+# Pumpkin-specific player marker options.
+[preview.markers]
+# Show a scaled item-display player head alongside the name-tag text display.
+heads = true
+
+# Pumpkin WASM tick-budget controls (port-only).
+[performance]
+# Total wall-clock budget in milliseconds per server tick for all plugin background work.
+max-millis-per-tick = 2.0
+# Maximum preview entity packets sent per server tick across all viewers.
+packets-per-tick = 512
+# Maximum interior block reads per server tick when refreshing jar snapshots.
+snapshot-reads-per-tick = 16384
+# Interval in ticks between viewer-proximity scans.
+viewer-scan-ticks = 5
+"#;
+
+/// Entity preview backend selection.
+///
+/// Java: `PreviewService.configureEntityBackend` (`entity-preview`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub enum EntityPreviewMode {
+    /// Built-in client-side marker backend (`"manequeen"` / `"mannequin"`).
+    #[default]
+    Manequeen,
+}
+
+/// Top-level plugin configuration.
+///
+/// Java: `config.yml`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Config {
+    /// Entity preview backend (`entity-preview`).
+    pub entity_preview: EntityPreviewMode,
+    /// `[jar]` section.
+    pub jar: JarConfig,
+    /// `[isolation]` section.
+    pub isolation: IsolationConfig,
+    /// `[interior]` section.
+    pub interior: InteriorConfig,
+    /// `[preview]` section.
+    pub preview: PreviewConfig,
+    /// `[performance]` section (port-only).
+    pub performance: PerformanceConfig,
+}
+
+/// `[jar]` configuration section.
+///
+/// Java: `config.yml` `jar.*`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JarConfig {
+    /// Interior edge length in blocks (`jar.scale`, default `32`, clamped `16..=256`).
+    pub scale: i32,
+    /// Maximum exterior dimension in glass blocks (`jar.max-combined-size`, default `9`, `>= 1`).
+    pub max_combined_size: i32,
+    /// Continuous hold minutes for `/jar back` (`jar.last-holder-minutes`, default `5`, `>= 1`).
+    pub last_holder_minutes: i32,
+}
+
+impl Default for JarConfig {
+    fn default() -> Self {
+        Self {
+            scale: 32,
+            max_combined_size: 9,
+            last_holder_minutes: 5,
+        }
+    }
+}
+
+/// `[isolation]` configuration section.
+///
+/// Java: `config.yml` `isolation.*`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IsolationConfig {
+    /// Block external teleports crossing jar boundaries (`isolation.teleports`, default `true`).
+    pub teleports: bool,
+    /// Keep respawns and bed spawns inside jars (`isolation.respawns`, default `true`).
+    pub respawns: bool,
+}
+
+impl Default for IsolationConfig {
+    fn default() -> Self {
+        Self {
+            teleports: true,
+            respawns: true,
+        }
+    }
+}
+
+/// `[interior]` configuration section.
+///
+/// Java: `config.yml` `interior.*`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InteriorConfig {
+    /// Shared interior void world name (`interior.world`, default `"world_in_a_jar"`).
+    pub world: String,
+    /// Base Y level of every interior cell (`interior.base-y`, default `64`).
+    pub base_y: i32,
+    /// Gap in blocks between adjacent interior cells (`interior.cell-gap`, default `24`).
+    pub cell_gap: i32,
+    /// Fixed allocation stride per cell (`interior.allocation-stride`, default `320`).
+    pub allocation_stride: i32,
+    /// Allow mob spawning in the interior world (`interior.mob-spawning`, default `true`).
+    pub mob_spawning: bool,
+    /// Block edit cap per tick (`interior.combination-blocks-per-tick`, default `2048`, `>= 128`).
+    pub combination_blocks_per_tick: i32,
+    /// Wall-clock cap per tick (`interior.combination-max-millis-per-tick`, default `2.0`, `>= 0.25`).
+    pub combination_max_millis_per_tick: f64,
+}
+
+impl Default for InteriorConfig {
+    fn default() -> Self {
+        Self {
+            world: "world_in_a_jar".to_owned(),
+            base_y: 64,
+            cell_gap: 24,
+            allocation_stride: 320,
+            mob_spawning: true,
+            combination_blocks_per_tick: 2048,
+            combination_max_millis_per_tick: 2.0,
+        }
+    }
+}
+
+/// `[preview]` configuration section.
+///
+/// Java: `config.yml` `preview.*`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewConfig {
+    /// Viewer visibility & reconciliation period in ticks (`preview.update-ticks`, default `5`, `>= 1`).
+    pub update_ticks: i32,
+    /// Coalesced block preview update delay in ticks (`preview.block-update-ticks`, default `1`, `>= 1`).
+    pub block_update_ticks: i32,
+    /// Full periodic reconciliation period in ticks (`preview.block-refresh-ticks`, default `100`, `>= 1`).
+    pub block_refresh_ticks: i32,
+    /// `[preview.exterior]` subsection.
+    pub exterior: ExteriorPreviewConfig,
+    /// `[preview.interior]` subsection.
+    pub interior: InteriorPreviewConfig,
+    /// `[preview.markers]` subsection (port-only).
+    pub markers: MarkerPreviewConfig,
+}
+
+impl Default for PreviewConfig {
+    fn default() -> Self {
+        Self {
+            update_ticks: 5,
+            block_update_ticks: 1,
+            block_refresh_ticks: 100,
+            exterior: ExteriorPreviewConfig::default(),
+            interior: InteriorPreviewConfig::default(),
+            markers: MarkerPreviewConfig::default(),
+        }
+    }
+}
+
+/// `[preview.exterior]` configuration section.
+///
+/// Java: `config.yml` `preview.exterior.*`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExteriorPreviewConfig {
+    /// Enable exterior miniature previews (`enabled`, default `true`).
+    pub enabled: bool,
+    /// Max distance in blocks for exterior viewers (`viewer-distance`, default `6.0`, `>= 0.5`).
+    pub viewer_distance: f64,
+    /// Max miniature block displays per jar (`max-blocks`, default `2048`, `0..=4096`).
+    pub max_blocks: i32,
+    /// Max occupant player markers per jar (`max-player-markers`, default `16`, `0..=100`).
+    pub max_player_markers: i32,
+    /// Max protocol entities per jar (`max-entities`, default `64`, `0..=256`).
+    pub max_entities: i32,
+}
+
+impl Default for ExteriorPreviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            viewer_distance: 6.0,
+            max_blocks: 2048,
+            max_player_markers: 16,
+            max_entities: 64,
+        }
+    }
+}
+
+/// `[preview.interior]` configuration section.
+///
+/// Java: `config.yml` `preview.interior.*`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InteriorPreviewConfig {
+    /// Enable interior outside-world previews (`enabled`, default `true`).
+    pub enabled: bool,
+    /// 3D radius of outside blocks rendered (`outside-radius`, default `12`, `1..=24`).
+    pub outside_radius: i32,
+    /// Max outside block displays per jar (`max-blocks`, default `4096`, `0..=16384`).
+    pub max_blocks: i32,
+    /// Max outside player markers per jar (`max-player-markers`, default `16`, `0..=100`).
+    pub max_player_markers: i32,
+    /// Max protocol entities per jar (`max-entities`, default `64`, `0..=256`).
+    pub max_entities: i32,
+    /// Show outside players as markers (`show-players`, default `true`).
+    pub show_players: bool,
+    /// `[preview.interior.occlusion]` subsection.
+    pub occlusion: OcclusionConfig,
+}
+
+impl Default for InteriorPreviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            outside_radius: 12,
+            max_blocks: 4096,
+            max_player_markers: 16,
+            max_entities: 64,
+            show_players: true,
+            occlusion: OcclusionConfig::default(),
+        }
+    }
+}
+
+/// `[preview.interior.occlusion]` configuration section.
+///
+/// Java: `config.yml` `preview.interior.occlusion.*`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OcclusionConfig {
+    /// Enable view-independent occlusion culling (`enabled`, default `true`).
+    pub enabled: bool,
+    /// Spacing in interior blocks between eye points (`eye-spacing`, default `15`, `1..=64`).
+    pub eye_spacing: i32,
+    /// Upper bound on eye points (`max-eye-points`, default `128`, `1..=4096`).
+    pub max_eye_points: i32,
+}
+
+impl Default for OcclusionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            eye_spacing: 15,
+            max_eye_points: 128,
+        }
+    }
+}
+
+/// `[preview.markers]` configuration section (port-only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkerPreviewConfig {
+    /// Show an item-display player head alongside the name-tag text display (`heads`, default `true`).
+    pub heads: bool,
+}
+
+impl Default for MarkerPreviewConfig {
+    fn default() -> Self {
+        Self { heads: true }
+    }
+}
+
+/// `[performance]` configuration section (port-only).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerformanceConfig {
+    /// Max milliseconds per tick (`max-millis-per-tick`, default `2.0`, clamped `0.25..=20.0`).
+    pub max_millis_per_tick: f64,
+    /// Max preview packets per tick (`packets-per-tick`, default `512`, clamped `16..=8192`).
+    pub packets_per_tick: i32,
+    /// Max snapshot block reads per tick (`snapshot-reads-per-tick`, default `16384`, clamped `1024..=1048576`).
+    pub snapshot_reads_per_tick: i32,
+    /// Interval in ticks between viewer scans (`viewer-scan-ticks`, default `5`, clamped `1..=40`).
+    pub viewer_scan_ticks: i32,
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self {
+            max_millis_per_tick: 2.0,
+            packets_per_tick: 512,
+            snapshot_reads_per_tick: 16384,
+            viewer_scan_ticks: 5,
+        }
+    }
+}
+
+impl Config {
+    /// Parses a TOML configuration document.
+    ///
+    /// - TOML syntax errors return `Err(CoreError::Parse)`.
+    /// - Unknown keys produce a warning and are ignored.
+    /// - Wrongly-typed keys produce a warning and fall back to their default value.
+    /// - Out-of-range values are silently clamped to their Java/port bounds.
+    ///
+    /// Java: `FileConfiguration` reads across `WorldInAJar` services.
+    pub fn from_toml(input: &str) -> Result<(Self, Vec<String>), CoreError> {
+        let root: Table = toml::from_str(input)
+            .map_err(|e| CoreError::Parse(format!("Invalid config.toml syntax: {e}")))?;
+        let mut cfg = Self::default();
+        let mut warnings = Vec::new();
+        let mut has_top_entity_preview = false;
+
+        for (key, val) in &root {
+            match key.as_str() {
+                "entity-preview" => {
+                    has_top_entity_preview = true;
+                    cfg.entity_preview = parse_entity_preview(val, "entity-preview", &mut warnings);
+                }
+                "distant-horizons" => {
+                    warnings.push(
+                        "Section 'distant-horizons' is not supported on Pumpkin and is ignored."
+                            .to_owned(),
+                    );
+                }
+                "jar" => {
+                    if let Some(tbl) = expect_table(val, "jar", &mut warnings) {
+                        parse_jar(tbl, &mut cfg.jar, &mut warnings);
+                    }
+                }
+                "isolation" => {
+                    if let Some(tbl) = expect_table(val, "isolation", &mut warnings) {
+                        parse_isolation(tbl, &mut cfg.isolation, &mut warnings);
+                    }
+                }
+                "interior" => {
+                    if let Some(tbl) = expect_table(val, "interior", &mut warnings) {
+                        parse_interior(tbl, &mut cfg.interior, &mut warnings);
+                    }
+                }
+                "preview" => {
+                    if let Some(tbl) = expect_table(val, "preview", &mut warnings) {
+                        parse_preview(
+                            tbl,
+                            &mut cfg.preview,
+                            &mut cfg.entity_preview,
+                            has_top_entity_preview,
+                            &mut warnings,
+                        );
+                    }
+                }
+                "performance" => {
+                    if let Some(tbl) = expect_table(val, "performance", &mut warnings) {
+                        parse_performance(tbl, &mut cfg.performance, &mut warnings);
+                    }
+                }
+                other => {
+                    warnings.push(format!("Unknown config key '{other}'; ignoring."));
+                }
+            }
+        }
+
+        // If `preview.entity-preview` was parsed before `entity-preview` in the map iteration,
+        // ensure top-level `entity-preview` takes precedence (already guaranteed because `Table`
+        // iterates in BTreeMap order where `"entity-preview" < "preview"`).
+        Ok((cfg, warnings))
+    }
+
+    /// Distance between adjacent interior cell origins (`allocation-stride + cell-gap`).
+    ///
+    /// Java: `CellLayout.cell` (`stride + gap` = `320 + 24 = 344` by default).
+    #[must_use]
+    pub const fn cell_pitch(&self) -> i32 {
+        self.interior
+            .allocation_stride
+            .wrapping_add(self.interior.cell_gap)
+    }
+
+    /// Maximum combined interior size along X and Z (`max(1, allocation-stride)`).
+    ///
+    /// Java: `InteriorService.maximumInteriorSize`.
+    #[must_use]
+    pub const fn maximum_interior_size(&self) -> i32 {
+        if self.interior.allocation_stride < 1 {
+            1
+        } else {
+            self.interior.allocation_stride
+        }
+    }
+
+    /// Maximum combined interior height given the interior world's max build height
+    /// (`max(1, world_max_height - base-y)`).
+    ///
+    /// Java: `InteriorService.maximumInteriorHeight`.
+    #[must_use]
+    pub const fn maximum_interior_height(&self, world_max_height: i32) -> i32 {
+        let diff = world_max_height.saturating_sub(self.interior.base_y);
+        if diff < 1 { 1 } else { diff }
+    }
+
+    /// Configured jar scale clamped to `16..=256`.
+    ///
+    /// Java: `JarItems.create` / `JarItems.scale`.
+    #[must_use]
+    pub const fn clamped_jar_scale(&self) -> i32 {
+        crate::item_codec::clamp_item_scale(self.jar.scale)
+    }
+
+    /// Configured maximum combined size clamped to `>= 1`.
+    ///
+    /// Java: `JarListener.attach` (`max(1, config "jar.max-combined-size")`).
+    #[must_use]
+    pub const fn maximum_combined_size(&self) -> i32 {
+        if self.jar.max_combined_size < 1 {
+            1
+        } else {
+            self.jar.max_combined_size
+        }
+    }
+}
+
+fn expect_table<'a>(val: &'a Value, path: &str, warnings: &mut Vec<String>) -> Option<&'a Table> {
+    if let Some(tbl) = val.as_table() {
+        Some(tbl)
+    } else {
+        warnings.push(format!(
+            "Config section '{path}' has wrong type (expected table); using defaults."
+        ));
+        None
+    }
+}
+
+fn parse_bool(val: &Value, path: &str, default: bool, warnings: &mut Vec<String>) -> bool {
+    if let Some(b) = val.as_bool() {
+        b
+    } else {
+        warnings.push(format!(
+            "Config key '{path}' expected boolean; using default {default}."
+        ));
+        default
+    }
+}
+
+fn parse_string(val: &Value, path: &str, default: &str, warnings: &mut Vec<String>) -> String {
+    if let Some(s) = val.as_str() {
+        s.to_owned()
+    } else {
+        warnings.push(format!(
+            "Config key '{path}' expected string; using default '{default}'."
+        ));
+        default.to_owned()
+    }
+}
+
+fn parse_i32(val: &Value, path: &str, default: i32, warnings: &mut Vec<String>) -> i32 {
+    if let Some(n) = val.as_integer().and_then(|v| i32::try_from(v).ok()) {
+        n
+    } else {
+        warnings.push(format!(
+            "Config key '{path}' expected 32-bit integer; using default {default}."
+        ));
+        default
+    }
+}
+
+fn parse_f64(val: &Value, path: &str, default: f64, warnings: &mut Vec<String>) -> f64 {
+    let parsed = val
+        .as_float()
+        .or_else(|| val.as_integer().map(|i| i as f64));
+    match parsed {
+        Some(f) if f.is_finite() => f,
+        _ => {
+            warnings.push(format!(
+                "Config key '{path}' expected finite number; using default {default}."
+            ));
+            default
+        }
+    }
+}
+
+fn parse_entity_preview(
+    val: &Value,
+    path: &str,
+    warnings: &mut Vec<String>,
+) -> EntityPreviewMode {
+    let Some(raw) = val.as_str() else {
+        warnings.push(format!(
+            "Config key '{path}' expected string; using default 'manequeen'."
+        ));
+        return EntityPreviewMode::Manequeen;
+    };
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("manequeen") || trimmed.eq_ignore_ascii_case("mannequin") {
+        EntityPreviewMode::Manequeen
+    } else if trimmed.eq_ignore_ascii_case("protocol") {
+        warnings.push(
+            "entity-preview 'protocol' is not available on Pumpkin; using the built-in backend."
+                .to_owned(),
+        );
+        EntityPreviewMode::Manequeen
+    } else {
+        warnings.push(format!(
+            "Unknown entity-preview mode '{trimmed}'; using manequeens."
+        ));
+        EntityPreviewMode::Manequeen
+    }
+}
+
+fn parse_jar(tbl: &Table, out: &mut JarConfig, warnings: &mut Vec<String>) {
+    let def = JarConfig::default();
+    for (k, v) in tbl {
+        match k.as_str() {
+            "scale" => {
+                out.scale = parse_i32(v, "jar.scale", def.scale, warnings).clamp(16, 256);
+            }
+            "max-combined-size" => {
+                out.max_combined_size =
+                    parse_i32(v, "jar.max-combined-size", def.max_combined_size, warnings).max(1);
+            }
+            "last-holder-minutes" => {
+                out.last_holder_minutes =
+                    parse_i32(v, "jar.last-holder-minutes", def.last_holder_minutes, warnings)
+                        .max(1);
+            }
+            other => warnings.push(format!("Unknown config key 'jar.{other}'; ignoring.")),
+        }
+    }
+}
+
+fn parse_isolation(tbl: &Table, out: &mut IsolationConfig, warnings: &mut Vec<String>) {
+    let def = IsolationConfig::default();
+    for (k, v) in tbl {
+        match k.as_str() {
+            "teleports" => {
+                out.teleports = parse_bool(v, "isolation.teleports", def.teleports, warnings);
+            }
+            "respawns" => {
+                out.respawns = parse_bool(v, "isolation.respawns", def.respawns, warnings);
+            }
+            other => warnings.push(format!("Unknown config key 'isolation.{other}'; ignoring.")),
+        }
+    }
+}
+
+fn parse_interior(tbl: &Table, out: &mut InteriorConfig, warnings: &mut Vec<String>) {
+    let def = InteriorConfig::default();
+    for (k, v) in tbl {
+        match k.as_str() {
+            "world" => {
+                out.world = parse_string(v, "interior.world", &def.world, warnings);
+            }
+            "base-y" => {
+                out.base_y = parse_i32(v, "interior.base-y", def.base_y, warnings);
+            }
+            "cell-gap" => {
+                out.cell_gap = parse_i32(v, "interior.cell-gap", def.cell_gap, warnings);
+            }
+            "allocation-stride" => {
+                out.allocation_stride =
+                    parse_i32(v, "interior.allocation-stride", def.allocation_stride, warnings);
+            }
+            "mob-spawning" => {
+                out.mob_spawning =
+                    parse_bool(v, "interior.mob-spawning", def.mob_spawning, warnings);
+            }
+            "combination-blocks-per-tick" => {
+                out.combination_blocks_per_tick = parse_i32(
+                    v,
+                    "interior.combination-blocks-per-tick",
+                    def.combination_blocks_per_tick,
+                    warnings,
+                )
+                .max(128);
+            }
+            "combination-max-millis-per-tick" => {
+                out.combination_max_millis_per_tick = parse_f64(
+                    v,
+                    "interior.combination-max-millis-per-tick",
+                    def.combination_max_millis_per_tick,
+                    warnings,
+                )
+                .max(0.25);
+            }
+            other => warnings.push(format!("Unknown config key 'interior.{other}'; ignoring.")),
+        }
+    }
+}
+
+fn parse_preview(
+    tbl: &Table,
+    out: &mut PreviewConfig,
+    entity_preview: &mut EntityPreviewMode,
+    has_top_entity_preview: bool,
+    warnings: &mut Vec<String>,
+) {
+    let def = PreviewConfig::default();
+    for (k, v) in tbl {
+        match k.as_str() {
+            "entity-preview" => {
+                if !has_top_entity_preview {
+                    *entity_preview = parse_entity_preview(v, "preview.entity-preview", warnings);
+                }
+            }
+            "update-ticks" => {
+                out.update_ticks =
+                    parse_i32(v, "preview.update-ticks", def.update_ticks, warnings).max(1);
+            }
+            "block-update-ticks" => {
+                out.block_update_ticks =
+                    parse_i32(v, "preview.block-update-ticks", def.block_update_ticks, warnings)
+                        .max(1);
+            }
+            "block-refresh-ticks" => {
+                out.block_refresh_ticks = parse_i32(
+                    v,
+                    "preview.block-refresh-ticks",
+                    def.block_refresh_ticks,
+                    warnings,
+                )
+                .max(1);
+            }
+            "exterior" => {
+                if let Some(sub) = expect_table(v, "preview.exterior", warnings) {
+                    parse_preview_exterior(sub, &mut out.exterior, warnings);
+                }
+            }
+            "interior" => {
+                if let Some(sub) = expect_table(v, "preview.interior", warnings) {
+                    parse_preview_interior(sub, &mut out.interior, warnings);
+                }
+            }
+            "markers" => {
+                if let Some(sub) = expect_table(v, "preview.markers", warnings) {
+                    parse_preview_markers(sub, &mut out.markers, warnings);
+                }
+            }
+            other => warnings.push(format!("Unknown config key 'preview.{other}'; ignoring.")),
+        }
+    }
+}
+
+fn parse_preview_exterior(
+    tbl: &Table,
+    out: &mut ExteriorPreviewConfig,
+    warnings: &mut Vec<String>,
+) {
+    let def = ExteriorPreviewConfig::default();
+    for (k, v) in tbl {
+        match k.as_str() {
+            "enabled" => {
+                out.enabled = parse_bool(v, "preview.exterior.enabled", def.enabled, warnings);
+            }
+            "viewer-distance" => {
+                out.viewer_distance = parse_f64(
+                    v,
+                    "preview.exterior.viewer-distance",
+                    def.viewer_distance,
+                    warnings,
+                )
+                .max(0.5);
+            }
+            "max-blocks" => {
+                out.max_blocks =
+                    parse_i32(v, "preview.exterior.max-blocks", def.max_blocks, warnings)
+                        .clamp(0, 4096);
+            }
+            "max-player-markers" => {
+                out.max_player_markers = parse_i32(
+                    v,
+                    "preview.exterior.max-player-markers",
+                    def.max_player_markers,
+                    warnings,
+                )
+                .clamp(0, 100);
+            }
+            "max-entities" => {
+                out.max_entities =
+                    parse_i32(v, "preview.exterior.max-entities", def.max_entities, warnings)
+                        .clamp(0, 256);
+            }
+            other => warnings.push(format!(
+                "Unknown config key 'preview.exterior.{other}'; ignoring."
+            )),
+        }
+    }
+}
+
+fn parse_preview_interior(
+    tbl: &Table,
+    out: &mut InteriorPreviewConfig,
+    warnings: &mut Vec<String>,
+) {
+    let def = InteriorPreviewConfig::default();
+    for (k, v) in tbl {
+        match k.as_str() {
+            "enabled" => {
+                out.enabled = parse_bool(v, "preview.interior.enabled", def.enabled, warnings);
+            }
+            "outside-radius" => {
+                out.outside_radius = parse_i32(
+                    v,
+                    "preview.interior.outside-radius",
+                    def.outside_radius,
+                    warnings,
+                )
+                .clamp(1, 24);
+            }
+            "max-blocks" => {
+                out.max_blocks =
+                    parse_i32(v, "preview.interior.max-blocks", def.max_blocks, warnings)
+                        .clamp(0, 16384);
+            }
+            "max-player-markers" => {
+                out.max_player_markers = parse_i32(
+                    v,
+                    "preview.interior.max-player-markers",
+                    def.max_player_markers,
+                    warnings,
+                )
+                .clamp(0, 100);
+            }
+            "max-entities" => {
+                out.max_entities =
+                    parse_i32(v, "preview.interior.max-entities", def.max_entities, warnings)
+                        .clamp(0, 256);
+            }
+            "show-players" => {
+                out.show_players =
+                    parse_bool(v, "preview.interior.show-players", def.show_players, warnings);
+            }
+            "occlusion" => {
+                if let Some(sub) = expect_table(v, "preview.interior.occlusion", warnings) {
+                    parse_occlusion(sub, &mut out.occlusion, warnings);
+                }
+            }
+            other => warnings.push(format!(
+                "Unknown config key 'preview.interior.{other}'; ignoring."
+            )),
+        }
+    }
+}
+
+fn parse_occlusion(tbl: &Table, out: &mut OcclusionConfig, warnings: &mut Vec<String>) {
+    let def = OcclusionConfig::default();
+    for (k, v) in tbl {
+        match k.as_str() {
+            "enabled" => {
+                out.enabled =
+                    parse_bool(v, "preview.interior.occlusion.enabled", def.enabled, warnings);
+            }
+            "eye-spacing" => {
+                out.eye_spacing = parse_i32(
+                    v,
+                    "preview.interior.occlusion.eye-spacing",
+                    def.eye_spacing,
+                    warnings,
+                )
+                .clamp(1, 64);
+            }
+            "max-eye-points" => {
+                out.max_eye_points = parse_i32(
+                    v,
+                    "preview.interior.occlusion.max-eye-points",
+                    def.max_eye_points,
+                    warnings,
+                )
+                .clamp(1, 4096);
+            }
+            other => warnings.push(format!(
+                "Unknown config key 'preview.interior.occlusion.{other}'; ignoring."
+            )),
+        }
+    }
+}
+
+fn parse_preview_markers(tbl: &Table, out: &mut MarkerPreviewConfig, warnings: &mut Vec<String>) {
+    let def = MarkerPreviewConfig::default();
+    for (k, v) in tbl {
+        match k.as_str() {
+            "heads" => {
+                out.heads = parse_bool(v, "preview.markers.heads", def.heads, warnings);
+            }
+            other => warnings.push(format!(
+                "Unknown config key 'preview.markers.{other}'; ignoring."
+            )),
+        }
+    }
+}
+
+fn parse_performance(tbl: &Table, out: &mut PerformanceConfig, warnings: &mut Vec<String>) {
+    let def = PerformanceConfig::default();
+    for (k, v) in tbl {
+        match k.as_str() {
+            "max-millis-per-tick" => {
+                out.max_millis_per_tick = parse_f64(
+                    v,
+                    "performance.max-millis-per-tick",
+                    def.max_millis_per_tick,
+                    warnings,
+                )
+                .clamp(0.25, 20.0);
+            }
+            "packets-per-tick" => {
+                out.packets_per_tick = parse_i32(
+                    v,
+                    "performance.packets-per-tick",
+                    def.packets_per_tick,
+                    warnings,
+                )
+                .clamp(16, 8192);
+            }
+            "snapshot-reads-per-tick" => {
+                out.snapshot_reads_per_tick = parse_i32(
+                    v,
+                    "performance.snapshot-reads-per-tick",
+                    def.snapshot_reads_per_tick,
+                    warnings,
+                )
+                .clamp(1024, 1_048_576);
+            }
+            "viewer-scan-ticks" => {
+                out.viewer_scan_ticks = parse_i32(
+                    v,
+                    "performance.viewer-scan-ticks",
+                    def.viewer_scan_ticks,
+                    warnings,
+                )
+                .clamp(1, 40);
+            }
+            other => warnings.push(format!(
+                "Unknown config key 'performance.{other}'; ignoring."
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Plan R10: DEFAULT_CONFIG_TOML parses to Config::default() with zero warnings
+    #[test]
+    fn default_config_toml_round_trip_with_zero_warnings() {
+        let (cfg, warnings) = Config::from_toml(DEFAULT_CONFIG_TOML).unwrap();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(cfg, Config::default());
+    }
+
+    // Spec §17 #2 / Plan R10: Shipped defaults (cell-gap = 24, outside-radius = 12)
+    #[test]
+    fn quirk_config_shipped_defaults_cell_gap_and_outside_radius() {
+        let cfg = Config::default();
+        assert_eq!(cfg.interior.cell_gap, 24);
+        assert_eq!(cfg.preview.interior.outside_radius, 12);
+        assert_eq!(cfg.cell_pitch(), 344);
+        assert_eq!(cfg.maximum_interior_size(), 320);
+        assert_eq!(cfg.maximum_interior_height(320), 256);
+        assert_eq!(cfg.maximum_interior_height(50), 1);
+    }
+
+    #[test]
+    fn entity_preview_modes_and_distant_horizons_warning() {
+        let (c1, w1) = Config::from_toml(r#"entity-preview = "mannequin""#).unwrap();
+        assert_eq!(c1.entity_preview, EntityPreviewMode::Manequeen);
+        assert!(w1.is_empty());
+
+        let (c2, w2) = Config::from_toml(r#"entity-preview = "protocol""#).unwrap();
+        assert_eq!(c2.entity_preview, EntityPreviewMode::Manequeen);
+        assert_eq!(
+            w2,
+            vec!["entity-preview 'protocol' is not available on Pumpkin; using the built-in backend."]
+        );
+
+        let (_, w3) = Config::from_toml(
+            r#"
+[distant-horizons]
+enabled = true
+interior-render-distance = 0
+"#,
+        )
+        .unwrap();
+        assert_eq!(w3.len(), 1);
+        assert!(w3[0].contains("distant-horizons"));
+
+        // Fallback preview.entity-preview key
+        let (_, w4) = Config::from_toml(
+            r#"
+[preview]
+entity-preview = "protocol"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            w4,
+            vec!["entity-preview 'protocol' is not available on Pumpkin; using the built-in backend."]
+        );
+    }
+
+    #[test]
+    fn unknown_keys_and_wrong_types_warn_and_fallback_without_failing() {
+        let input = r#"
+unknown-top = 123
+[jar]
+scale = "not-a-number"
+bogus = true
+[performance]
+packets-per-tick = "lots"
+[preview.markers]
+heads = "yes"
+"#;
+        let (cfg, warnings) = Config::from_toml(input).unwrap();
+        assert_eq!(cfg, Config::default());
+        assert_eq!(warnings.len(), 5);
+
+        // Syntax error still fails
+        assert!(matches!(
+            Config::from_toml("[jar\nscale = 32"),
+            Err(CoreError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn clamps_are_enforced_for_all_bounded_keys() {
+        let input = r#"
+[jar]
+scale = 999
+max-combined-size = 0
+last-holder-minutes = -5
+
+[interior]
+combination-blocks-per-tick = 10
+combination-max-millis-per-tick = 0.01
+
+[preview]
+update-ticks = 0
+block-update-ticks = -1
+block-refresh-ticks = 0
+
+[preview.exterior]
+viewer-distance = 0.1
+max-blocks = 99999
+max-player-markers = -1
+max-entities = 999
+
+[preview.interior]
+outside-radius = 99
+max-blocks = 99999
+max-player-markers = 500
+max-entities = -5
+
+[preview.interior.occlusion]
+eye-spacing = 0
+max-eye-points = 99999
+
+[performance]
+max-millis-per-tick = 100.0
+packets-per-tick = 1
+snapshot-reads-per-tick = 99999999
+viewer-scan-ticks = 99
+"#;
+        let (cfg, warnings) = Config::from_toml(input).unwrap();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(cfg.jar.scale, 256);
+        assert_eq!(cfg.jar.max_combined_size, 1);
+        assert_eq!(cfg.jar.last_holder_minutes, 1);
+        assert_eq!(cfg.interior.combination_blocks_per_tick, 128);
+        assert_eq!(cfg.interior.combination_max_millis_per_tick, 0.25);
+        assert_eq!(cfg.preview.update_ticks, 1);
+        assert_eq!(cfg.preview.block_update_ticks, 1);
+        assert_eq!(cfg.preview.block_refresh_ticks, 1);
+        assert_eq!(cfg.preview.exterior.viewer_distance, 0.5);
+        assert_eq!(cfg.preview.exterior.max_blocks, 4096);
+        assert_eq!(cfg.preview.exterior.max_player_markers, 0);
+        assert_eq!(cfg.preview.exterior.max_entities, 256);
+        assert_eq!(cfg.preview.interior.outside_radius, 24);
+        assert_eq!(cfg.preview.interior.max_blocks, 16384);
+        assert_eq!(cfg.preview.interior.max_player_markers, 100);
+        assert_eq!(cfg.preview.interior.max_entities, 0);
+        assert_eq!(cfg.preview.interior.occlusion.eye_spacing, 1);
+        assert_eq!(cfg.preview.interior.occlusion.max_eye_points, 4096);
+        assert_eq!(cfg.performance.max_millis_per_tick, 20.0);
+        assert_eq!(cfg.performance.packets_per_tick, 16);
+        assert_eq!(cfg.performance.snapshot_reads_per_tick, 1_048_576);
+        assert_eq!(cfg.performance.viewer_scan_ticks, 40);
+    }
+}

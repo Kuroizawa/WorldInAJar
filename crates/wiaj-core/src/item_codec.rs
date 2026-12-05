@@ -1,0 +1,295 @@
+//! Pure persistent-data keys, literals, part encoding/decoding, and recipe shapes for jar items.
+//!
+//! Java: `JarItems` (pure subset).
+
+use crate::assembly::{JarAssembly, JarPart};
+use crate::error::CoreError;
+
+/// Plugin key namespace (`"worldinajar"`).
+///
+/// Java: `plugin.yml` `name` lower-cased.
+pub const NAMESPACE: &str = "worldinajar";
+
+/// Persistent-data key marking a jar item (BYTE `1`).
+///
+/// Java: `JarItems.itemKey`.
+pub const KEY_ITEM: &str = "worldinajar:jar";
+
+/// Persistent-data key holding the bound jar UUID string.
+///
+/// Java: `JarItems.idKey`.
+pub const KEY_ID: &str = "worldinajar:jar_id";
+
+/// Persistent-data key holding the bounding-box width (INTEGER).
+///
+/// Java: `JarItems.widthKey`.
+pub const KEY_WIDTH: &str = "worldinajar:jar_width";
+
+/// Persistent-data key holding the bounding-box depth (INTEGER).
+///
+/// Java: `JarItems.depthKey`.
+pub const KEY_DEPTH: &str = "worldinajar:jar_depth";
+
+/// Persistent-data key holding the interior scale (INTEGER).
+///
+/// Java: `JarItems.scaleKey`.
+pub const KEY_SCALE: &str = "worldinajar:jar_scale";
+
+/// Persistent-data key holding encoded 6-int part tuples (INTEGER_ARRAY).
+///
+/// Java: `JarItems.partsKey`.
+pub const KEY_PARTS: &str = "worldinajar:jar_parts";
+
+/// Persistent-data key holding the part encoding format version (`2`).
+///
+/// Java: `JarItems.partsVersionKey`.
+pub const KEY_PARTS_VERSION: &str = "worldinajar:jar_parts_version";
+
+/// Persistent-data key marking a portal-side item (BYTE `1`).
+///
+/// Java: `JarItems.portalSideKey`.
+pub const KEY_PORTAL_SIDE: &str = "worldinajar:portal_side";
+
+/// Current `jar_parts` encoding version (`2` = 6 ints per part).
+///
+/// Java: `JarItems.create` (`partsVersionKey = 2`).
+pub const PARTS_FORMAT_VERSION: i32 = 2;
+
+/// Shaped recipe key for crafting a blank jar.
+///
+/// Java: `JarItems.recipe`.
+pub const RECIPE_KEY_JAR: &str = "worldinajar:world_jar";
+
+/// Shaped recipe key for crafting a portal side.
+///
+/// Java: `JarItems.portalSideRecipeKey`.
+pub const RECIPE_KEY_PORTAL_SIDE: &str = "worldinajar:portal_side";
+
+/// Default display name of a single-cell jar item.
+///
+/// Java: `JarItems.create`.
+pub const ITEM_NAME: &str = "World in a Jar";
+
+/// Display name prefix of a multi-cell combined jar item.
+///
+/// Java: `JarItems.create` (`"Combined World Jar (" + dimensions + ")"`).
+pub const COMBINED_ITEM_NAME_PREFIX: &str = "Combined World Jar";
+
+/// Minecraft item id of a jar item (`"minecraft:glass"`).
+///
+/// Java: `Material.GLASS`.
+pub const JAR_MATERIAL: &str = "minecraft:glass";
+
+/// Maximum stack size of a jar item (`1`).
+///
+/// Java: `JarItems.create` (`meta.setMaxStackSize(1)`).
+pub const JAR_MAX_STACK_SIZE: i32 = 1;
+
+/// Display name of the portal-side item.
+///
+/// Java: `JarItems.createPortalSide`.
+pub const PORTAL_SIDE_NAME: &str = "Jar Portal Side";
+
+/// Single lore line of the portal-side item.
+///
+/// Java: `JarItems.createPortalSide`.
+pub const PORTAL_SIDE_LORE: &str = "Right-click an exposed jar side to install";
+
+/// Minecraft item id of the portal-side item (`"minecraft:purple_stained_glass_pane"`).
+///
+/// Java: `Material.PURPLE_STAINED_GLASS_PANE`.
+pub const PORTAL_SIDE_MATERIAL: &str = "minecraft:purple_stained_glass_pane";
+
+/// Minimum clamped item scale (`16`).
+///
+/// Java: `JarItems.scale` / `JarItems.create`.
+pub const MIN_ITEM_SCALE: i32 = 16;
+
+/// Maximum clamped item scale (`256`).
+///
+/// Java: `JarItems.scale` / `JarItems.create`.
+pub const MAX_ITEM_SCALE: i32 = 256;
+
+/// Default item scale (`32`).
+///
+/// Java: `JarItems.scale` / `JarItems.create`.
+pub const DEFAULT_ITEM_SCALE: i32 = 32;
+
+/// 3×3 U-shaped crafting recipe pattern for a blank World Jar.
+///
+/// Java: `JarItems.recipe`.
+pub const JAR_RECIPE_PATTERN: [&str; 3] = ["G G", "G G", "GGG"];
+
+/// Pattern symbol for the World Jar crafting ingredient (`'G'`).
+///
+/// Java: `JarItems.recipe`.
+pub const JAR_RECIPE_INGREDIENT_KEY: char = 'G';
+
+/// Ingredient item id for the World Jar recipe (`"minecraft:glass"`).
+///
+/// Java: `JarItems.recipe` (`Material.GLASS`).
+pub const JAR_RECIPE_INGREDIENT: &str = "minecraft:glass";
+
+/// 2×2 crafting recipe pattern for a Jar Portal Side.
+///
+/// Java: `JarItems.portalSideRecipe`.
+pub const PORTAL_RECIPE_PATTERN: [&str; 2] = ["PP", "PP"];
+
+/// Pattern symbol for the Jar Portal Side crafting ingredient (`'P'`).
+///
+/// Java: `JarItems.portalSideRecipe`.
+pub const PORTAL_RECIPE_INGREDIENT_KEY: char = 'P';
+
+/// Ingredient item id for the Jar Portal Side recipe (`"minecraft:glass_pane"`).
+///
+/// Java: `JarItems.portalSideRecipe` (`Material.GLASS_PANE`).
+pub const PORTAL_RECIPE_INGREDIENT: &str = "minecraft:glass_pane";
+
+/// Computes the display name for a jar item from its assembly and optional custom name.
+///
+/// Uses `custom_name` verbatim when non-blank; otherwise `"World in a Jar"` for single-cell
+/// assemblies or `"Combined World Jar (WxHxD)"` for multi-cell assemblies.
+///
+/// Java: `JarItems.create`.
+#[must_use]
+pub fn display_name(assembly: &JarAssembly, custom_name: Option<&str>) -> String {
+    if let Some(name) = custom_name
+        && !name.trim().is_empty()
+    {
+        return name.to_owned();
+    }
+    if assembly.cells().len() == 1 {
+        ITEM_NAME.to_owned()
+    } else {
+        format!(
+            "{COMBINED_ITEM_NAME_PREFIX} ({}x{}x{})",
+            assembly.width(),
+            assembly.height(),
+            assembly.depth()
+        )
+    }
+}
+
+/// Encodes `assembly`'s parts as flat 6-int tuples `(x, y, z, width, height, depth)` in part order.
+///
+/// Java: `JarItems.create` (`partsKey` encoding).
+#[must_use]
+pub fn encode_parts(assembly: &JarAssembly) -> Vec<i32> {
+    let mut out = Vec::with_capacity(assembly.parts().len() * 6);
+    for &part in assembly.parts() {
+        out.push(part.x());
+        out.push(part.y());
+        out.push(part.z());
+        out.push(part.width());
+        out.push(part.height());
+        out.push(part.depth());
+    }
+    out
+}
+
+/// Decodes flat 6-int part tuples into a validated, normalized [`JarAssembly`].
+///
+/// Only the v2 6-int format is supported (legacy 4-int format is dropped on Pumpkin);
+/// an empty slice or a length not divisible by 6 returns [`CoreError::InvalidArgument`].
+///
+/// Java: `JarItems.assembly` (v2 path).
+pub fn decode_parts(encoded: &[i32]) -> Result<JarAssembly, CoreError> {
+    if encoded.is_empty() || !encoded.len().is_multiple_of(6) {
+        return Err(CoreError::InvalidArgument(
+            "Encoded jar parts must be a non-empty multiple of 6 integers".to_owned(),
+        ));
+    }
+    let mut parts = Vec::with_capacity(encoded.len() / 6);
+    for &[x, y, z, w, h, d] in encoded.as_chunks::<6>().0 {
+        parts.push(JarPart::new(x, y, z, w, h, d)?);
+    }
+    JarAssembly::new(parts)?.normalized()
+}
+
+/// Clamps an item scale to `16..=256`.
+///
+/// Java: `JarItems.scale` / `JarItems.create`.
+#[must_use]
+pub const fn clamp_item_scale(scale: i32) -> i32 {
+    if scale < MIN_ITEM_SCALE {
+        MIN_ITEM_SCALE
+    } else if scale > MAX_ITEM_SCALE {
+        MAX_ITEM_SCALE
+    } else {
+        scale
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_and_decode_parts_round_trip() {
+        let assembly = JarAssembly::new(vec![
+            JarPart::new(0, 0, 0, 2, 1, 1).unwrap(),
+            JarPart::new(1, 1, 0, 1, 2, 1).unwrap(),
+        ])
+        .unwrap();
+        let encoded = encode_parts(&assembly);
+        assert_eq!(encoded, vec![0, 0, 0, 2, 1, 1, 1, 1, 0, 1, 2, 1]);
+        assert_eq!(decode_parts(&encoded).unwrap(), assembly);
+
+        // Decoded parts are normalized
+        let shifted = vec![-2, 3, 5, 1, 1, 1, 0, 3, 5, 2, 1, 1];
+        let decoded = decode_parts(&shifted).unwrap();
+        assert_eq!(
+            decoded.parts(),
+            &[
+                JarPart::new(0, 0, 0, 1, 1, 1).unwrap(),
+                JarPart::new(2, 0, 0, 2, 1, 1).unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn decode_parts_rejects_empty_legacy_4_int_and_invalid_geometry() {
+        assert!(matches!(decode_parts(&[]), Err(CoreError::InvalidArgument(_))));
+        // Legacy 4-int tuple dropped
+        assert!(matches!(
+            decode_parts(&[0, 0, 1, 1]),
+            Err(CoreError::InvalidArgument(_))
+        ));
+        // Non-positive dimensions
+        assert_eq!(
+            decode_parts(&[0, 0, 0, 0, 1, 1]).unwrap_err(),
+            CoreError::InvalidArgument("Jar part dimensions must be positive".to_owned())
+        );
+        // Overlapping parts
+        assert_eq!(
+            decode_parts(&[0, 0, 0, 2, 1, 1, 1, 0, 0, 1, 1, 1]).unwrap_err(),
+            CoreError::InvalidArgument("Jar parts cannot overlap".to_owned())
+        );
+    }
+
+    // Spec §17 #4 & #39: Records keep unclamped scale while item scale clamps to 16..=256
+    #[test]
+    fn quirk_record_scale_unclamped_vs_item_scale_clamped() {
+        assert_eq!(clamp_item_scale(-10), 16);
+        assert_eq!(clamp_item_scale(15), 16);
+        assert_eq!(clamp_item_scale(16), 16);
+        assert_eq!(clamp_item_scale(32), 32);
+        assert_eq!(clamp_item_scale(256), 256);
+        assert_eq!(clamp_item_scale(500), 256);
+    }
+
+    #[test]
+    fn display_name_and_constants_match_spec() {
+        assert_eq!(display_name(&JarAssembly::single(), None), "World in a Jar");
+        assert_eq!(display_name(&JarAssembly::single(), Some("   ")), "World in a Jar");
+        assert_eq!(display_name(&JarAssembly::single(), Some("  Base  ")), "  Base  ");
+        assert_eq!(
+            display_name(&JarAssembly::rectangle(2, 1).unwrap(), None),
+            "Combined World Jar (2x1x1)"
+        );
+        assert_eq!(JAR_RECIPE_PATTERN, ["G G", "G G", "GGG"]);
+        assert_eq!(PORTAL_RECIPE_PATTERN, ["PP", "PP"]);
+        assert_eq!(JAR_RECIPE_INGREDIENT, "minecraft:glass");
+        assert_eq!(PORTAL_RECIPE_INGREDIENT, "minecraft:glass_pane");
+    }
+}
