@@ -1,0 +1,37 @@
+//! `/jar reload` subcommand (spec02 §4.2, Plan I2).
+
+use pumpkin_plugin_api::Server;
+use pumpkin_plugin_api::command::{CommandError, CommandSender, ConsumedArgs};
+use pumpkin_plugin_api::commands::CommandHandler;
+
+use crate::permissions::{self, perm};
+use crate::storage;
+use crate::text::{self, msg};
+
+/// Extension hook called at the end of `/jar reload` (later plans restart previews, etc.).
+pub fn reload_hooks(_server: &Server) {}
+
+pub struct ReloadHandler;
+
+impl CommandHandler for ReloadHandler {
+    fn handle(
+        &self,
+        sender: CommandSender,
+        server: Server,
+        _args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        if !permissions::sender_has(&sender, &server, perm::RELOAD) {
+            text::send_sender(&sender, msg::NO_PERMISSION);
+            return Ok(1);
+        }
+
+        // Flush unsaved mutations before reloading jars.json from disk.
+        storage::force_save();
+        storage::load_config();
+        storage::load_repo();
+        reload_hooks(&server);
+
+        text::send_sender(&sender, msg::RELOADED);
+        Ok(1)
+    }
+}

@@ -30,6 +30,8 @@ pub mod face;
 pub mod ids;
 pub mod item_codec;
 pub mod layout;
+pub mod legacy;
+pub mod list_format;
 pub mod lore;
 pub mod occlusion;
 pub mod planner;
@@ -38,6 +40,7 @@ pub mod preview_math;
 pub mod record;
 pub mod repo;
 pub mod spectator_recovery;
+pub mod workstation;
 
 #[cfg(test)]
 mod send_sync_check {
@@ -67,5 +70,7 @@ mod send_sync_check {
         assert_send_sync::<crate::spectator_recovery::Kind>();
         assert_send_sync::<crate::spectator_recovery::SpectatorRecovery>();
         assert_send_sync::<crate::config::Config>();
+        assert_send_sync::<crate::legacy::LegacyRun>();
+        assert_send_sync::<crate::workstation::WindowKind>();
     }
 }

@@ -1,0 +1,29 @@
+//! `/jar selftest` subcommand (Plan I4).
+
+use pumpkin_plugin_api::Server;
+use pumpkin_plugin_api::command::{CommandError, CommandSender, ConsumedArgs};
+use pumpkin_plugin_api::commands::CommandHandler;
+
+use crate::permissions::{self, perm};
+use crate::selftest;
+use crate::text::{self, msg};
+
+pub struct SelftestHandler;
+
+impl CommandHandler for SelftestHandler {
+    fn handle(
+        &self,
+        sender: CommandSender,
+        server: Server,
+        _args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+            text::send_sender(&sender, msg::NO_PERMISSION);
+            return Ok(1);
+        }
+
+        text::send_sender(&sender, msg::SELFTEST_STARTED);
+        selftest::run(&server);
+        Ok(1)
+    }
+}

@@ -240,6 +240,11 @@ impl JarRepository {
         self.dirty
     }
 
+    /// Marks the repository as having unsaved mutations (e.g. after a failed flush to disk).
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
     /// Returns whether this repository is poisoned (e.g. corrupt file on disk; refuse cell allocation).
     #[must_use]
     pub const fn is_poisoned(&self) -> bool {

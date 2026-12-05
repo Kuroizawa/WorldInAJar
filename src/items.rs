@@ -1,0 +1,208 @@
+//! Jar and portal-side item factories, persistent-data readers, and inventory helpers (Plan G1–G4).
+
+use pumpkin_plugin_api::data_components::DataComponent;
+use pumpkin_plugin_api::player::Player;
+use pumpkin_plugin_api::{ItemStack, PersistentDataHolder};
+use tracing::debug;
+use wiaj_core::assembly::JarAssembly;
+use wiaj_core::ids::JarId;
+use wiaj_core::item_codec;
+use wiaj_core::lore;
+
+use crate::{state, text};
+
+/// Hotbar + main inventory slot count (slots `0..36`).
+const PLAYER_STORAGE_SLOTS: u8 = 36;
+/// Offhand slot index in Pumpkin's player inventory (`player.rs` / skill §8).
+const OFFHAND_SLOT: u8 = 40;
+
+fn local_key(namespaced: &str) -> &str {
+    namespaced
+        .strip_prefix(item_codec::NAMESPACE)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .unwrap_or(namespaced)
+}
+
+/// Builds a fresh jar [`ItemStack`] carrying custom data, display name, lore, and `MaxStackSize = 1`.
+///
+/// `ItemStack` handles cannot be cloned; call this factory whenever a fresh stack is needed.
+#[must_use]
+pub fn make_jar(
+    id: Option<JarId>,
+    assembly: &JarAssembly,
+    scale: i32,
+    occupants: &[String],
+    name: Option<&str>,
+) -> ItemStack {
+    let normalized = assembly
+        .normalized()
+        .unwrap_or_else(|_| JarAssembly::single());
+
+    let stack = ItemStack::new(item_codec::JAR_MATERIAL, 1);
+
+    let display = item_codec::display_name(&normalized, name);
+    stack.set_custom_name(Some(text::legacy(&display)));
+
+    let lore_lines: Vec<_> = lore::lore(id, &normalized, occupants)
+        .into_iter()
+        .map(|line| text::legacy(&line))
+        .collect();
+    stack.set_lore(lore_lines);
+
+    stack.set_component(
+        DataComponent::MaxStackSize,
+        &[item_codec::JAR_MAX_STACK_SIZE as u8],
+    );
+
+    let ns = item_codec::NAMESPACE;
+    stack.set_byte(ns, local_key(item_codec::KEY_ITEM), 1);
+    stack.set_int(ns, local_key(item_codec::KEY_WIDTH), normalized.width());
+    stack.set_int(ns, local_key(item_codec::KEY_DEPTH), normalized.depth());
+    // Spec01 §13.2: jar_scale is stored unclamped on write, clamped on read.
+    stack.set_int(ns, local_key(item_codec::KEY_SCALE), scale);
+    stack.set_int_array(
+        ns,
+        local_key(item_codec::KEY_PARTS),
+        item_codec::encode_parts(&normalized),
+    );
+    stack.set_int(
+        ns,
+        local_key(item_codec::KEY_PARTS_VERSION),
+        item_codec::PARTS_FORMAT_VERSION,
+    );
+    if let Some(jar_id) = id {
+        stack.set_string(ns, local_key(item_codec::KEY_ID), &jar_id.to_string());
+    }
+
+    stack
+}
+
+/// Builds a fresh blank (unbound) single-cell jar using the current configured `jar.scale`.
+#[must_use]
+pub fn make_blank_jar() -> ItemStack {
+    let scale = item_codec::clamp_item_scale(state::config().jar.scale);
+    make_jar(None, &JarAssembly::single(), scale, &[], None)
+}
+
+/// Builds a fresh Jar Portal Side [`ItemStack`].
+///
+/// Per spec01 §13.6, `MaxStackSize` is NOT overridden (portal sides stack normally).
+#[must_use]
+pub fn make_portal_side() -> ItemStack {
+    let stack = ItemStack::new(item_codec::PORTAL_SIDE_MATERIAL, 1);
+    stack.set_custom_name(Some(text::legacy(item_codec::PORTAL_SIDE_NAME)));
+    stack.set_lore(vec![text::legacy(item_codec::PORTAL_SIDE_LORE)]);
+    stack.set_bool(
+        item_codec::NAMESPACE,
+        local_key(item_codec::KEY_PORTAL_SIDE),
+        true,
+    );
+    stack
+}
+
+/// Returns `true` if `stack` carries WorldInAJar's jar custom data (one host call; ignores material).
+#[must_use]
+pub fn is_jar(stack: &ItemStack) -> bool {
+    stack.has_custom_data(item_codec::NAMESPACE, local_key(item_codec::KEY_PARTS))
+}
+
+/// Returns `true` if `stack` carries WorldInAJar's portal-side custom data (ignores material).
+#[must_use]
+pub fn is_portal_side(stack: &ItemStack) -> bool {
+    stack
+        .get_bool(
+            item_codec::NAMESPACE,
+            local_key(item_codec::KEY_PORTAL_SIDE),
+        )
+        .unwrap_or(false)
+}
+
+/// Returns the bound [`JarId`] of a jar item, or `None` if unbound, invalid, or not a jar.
+#[must_use]
+pub fn jar_id(stack: &ItemStack) -> Option<JarId> {
+    if !is_jar(stack) {
+        return None;
+    }
+    let raw = stack.get_string(item_codec::NAMESPACE, local_key(item_codec::KEY_ID))?;
+    JarId::parse(&raw)
+}
+
+/// Returns the clamped scale (`16..=256`) stored on a jar item, falling back to config `jar.scale`.
+#[must_use]
+pub fn jar_scale(stack: &ItemStack) -> i32 {
+    let fallback = item_codec::clamp_item_scale(state::config().jar.scale);
+    if !is_jar(stack) {
+        return fallback;
+    }
+    stack
+        .get_int(item_codec::NAMESPACE, local_key(item_codec::KEY_SCALE))
+        .map_or(fallback, item_codec::clamp_item_scale)
+}
+
+/// Decodes the [`JarAssembly`] from a jar item's custom data, logging at debug on invalid data.
+#[must_use]
+pub fn jar_assembly(stack: &ItemStack) -> Option<JarAssembly> {
+    if !is_jar(stack) {
+        return None;
+    }
+    let ns = item_codec::NAMESPACE;
+    let version = stack.get_int(ns, local_key(item_codec::KEY_PARTS_VERSION));
+    if let Some(v) = version
+        && v < item_codec::PARTS_FORMAT_VERSION
+    {
+        debug!("Unsupported jar_parts_version {v} on item stack");
+        return None;
+    }
+    let Some(encoded) = stack.get_int_array(ns, local_key(item_codec::KEY_PARTS)) else {
+        debug!("Missing jar_parts int array on jar item stack");
+        return None;
+    };
+    match item_codec::decode_parts(&encoded) {
+        Ok(assembly) => Some(assembly),
+        Err(err) => {
+            debug!("Failed to decode jar_parts on item stack: {err}");
+            None
+        }
+    }
+}
+
+/// Returns the plain text of an item's custom name, if set.
+#[must_use]
+pub fn custom_name_plain(stack: &ItemStack) -> Option<String> {
+    stack.get_custom_name().map(|tc| tc.get_text())
+}
+
+fn is_empty_slot(item: Option<ItemStack>) -> bool {
+    match item {
+        None => true,
+        Some(stack) => {
+            if stack.get_count() == 0 {
+                return true;
+            }
+            let key = stack.get_registry_key();
+            key == "air" || key == "minecraft:air"
+        }
+    }
+}
+
+/// Places a freshly built item into the first empty slot in `0..36` (hotbar first).
+///
+/// Returns `false` without creating an item if the player's storage inventory is full.
+pub fn give(player: &Player, make: impl Fn() -> ItemStack) -> bool {
+    for slot in 0..PLAYER_STORAGE_SLOTS {
+        if is_empty_slot(player.get_inventory_item(slot)) {
+            player.set_inventory_item(slot, Some(make()));
+            return true;
+        }
+    }
+    false
+}
+
+/// Scans slots `0..36` plus offhand (`40`), performing exactly one host call per slot.
+pub fn for_each_inventory_item(player: &Player, mut f: impl FnMut(u8, &ItemStack)) {
+    for slot in (0..PLAYER_STORAGE_SLOTS).chain(std::iter::once(OFFHAND_SLOT)) {
+        if let Some(stack) = player.get_inventory_item(slot) {
+            f(slot, &stack);
+        }
+    }
+}

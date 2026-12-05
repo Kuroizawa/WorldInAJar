@@ -1,0 +1,212 @@
+//! Single repeating 1-tick scheduler, per-tick budget, delayed-job queue, and overrun accounting
+//! (Plan C1–C5).
+
+use std::cmp::Ordering;
+use std::time::{Duration, Instant};
+
+use pumpkin_plugin_api::scheduler::{self, SchedulerExt};
+use pumpkin_plugin_api::{Context, Server};
+use tracing::warn;
+use wiaj_core::ids::PlayerId;
+
+use crate::{recipes, selftest, state, storage};
+
+/// Hard cap on delayed jobs executed in a single server tick (Plan C4).
+const MAX_JOBS_PER_TICK: usize = 256;
+/// Minimum ticks between overrun EMA warnings (Plan C5).
+const OVERRUN_WARN_INTERVAL_TICKS: u64 = 600;
+/// Smoothing factor for exponential moving average of tick wall-clock time.
+const EMA_ALPHA: f64 = 0.05;
+
+/// Data-only delayed jobs executed by tick phase 1 (Plan C4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Job {
+    /// Convert recipe marker items in a player's inventory into real jar / portal-side items.
+    ConvertMarkers(PlayerId),
+    /// Advance a multi-tick selftest step.
+    SelftestStep(u32),
+}
+
+/// Queue entry ordered as a min-heap on `(due_tick, seq)` inside `BinaryHeap`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduledJob {
+    pub due_tick: u64,
+    pub seq: u64,
+    pub job: Job,
+}
+
+impl Ord for ScheduledJob {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse order so BinaryHeap pops the smallest (due_tick, seq) first.
+        other
+            .due_tick
+            .cmp(&self.due_tick)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+impl PartialOrd for ScheduledJob {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Per-tick operation and wall-clock budget shared across tick phases (Plan C3).
+pub struct Budget {
+    deadline: Instant,
+    ops_left: u32,
+    check_counter: u8,
+    cached_has_time: bool,
+}
+
+impl Budget {
+    /// Creates a new budget valid until `deadline` with `ops_left` operations.
+    #[must_use]
+    pub fn new(deadline: Instant, ops_left: u32) -> Self {
+        Self {
+            deadline,
+            ops_left,
+            check_counter: 0,
+            cached_has_time: true,
+        }
+    }
+
+    /// Consumes `n` operation units; returns `false` when exhausted.
+    #[allow(dead_code)]
+    pub fn spend(&mut self, n: u32) -> bool {
+        if self.ops_left < n {
+            self.ops_left = 0;
+            false
+        } else {
+            self.ops_left -= n;
+            true
+        }
+    }
+
+    /// Checks whether the wall-clock deadline has not yet passed.
+    ///
+    /// Queries `Instant::now()` only every 64th invocation and caches the result in between.
+    #[allow(dead_code)]
+    pub fn time_left(&mut self) -> bool {
+        if self.check_counter & 63 == 0 {
+            self.cached_has_time = Instant::now() < self.deadline;
+        }
+        self.check_counter = self.check_counter.wrapping_add(1);
+        self.cached_has_time
+    }
+}
+
+/// Ordered tick phases executed on every server tick (Plan C2).
+///
+/// Later plans append one entry here instead of registering additional scheduled tasks.
+const PHASES: &[fn(&Server, &mut Budget)] = &[phase_delayed_jobs, storage::tick_flush];
+
+/// Starts the single repeating 1-tick task for the entire plugin (Plan C1).
+pub fn start(context: &Context) {
+    let task_id = context.schedule_repeating_task(1, 1, on_tick);
+    state::with_tick(|t| {
+        t.task_id = Some(task_id);
+    });
+}
+
+/// Cancels the repeating tick task during `on_unload` (Plan C1).
+pub fn stop() {
+    let task_id = state::with_tick(|t| t.task_id.take()).flatten();
+    if let Some(id) = task_id {
+        scheduler::cancel_task(id);
+    }
+}
+
+/// Enqueues `job` to run after `ticks` server ticks (Plan C4).
+pub fn run_later(ticks: u64, job: Job) {
+    let due_tick = state::current_tick().saturating_add(ticks);
+    state::with_tick(|t| {
+        let seq = t.next_job_seq;
+        t.next_job_seq = t.next_job_seq.wrapping_add(1);
+        t.jobs.push(ScheduledJob { due_tick, seq, job });
+    });
+}
+
+/// Returns `(ema_millis, overrun_ticks)` for diagnostics and selftest (Plan C5).
+#[must_use]
+pub fn budget_stats() -> (f64, u64) {
+    state::with_tick(|t| (t.ema_millis, t.overrun_ticks)).unwrap_or((0.0, 0))
+}
+
+fn on_tick(server: Server) {
+    let start = Instant::now();
+    let tick = state::increment_tick();
+
+    let cfg = state::config();
+    let budget_ms = cfg.performance.max_millis_per_tick;
+    let budget_dur = Duration::from_secs_f64(budget_ms.max(0.1) / 1000.0);
+    let mut budget = Budget::new(start + budget_dur, u32::MAX);
+
+    for &phase in PHASES {
+        phase(&server, &mut budget);
+    }
+
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let warn_info = state::with_tick(|t| {
+        if t.ema_initialized {
+            t.ema_millis = t.ema_millis * (1.0 - EMA_ALPHA) + elapsed_ms * EMA_ALPHA;
+        } else {
+            t.ema_millis = elapsed_ms;
+            t.ema_initialized = true;
+        }
+        if elapsed_ms > budget_ms {
+            t.overrun_ticks = t.overrun_ticks.saturating_add(1);
+        }
+        if t.ema_millis > budget_ms {
+            let can_warn = match t.last_overrun_warn_tick {
+                None => true,
+                Some(prev) => tick.saturating_sub(prev) >= OVERRUN_WARN_INTERVAL_TICKS,
+            };
+            if can_warn {
+                t.last_overrun_warn_tick = Some(tick);
+                return Some((t.ema_millis, t.overrun_ticks));
+            }
+        }
+        None
+    })
+    .flatten();
+
+    if let Some((ema, overruns)) = warn_info {
+        warn!(
+            "Tick loop EMA ({ema:.2} ms) exceeds budget ({budget_ms:.2} ms); total overrun ticks = {overruns}"
+        );
+    }
+}
+
+fn phase_delayed_jobs(server: &Server, _budget: &mut Budget) {
+    let now = state::current_tick();
+    let due_jobs = state::with_tick(|t| {
+        let mut ready = Vec::new();
+        while ready.len() < MAX_JOBS_PER_TICK {
+            let is_due = t.jobs.peek().is_some_and(|next| next.due_tick <= now);
+            if !is_due {
+                break;
+            }
+            if let Some(entry) = t.jobs.pop() {
+                ready.push(entry.job);
+            }
+        }
+        ready
+    })
+    .unwrap_or_default();
+
+    for job in due_jobs {
+        match job {
+            Job::ConvertMarkers(player_id) => {
+                if let Some(player) =
+                    server.get_player_by_uuid(state::uuid_from_player_id(player_id))
+                {
+                    let _ = recipes::convert_markers(&player);
+                }
+            }
+            Job::SelftestStep(step) => {
+                selftest::on_step(server, step);
+            }
+        }
+    }
+}

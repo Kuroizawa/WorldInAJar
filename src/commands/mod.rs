@@ -1,0 +1,87 @@
+//! `/jar` command tree registration (Plan I1).
+
+pub mod create;
+pub mod give;
+pub mod list;
+pub mod reload;
+pub mod selftest;
+pub mod stubs;
+
+use pumpkin_plugin_api::command::{
+    ArgumentType, Command, CommandError, CommandNode, CommandSender, ConsumedArgs, StringType,
+};
+use pumpkin_plugin_api::commands::CommandHandler;
+use pumpkin_plugin_api::{Context, Server};
+
+use crate::permissions::perm;
+use crate::text::{self, msg};
+
+struct UsageHandler;
+
+impl CommandHandler for UsageHandler {
+    fn handle(
+        &self,
+        sender: CommandSender,
+        _server: Server,
+        _args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        text::send_sender(&sender, msg::USAGE);
+        Ok(1)
+    }
+}
+
+/// Registers `/jar` (aliases `worldinajar`, `wiaj`) and its full subcommand tree.
+///
+/// Permissions are checked inside every handler (not via `CommandNode::require*`, which traps).
+pub fn register_all(context: &Context) -> Result<(), String> {
+    let root = Command::new(
+        &[
+            "jar".to_owned(),
+            "worldinajar".to_owned(),
+            "wiaj".to_owned(),
+        ],
+        "Manage World in a Jar",
+    )
+    .execute(UsageHandler)
+    .then(CommandNode::literal("create").execute(create::CreateHandler))
+    .then(
+        CommandNode::literal("give")
+            .execute(give::GiveUsageHandler)
+            .then(
+                CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
+                    .suggest(give::PlayerNameSuggester)
+                    .execute(give::GiveHandler),
+            ),
+    )
+    .then(CommandNode::literal("list").execute(list::ListHandler))
+    .then(CommandNode::literal("reload").execute(reload::ReloadHandler))
+    .then(CommandNode::literal("exit").execute(stubs::ExitStubHandler))
+    .then(CommandNode::literal("back").execute(stubs::BackStubHandler))
+    .then(
+        CommandNode::literal("admin")
+            .execute(stubs::AdminUsageHandler)
+            .then(CommandNode::literal("info").execute(stubs::AdminInfoStubHandler))
+            .then(
+                CommandNode::literal("enter")
+                    .execute(stubs::AdminEnterUsageHandler)
+                    .then(
+                        CommandNode::argument("jar", &ArgumentType::String(StringType::Greedy))
+                            .suggest(stubs::JarTargetSuggester)
+                            .execute(stubs::AdminEnterStubHandler),
+                    ),
+            )
+            .then(CommandNode::literal("exit").execute(stubs::AdminExitStubHandler))
+            .then(
+                CommandNode::argument("unknown", &ArgumentType::String(StringType::Greedy))
+                    .execute(stubs::AdminUsageHandler),
+            ),
+    )
+    .then(CommandNode::literal("selftest").execute(selftest::SelftestHandler))
+    .then(
+        CommandNode::argument("unknown", &ArgumentType::String(StringType::Greedy))
+            .execute(UsageHandler),
+    );
+
+    context.register_command(root, perm::COMMAND);
+    Ok(())
+}
