@@ -13,6 +13,7 @@ use crate::text::{self, msg};
 pub fn reload_hooks(server: &Server) {
     interior::apply_reload(server);
     crate::preview::on_reload();
+    crate::voice::mark_dirty();
 }
 
 pub struct ReloadHandler;

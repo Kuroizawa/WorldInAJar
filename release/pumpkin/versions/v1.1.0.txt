@@ -1,0 +1,20 @@
+# World In A Jar 1.1.0
+
+Two optional integrations and fixes for jars that contain themselves. Both integrations are soft: with the
+other plugin missing, too old, or switched off in the config, the plugin behaves exactly like 1.0.0.
+
+## Highlights
+
+- PumpkinVoice (Simple Voice Chat): voice crosses the glass. People inside a carried jar are heard by the
+  carrier, quiet and muffled, and the carrier is heard inside from the ceiling; placed jars relay within voice
+  range; nested jars chain hop by hop; spectators speak and hear from their body. Needs a PumpkinVoice with
+  the addon API (hmdnnrmn/PumpkinVoice#6); older releases are detected and ignored. Config: `[voice]`.
+- Distant Horizons: asks the DistantHorizonsSupportPumpkin plugin to hide the LODs of the shared interior
+  world (filiphsps/pumpkin-plugins#224; add `WorldInAJar` to its `api.allowed`). Config: `[distant-horizons]`.
+- A jar carried by someone standing in it (a ring) can always be left; previews of such jars are bounded.
+- Fixed duplicate preview spawns after a world change; removed a 10-16 ms tick caused by an fsync.
+
+## Requirements
+
+- Pumpkin MC built from commit baf84cb or newer (master / nightly)
+- Minecraft Java Edition 26.3

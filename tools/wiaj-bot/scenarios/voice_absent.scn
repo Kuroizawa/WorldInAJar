@@ -1,0 +1,43 @@
+# Plan 14 B: PumpkinVoice is NOT loaded (and neither is the Distant Horizons plugin): the plugin
+# behaves as before: one probe each, nothing else, no errors, a jar enter/exit works.
+#   idle: link=absent, one message (the probe), no table was ever computed
+#   a bot enters and leaves a placed jar: still no table, still one probe
+# The bot looks north (-Z); the jar stands 2 blocks north of the anchor.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+mark
+console jar selftest voice
+expect_log "SELFTEST VOICE link=absent generation=None zones=0 players=0 routes=0 messages=1 probes=1 builds=0"
+console jar selftest dh
+expect_log "SELFTEST DH link=absent messages=1 probes=1 held=None"
+
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed. Right-click the side facing you to enter."
+wait 5t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 20t
+cmd jar exit
+expect_world_change
+wait 20t
+mark
+console jar selftest voice
+expect_log "SELFTEST VOICE link=absent generation=None zones=0 players=0 routes=0 messages=1 probes=1 builds=0"
+console jar selftest dh
+expect_log "SELFTEST DH link=absent messages=1 probes=1 held=None"
+expect_no_log "ERROR"
+expect_connected 1s

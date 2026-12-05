@@ -1,0 +1,27 @@
+# A tiny stand-in for DistantHorizonsSupportPumpkin, used by scripts/bot-test.sh when the real
+# plugin cannot be loaded by the server we test against (the fork is built for another iteration
+# of the plugin API). It answers the documented world policy messages
+# (distant-horizons-support-api/docs/index.md) and logs every message it gets. Not a member of any
+# workspace; built into target/dh-fixture by scripts/bot-test.sh (`# plugins: dhfixture`).
+[package]
+name = "dh-fixture"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Fixture: documented replies of DistantHorizonsSupportPumpkin's world policy API"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", tag = "0.2.2+26.3-26.60" }
+serde_json = "1"
+tracing = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

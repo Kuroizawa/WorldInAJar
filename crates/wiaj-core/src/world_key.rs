@@ -110,6 +110,19 @@ pub fn display_name(key: &str) -> String {
     }
 }
 
+/// The id PumpkinVoice uses for the world with `key`: its bare folder name. The overworld of a
+/// shared name is addressed by that name; the Nether and the End of it are not (the voice plugin
+/// cannot tell them from the overworld), so they have no id.
+#[must_use]
+pub fn voice_id(key: &str) -> Option<String> {
+    let canonical = canonical(key);
+    match split_key(&canonical) {
+        (name, None) => Some(name.to_owned()),
+        (name, Some(OVERWORLD)) => Some(name.to_owned()),
+        (_, Some(_)) => None,
+    }
+}
+
 /// Migrates a stored world value to the key form: a bare shared name meant the overworld.
 /// Idempotent; every other value (a custom world, an already keyed value, garbage) is returned
 /// unchanged.
@@ -124,6 +137,17 @@ pub fn canonical(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_ids_are_bare_names_and_ambiguous_dimensions_have_none() {
+        set_shared_names(vec!["world".to_owned()]);
+        assert_eq!(voice_id("pockets").as_deref(), Some("pockets"));
+        assert_eq!(voice_id("world|minecraft:overworld").as_deref(), Some("world"));
+        assert_eq!(voice_id("world").as_deref(), Some("world"));
+        assert_eq!(voice_id("world|minecraft:the_nether"), None);
+        assert_eq!(voice_id("world|minecraft:the_end"), None);
+    }
+
 
     #[test]
     fn shared_names_get_a_dimension_and_custom_worlds_do_not() {

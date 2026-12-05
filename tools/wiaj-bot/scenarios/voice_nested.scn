@@ -1,0 +1,67 @@
+# Plan 14 (PumpkinVoice really loaded): nested jars chain hop by hop.
+#   enter jar X; inside X place jar Y on the floor and enter Y
+#   -> the table of the occupant of Y has a hop-1 and a hop-2 route in each direction
+#      (Y -> the glass of Y in X, then X -> the glass of X in the world; muffle compounds)
+#   /jar exit twice -> back outside, the table is empty again
+# The bot looks north (-Z); jar X stands 2 blocks north of the anchor.
+# plugins: voiceplugin
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed. Right-click the side facing you to enter."
+wait 5t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+save_pos in_x
+
+# --- inside X: a second jar on the floor, then enter it
+cmd jar create
+expect_chat "Created a blank World Jar."
+wait 5t
+look 0 30
+wait 3t
+use_on $in_x:0,-1,-2 up
+expect_chat "Jar placed. Right-click the side facing you to enter."
+wait 5t
+use_on $in_x:0,0,-2 south
+wait 20t
+cmd jar admin info
+expect_chat "State: placed at world_in_a_jar"
+mark
+console jar selftest voice
+expect_log "zones=2 players=1 effects=2 routes=4"
+expect_log "Out hop2"
+expect_log "In hop2"
+expect_log "MATCH"
+
+# --- out again: Y -> X -> the world
+wait 10t
+cmd jar exit
+wait 20t
+mark
+console jar selftest voice
+expect_log "zones=1 players=1 effects=1 routes=2"
+cmd jar exit
+expect_world_change
+wait 20t
+mark
+console jar selftest voice
+expect_log "zones=0 players=0 effects=0 routes=0"
+expect_no_log "ERROR"
+expect_connected 1s

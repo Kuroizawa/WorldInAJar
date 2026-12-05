@@ -1,4 +1,4 @@
-# Performance of World in a Jar 1.0.0
+# Performance of World in a Jar 1.1.0
 
 What the plugin costs per server tick, **measured** with its own per-phase timing under the
 headless bot client (plan 13 F). Server: `run/pumpkin` nightly `0.2.2+26.3-26.63` (commit
@@ -18,7 +18,7 @@ headless bot client (plan 13 F). Server: `run/pumpkin` nightly `0.2.2+26.3-26.63
 - The scenarios `perf_idle`, `perf_jar_inside`, `perf_ten_jars`, `perf_two_bots` (+ `.bot2`) and
   `perf_materialize` (`tools/wiaj-bot/scenarios/`) drive the cases; each prints one window per
   phase of the case and asserts that `exceeds budget` never appears in the log. The numbers
-  below are from three full runs (`BOT_PORT=25620 scripts/bot-test.sh`, all 30 scenarios each):
+  below are from three full runs of 1.1.0 (`BOT_PORT=25620 scripts/bot-test.sh`, all 39 scenarios each, 38 played, `dh_real` skipped):
   the average columns give the range of the three runs' averages, the maximum columns the range
   of the three runs' single worst ticks. The *top phases* are from run 1.
 - **Measured**: `total`, the per-phase averages and maxima, ticks, `packets/tick` (packets the
@@ -38,23 +38,23 @@ configured budget (`performance.max-millis-per-tick` = 2 ms).
 
 | Scenario | Window | Ticks | Avg tick (µs) | Top phases (avg µs) | Worst tick (ms) | Top phases (worst µs) | Packets/tick | Counted host calls/tick |
 |---|---|---|---|---|---|---|---|---|
-| perf_idle | connected idle player, no jars, setup | 85 | 19–30 | sync_sessions 11, ensure_world 4, mirrors 2 | 0.1–0.3 | sync_sessions 212, scanner 35 | 0 | 0 |
-| perf_idle | idle 20 s | 401 | 17–23 | sync_sessions 7, ensure_world 3, mirrors 1 | 0.1–0.2 | sync_sessions 161, interior_sample 31 | 0 | 0 |
-| perf_jar_inside | enter, build 9×9×5 + 3×3×3, settle | 135 | 398–491 | scanner 259, materialize 78, interior_sample 76 | 4.0–10.7 | materialize 9958, interior_sample 1498 | 6.4 | 59–60 |
-| perf_jar_inside | one player inside a built jar, standing 20 s | 401 | 233–265 | scanner 158, walkthrough 35, mirrors 13 | 0.9–1.2 | content_flush 889, scanner 844 | 0 | 0 |
-| perf_jar_inside | the same, walking | 203 | 250–282 | scanner 191, walkthrough 18, integrity 9 | 0.7–0.9 | scanner 844, interior_sample 176 | 0 | 0 |
-| perf_ten_jars | placing 10 jars, 3 with builds (enter, build, leave) | 350 | 455–571 | scanner 154, outside_capture 115, materialize 106 | 4.7–16.3 | materialize 16167, preview_sample 1892 | 7.2 | 480–488 |
-| perf_ten_jars | player next to 10 jars (3 built), standing 20 s | 401 | 62–74 | walkthrough 28, integrity 17, mobs 14 | 0.1–0.4 | walkthrough 247, integrity 127 | 0 | 0 |
-| perf_ten_jars | walking along the row | 604 | 67–76 | walkthrough 28, integrity 18, mobs 14 | 0.2–0.4 | walkthrough 182, integrity 160 | 0 | 0 |
-| perf_two_bots | second player enters, builds, a cow is mirrored | 185 | 539–671 | scanner 198, mirrors 162, preview_sample 44 | 9.9–11.0 | mirrors 9818, materialize 4129 | 6.8 | 133–134 |
-| perf_two_bots | one inside + one outside, mirrors, standing 20 s | 400 | 334–373 | scanner 128, mirrors 105, interior_sample 44 | 1.3–9.6 | interior_sample 1890, outside_capture 1452 | 0.01 | 82–95 |
-| perf_two_bots | both walking (mirrors move every tick) | 205 | 717–797 | mirrors 388, scanner 130, walkthrough 60 | 5.5–11.2 | mirrors 5348, outside_capture 1941 | 0 | 118–129 |
-| perf_materialize | placing and attaching 8 jars (3×3×1), combining in the background | 759 | 139–149 | outside_capture 35, jobs 33, walkthrough 24 | 3.5–5.0 | jobs 3351, outside_capture 1601 | 0.03 | 101 |
-| perf_materialize | **first entry** into the 3×3×1 jar, 15 s | 304 | 640–719 | scanner 441, interior_sample 59, materialize 37 | 4.1–10.1 | materialize 9857, content_flush 2111 | 4.3 | 33–34 |
-| perf_materialize | the same jar, steady 10 s | 202 | 530–546 | scanner 430, walkthrough 30, content_flush 15 | 3.5–3.6 | content_flush 2942, scanner 614 | 0 | 0 |
+| perf_idle | connected idle player, no jars, setup | 85 | 20–26 | sync_sessions 8, ensure_world 3, voice 1 | 0.1 | sync_sessions 89, voice 60 | 0 | 0 |
+| perf_idle | idle 20 s | 400 | 16–22 | sync_sessions 7, ensure_world 3, voice 1 | 0.1 | sync_sessions 83, voice 60 | 0 | 0 |
+| perf_jar_inside | enter, build 9×9×5 + 3×3×3, settle | 134 | 386–409 | scanner 288, interior_sample 28, materialize 5 | 2.3–2.4 | scanner 1528, interior_sample 1420 | 6.4 | 59–60 |
+| perf_jar_inside | one player inside a built jar, standing 20 s | 401 | 226–251 | scanner 168, walkthrough 26, mirrors 13 | 0.9–1.5 | content_flush 792, scanner 584 | 0 | 0 |
+| perf_jar_inside | the same, walking | 203 | 181–244 | scanner 163, walkthrough 26, integrity 9 | 0.6–1.0 | scanner 631 | 0 | 0 |
+| perf_ten_jars | placing 10 jars, 3 with builds (enter, build, leave) | 350 | 444–501 | scanner 156, outside_capture 107, materialize ~100 | 3.0–5.2 | preview_sample 1906, interior_sample 1703 (materialize ≤ 0.45) | 7.2 | 480–488 |
+| perf_ten_jars | player next to 10 jars (3 built), standing 20 s | 400 | 67–78 | walkthrough 24, integrity 16, mobs 14 | 0.2–0.4 | integrity 107 | 0 | 0 |
+| perf_ten_jars | walking along the row | 604 | 66–78 | walkthrough 30, integrity 18, mobs 14 | 0.2 | walkthrough 134 | 0 | 0 |
+| perf_two_bots | second player enters, builds, a cow is mirrored | 185 | 600–659 | scanner 185, mirrors 251 | 9.9–13.6 | mirrors 9952, interior_sample 1472 | 6.8 | 133–134 |
+| perf_two_bots | one inside + one outside, mirrors, standing 20 s | 400 | 350–376 | scanner 134, mirrors 99 | 2.0–9.9 | interior_sample 1883, outside_capture 1596 (one run: a mirror teleport, 9.9) | 0.01 | 82–95 |
+| perf_two_bots | both walking (mirrors move every tick) | 205 | 755–831 | mirrors 596, scanner 120 | 10.0–10.2 | mirrors 9957, interior_sample 1756 | 0 | 118–129 |
+| perf_materialize | placing and attaching 8 jars (3×3×1), combining in the background | 758 | 136–146 | jobs 36, outside_capture 32 | 4.4–9.6 | jobs 4017–9251 (not analysed, see below), outside_capture 1638 | 0.03 | 101 |
+| perf_materialize | **first entry** into the 3×3×1 jar, 15 s | 305 | 594–639 | scanner 447, interior_sample 88, materialize ~10 | 2.8–3.4 | interior_sample 2513, content_flush 2228 (materialize ≤ 0.35) | 4.3 | 33–34 |
+| perf_materialize | the same jar, steady 10 s | 202 | 530–533 | scanner 427, walkthrough 32 | 3.4–4.1 | content_flush 2918, scanner 1332 | 0 | 0 |
 
-Result: **every average is below 1 ms** (largest: 0.80 ms with two players walking next to and
-inside one jar with mirrors; 0.72 ms for the first entry into a 9-cell jar). An idle server with
+Result: **every average is below 1 ms** (largest: 0.83 ms with two players walking next to and
+inside one jar with mirrors; 0.66 ms for the first entry into a 9-cell jar). An idle server with
 a connected player costs about 20 µs per tick, ten jars next to a player about 70 µs.
 
 ## Worst ticks: designed exceptions and what remains
@@ -64,9 +64,10 @@ or loaded, none in a steady state with nothing changing:
 
 | Worst tick | Where | Why / status |
 |---|---|---|
-| `materialize` 4–16 ms | a player arrives in a cell whose chunks are not written yet (first entry, attach, `perf_ten_jars` building) | **Designed**: the arriving player is frozen until their chunks are done, so the phase gets a 6 ms priority slice (`PRIORITY_SLICE`) instead of the shared budget; the 16 ms outlier (building ten jars in a row) overran the slice and was not analysed further. Spread over ticks otherwise. |
+| `materialize` 4–16 ms → **≤ 0.45 ms** | (before plan 14) a player arrives in a cell whose chunks are not written yet, `perf_ten_jars` building | **Explained and fixed (plan 14 E2).** The 10–16 ms were not the chunk writes (those stay inside the 6 ms priority slice, `PRIORITY_SLICE`) but the debounced save of the materialization maps (`flush`), which still called `fsync` on the game thread (the step-13 fix had covered the snapshot and outside caches, not this file): timing every sub-step of the phase showed `flush` at 9.96–10.1 ms on three ticks 63 ticks apart (the debounce), everything else under 1.5 ms. The debounced save is now `write_atomic_bytes_unsynced` (still atomic: `.tmp` + rename); forced flushes (shutdown, reload) still fsync. Worst `materialize` tick afterwards: 0.44 ms (`perf_ten_jars`), 0.34 ms (`perf_materialize`, `perf_two_bots`). |
 | `final_pass` 6–9 ms (3 per 10-jar build) | the last occupant leaves a jar: the snapshot is finalized in one go because the chunks are gone one tick later | **Designed** (`final_pass:` lines; excluded from the overrun accounting). |
-| `mirrors` 5–10 ms | creation of a mirror (spawn + about a dozen property calls) and the entity query of a reconcile tick while both players walk | **Remains.** Creation is limited to one mirror per tick in this release (it keeps several creations from piling into one tick; the first creation itself still costs about 10 ms: the host's entity spawn plus the property calls). The 5 ms moves-tick (two players + a cow, walking) is a reconcile + 3 teleports and was not profiled further. Averages stay below 0.4 ms. |
+| `mirrors` 5–10 ms (two players walking) | the `teleport` of a moving mirror | **Explained; the cause is the host, not the plugin (plan 14 E2).** Timing around every call of a walking mirror: a trivial host call (`get_id`) costs 0.6 µs on average (max 13 µs) right next to the `teleport`, which costs 319 µs on average over 475 moves, with 33 of them above 1 ms and a worst of 6.1 ms (the host runs it through its blocking pump and broadcasts the position packet to the chunk synchronously). The entity query and the property calls stay below 1 ms each. A moving mirror costs **7 counted host calls** per tick (anchored query 3 + handle lookup 1 + world 1 + teleport 2, one more `set_rotation` when the heading changes: 8 at most), within the limit of 8; one teleport per moving mirror per tick is the minimum for smooth movement. Per tick the worst `mirrors` phase of `perf_two_bots` is about 10 ms with 2–3 teleports in one tick; the average stays at 0.23–0.53 ms. Creation of a mirror (spawn plus about a dozen property calls) remains limited to one per tick. |
+| `jobs` 4–9 ms (`perf_materialize` setup) | the background combine/attach jobs of eight jars | **Not analysed in plan 14**: 3.4 ms in the 1.0.0 measurement, 4.0–9.3 ms in the three runs of this release (single ticks, never in a steady state; the phase commits structural operations). Open item. |
 | `outside_capture` 1.5–2 ms, `interior_sample` 1.5–1.9 ms, `content_flush` 0.9–2.9 ms, `preview_sample` 1.9 ms | one unit of work of the scene/capture/sample/flush phase right after a change | Each phase takes at most one unit per tick (`snapshot_reads`, one file write); a unit is 1–3 ms when a whole 32³ interior changed at once (the bot builds with `/fill`). Within 1.5× the budget. |
 
 ## What was changed because of these measurements
@@ -89,6 +90,8 @@ Measured before the change (one full run on the previous commit plus the new sce
    server process cannot damage a file; only a power loss right after a write can lose it. Forced
    flushes (shutdown, `/jar reload`, recall, structural operations) still fsync.
 3. **One mirror creation per tick** (`preview/mirrors.rs`); the next one follows on the next tick. This did not lower the worst tick of a single creation.
+4. **No fsync for the debounced save of the materialization maps** (`interior/materialize.rs`, plan 14 E2): the 10–16 ms materialization outlier. Same rule as item 2.
+5. **Plan 14 integrations** cost nothing while the other plugin is absent: the `voice` and `dh` phases average about 1 µs per tick (a probe every 200 ticks, worst 50–60 µs for that tick); with PumpkinVoice connected, `voice` builds a table only on a topology change (never per audio frame).
 
 ## Reading the numbers in your own server
 

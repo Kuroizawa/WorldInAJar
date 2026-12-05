@@ -1,0 +1,15 @@
+# Plan 14 C: distant-horizons.enabled = false -> the Distant Horizons plugin (the fixture is loaded)
+# is never contacted: no probe, no message, one state in the selftest line.
+# config: distant-horizons.enabled=false
+# plugins: dhfixture
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+wait 60t
+mark
+console jar selftest dh
+expect_log "SELFTEST DH link=disabled messages=0 probes=0 held=None"
+expect_no_log "DHFIXTURE <-"
+expect_no_log "ERROR"
+expect_connected 1s

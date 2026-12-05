@@ -245,3 +245,41 @@ impl CommandHandler for StyledItemHandler {
         Ok(1)
     }
 }
+
+/// `/jar selftest voice`: prints the voice routing state (`SELFTEST VOICE ...` lines).
+pub struct VoiceHandler;
+
+impl CommandHandler for VoiceHandler {
+    fn handle(
+        &self,
+        sender: CommandSender,
+        server: Server,
+        _args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+            text::send_sender(&sender, msg::NO_PERMISSION);
+            return Ok(1);
+        }
+        crate::voice::report(&server);
+        Ok(1)
+    }
+}
+
+/// `/jar selftest dh`: prints the Distant Horizons policy state (`SELFTEST DH ...` lines).
+pub struct DhHandler;
+
+impl CommandHandler for DhHandler {
+    fn handle(
+        &self,
+        sender: CommandSender,
+        server: Server,
+        _args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+            text::send_sender(&sender, msg::NO_PERMISSION);
+            return Ok(1);
+        }
+        crate::dh::report();
+        Ok(1)
+    }
+}

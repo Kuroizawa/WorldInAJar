@@ -1,0 +1,38 @@
+# Plan 14 (two bots): the OCCUPANT (WiajBot2) of voice_spectator.scn. See there.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+console tellraw @a "SYNC_B_READY"
+anchor
+expect_chat "SYNC_A_PLACED" 60s
+move ~0.5 ~ ~0.5
+wait 10t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+save_pos inside
+console tellraw @a "SYNC_B_INSIDE"
+expect_chat "SYNC_A_INSPECTING" 60s
+wait 10t
+console tellraw @a "SYNC_B_SAW_INSPECT"
+expect_chat "SYNC_A_BACK" 60s
+
+# --- follow A
+wait 10t
+mark
+use_on $inside:0,1,1.5 north
+expect_gamemode spectator
+expect_chat "You are now inside the player carrying this jar. Sneak to return."
+expect_world_change
+expect_camera other
+wait 10t
+console tellraw @a "SYNC_B_FOLLOWING"
+expect_chat "SYNC_A_SAW_FOLLOW" 60s
+mark
+sneak on
+expect_chat "You returned inside the jar."
+expect_gamemode survival
+sneak off
+wait 10t
+console tellraw @a "SYNC_B_RETURNED"

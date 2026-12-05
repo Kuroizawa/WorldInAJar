@@ -197,6 +197,7 @@ fn save() -> bool {
 /// §C.4 step 5). On a failed save the entry is removed again and `false` is returned.
 fn commit_recovery(pid: PlayerId, recovery: SpectatorRecovery) -> bool {
     let previous = state::with_spectators(|s| s.recoveries.insert(pid, recovery)).flatten();
+    crate::voice::mark_dirty();
     if save() {
         return true;
     }
@@ -683,6 +684,7 @@ pub fn restore_with(server: &Server, pid: PlayerId, recovery: &SpectatorRecovery
     state::with_spectators(|s| {
         s.recoveries.remove(&pid);
     });
+    crate::voice::mark_dirty();
     save();
     // 8. `syncSession`: the destination decides whether the player is inside a jar.
     if target_jar.is_none() {
@@ -1198,6 +1200,7 @@ pub fn prepare_attachment(server: &Server, source: &JarRecord, combined: &JarRec
         state::with_spectators(|s| {
             s.recoveries.insert(pid, remapped.clone());
         });
+        crate::voice::mark_dirty();
         if recovery.kind() == Kind::FollowCarrier
             && let Some(player) = player_by_id(server, pid)
         {
@@ -1241,6 +1244,7 @@ pub fn deleted(server: &Server, jar: &JarRecord) {
         state::with_spectators(|s| {
             s.recoveries.insert(pid, updated.clone());
         });
+        crate::voice::mark_dirty();
         mirrors::wake(server, pid);
         restore_with(server, pid, &updated);
     }

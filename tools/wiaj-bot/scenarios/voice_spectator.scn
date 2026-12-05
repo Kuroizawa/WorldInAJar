@@ -1,0 +1,80 @@
+# Plan 14 (two bots, PumpkinVoice really loaded): spectators speak and hear from their BODY.
+# This is the CARRIER (WiajBot); the occupant (WiajBot2) plays voice_spectator.bot2 at the same time.
+#   A places a jar, B enters it, A picks it up
+#   A inspects its own jar (INSPECT_JAR): A's body stays outside -> A's player entry has a body in
+#       the real world and no zone; B (inside) still talks through A
+#   A returns; B follows A (FOLLOW_CARRIER): B's body is inside the jar (the interior world)
+#   B returns -> no body entries again
+# The bot looks north (-Z); the jar stands 2 blocks north of the anchor.
+# plugins: voiceplugin
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+expect_chat "SYNC_B_READY" 30s
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed. Right-click the side facing you to enter."
+console tellraw @a "SYNC_A_PLACED"
+expect_chat "SYNC_B_INSIDE" 40s
+wait 10t
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_slot 36 "World in a Jar"
+wait 5t
+save_pos body
+
+# --- 1. A inspects its own jar: the body stays outside
+mark
+click 0 36 1 1
+expect_gamemode spectator
+expect_world_change
+wait 20t
+mark
+console jar selftest voice
+expect_log "SELFTEST VOICE remote:"
+expect_log "zone=- body=world@"
+expect_log "exempt"
+mark
+console jar selftest voice
+expect_log "MATCH"
+console tellraw @a "SYNC_A_INSPECTING"
+expect_chat "SYNC_B_SAW_INSPECT" 40s
+mark
+cmd jar exit
+expect_chat "You returned to your body."
+expect_gamemode survival
+wait 20t
+mark
+console jar selftest voice
+expect_no_log "exempt"
+console tellraw @a "SYNC_A_BACK"
+
+# --- 2. B follows A: its body is inside the jar
+expect_chat "SYNC_B_FOLLOWING" 40s
+wait 20t
+mark
+console jar selftest voice
+expect_log "body=world_in_a_jar@"
+expect_log "MATCH"
+console tellraw @a "SYNC_A_SAW_FOLLOW"
+expect_chat "SYNC_B_RETURNED" 40s
+wait 20t
+mark
+console jar selftest voice
+expect_no_log "exempt"
+expect_no_log "ERROR"
+expect_connected 1s

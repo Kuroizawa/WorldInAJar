@@ -263,7 +263,12 @@ pub fn check_guard_in_flight_marker() -> Result<(), String> {
         if !policy::is_permitted(p) {
             return Err("an arrival in the first ticks cleared the marker".to_owned());
         }
-        // Issued 5 ticks ago: an observed arrival clears it.
+        // Issued 5 ticks ago: an observed arrival clears it. (A marker cannot be issued before
+        // tick 0: right after the server start there is no "5 ticks ago" yet.)
+        if now < 5 {
+            info!("SELFTEST INFO guard_in_flight_marker: tick {now} is too early for the old-marker half");
+            return Ok(());
+        }
         state::with_interior(|i| {
             i.in_flight_teleports.insert(p, now.saturating_add(35));
         });

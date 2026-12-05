@@ -64,6 +64,12 @@ expect_no_log "ERROR"
 # the sleeping stand-in of the body is gone again (it is removed once the body's chunk is loaded)
 expect_entities mannequin == 0 8s
 
+# plan 14 E1: no virtual block display was spawned twice across the world changes so far
+# (every expect_entities fails at once on a duplicate spawn; the preview layer removes what it
+# sent before it forgets a viewer at a world change)
+wait 30t
+expect_entities block_display >= 0 3s
+
 # --- 2. inspect again, then fly out of the bounds: automatic return
 mark
 click 0 36 1 1
@@ -80,6 +86,12 @@ expect_world_change
 wait 10t
 expect_near $body 1.5
 expect_entities mannequin == 0 8s
+
+# plan 14 E1: no virtual block display was spawned twice across the world changes so far
+# (every expect_entities fails at once on a duplicate spawn; the preview layer removes what it
+# sent before it forgets a viewer at a world change)
+wait 30t
+expect_entities block_display >= 0 3s
 
 # --- 3. quit while inspecting: restored on join, original game mode (creative this time)
 cmd gamemode creative
@@ -101,6 +113,12 @@ expect_chat "You are not inside a jar."
 cmd gamemode survival
 expect_gamemode survival
 
+# plan 14 E1: no virtual block display was spawned twice across the world changes so far
+# (every expect_entities fails at once on a duplicate spawn; the preview layer removes what it
+# sent before it forgets a viewer at a world change)
+wait 30t
+expect_entities block_display >= 0 3s
+
 # --- 4. a second click right after the return still works (the state was cleaned up)
 wait 10t
 mark
@@ -111,3 +129,9 @@ expect_chat "You returned to your body."
 expect_gamemode survival
 expect_no_log "Could not"
 expect_connected 1s
+
+# plan 14 E1: no virtual block display was spawned twice across the world changes so far
+# (every expect_entities fails at once on a duplicate spawn; the preview layer removes what it
+# sent before it forgets a viewer at a world change)
+wait 30t
+expect_entities block_display >= 0 3s

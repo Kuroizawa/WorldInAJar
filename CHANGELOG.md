@@ -1,5 +1,53 @@
 # Changelog
 
+## 1.1.0
+
+Two optional, soft integrations and the containment-loop fixes. Neither integration is a declared
+dependency: with the other plugin missing, too old or disabled, the plugin behaves exactly as 1.0.0
+(one info line per state change, one cheap probe every 10 s, nothing per tick).
+
+### New
+
+- **PumpkinVoice** (Simple Voice Chat server): voice crosses the glass. Occupants are heard by the
+  carrier of a jar (or by players near a placed one) quiet and muffled; the carrier is heard inside
+  from the ceiling. Nested jars chain hop by hop (muffle and quieting compound, loops are cut, max
+  depth 8); spectators speak and hear from their body; ender chest / dropped / container / unknown
+  holders relay nothing; sibling jars never cross-talk; each listener hears a speaker once. Needs a
+  PumpkinVoice with the addon API ([hmdnnrmn/PumpkinVoice#6](https://github.com/hmdnnrmn/PumpkinVoice/pull/6));
+  releases without it are detected and ignored. Config: `[voice]`.
+- **Distant Horizons**: asks the `DistantHorizonsSupportPumpkin` plugin to cap the interior world's
+  render distance (default 0 = no LODs), renewed every 20 s, set again after a restart of the
+  support plugin, cleared on unload ([filiphsps/pumpkin-plugins#224](https://github.com/filiphsps/pumpkin-plugins/pull/224);
+  add `WorldInAJar` to the support plugin's `api.allowed`). Config: `[distant-horizons]`
+  (it was accepted and ignored in 1.0.0).
+- `jar selftest voice` / `jar selftest dh` print the state, the held and the computed table and
+  (voice) what PumpkinVoice reports for it.
+
+### Fixed
+
+- **Containment loops**: the "does this jar contain that one" check follows the carrier's *body*
+  (an inspecting spectator is outside), a jar carried by someone standing in it (a ring, even of one)
+  is recognised, and every exit path (right-click, walking through, `/jar exit`, `/jar admin exit`,
+  eviction, session-restore fallbacks) leaves a ring the way a jar without a carrier is left (the
+  jar's last outside anchor, or the world spawn) instead of putting the player back into the jar.
+  Previews and anchors of a placed ring jar are bounded: it shows the sealed room, never itself.
+- **Duplicate preview spawns at a world change** (`spectate_inspect` failed one run in five with "block
+  display … was spawned twice"): the world-change event is handled up to a tick *after* the client got its
+  dimension packet, so entities sent in between survived on the client while the plugin forgot them
+  and spawned the same ids again. The layer now removes what it had already sent when it forgets a viewer
+  at a world change (`Layer::forget_for_transition`); the scenario asserts after every transition that no
+  display was spawned twice.
+- **10–16 ms materialization tick**: the debounced save of the materialization maps still called `fsync` on
+  the game thread; it is atomic but unsynced now (forced flushes still fsync). Worst `materialize` tick:
+  0.45 ms. The ~5–10 ms `mirrors` ticks with two walking players are the host's `teleport` (319 µs average,
+  6 ms worst; a trivial host call costs 1 µs); a moving mirror costs 7 counted host calls per tick.
+  Numbers: `docs/PERFORMANCE.md`.
+
+### Tests
+
+- 530 unit tests of the pure crate; 4 new selftest checks; 9 new bot scenarios, two of them with
+  the forked PumpkinVoice really loaded, one against a fixture of the DH support plugin.
+
 ## 1.0.0
 
 First release of the Pumpkin MC port of World in a Jar (the Paper plugin 1.2.1 is the reference).
@@ -35,7 +83,3 @@ Requires a Pumpkin build from commit `baf84cb` or newer (current master / nightl
 - `scripts/bot-test.sh` fails loudly on build errors, always rebuilds changed sources and can load
   extra plugins (`# plugins:`); `scripts/dev.sh release` builds `release/world_in_a_jar-<v>.wasm`.
 
-### Planned
-
-- Distant Horizons: integration with a DH support plugin (the `[distant-horizons]` config section
-  is accepted and ignored until then).

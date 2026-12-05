@@ -527,7 +527,16 @@ pub fn flush(force: bool) {
     })
     .unwrap_or_default();
     for (cell, bytes) in due {
-        match storage::write_atomic_bytes(&map_file(cell), &bytes) {
+        // A debounced save does not fsync on the game thread (plan 14 E2: the fsync of this map was
+        // the 10-16 ms outlier of the materialization phase). The write is still atomic; a power
+        // loss right after it only forgets which chunks were done, and they are redone (idempotent).
+        // A forced flush (shutdown, reload, structural change) is durable.
+        let written = if force {
+            storage::write_atomic_bytes(&map_file(cell), &bytes)
+        } else {
+            storage::write_atomic_bytes_unsynced(&map_file(cell), &bytes)
+        };
+        match written {
             Ok(()) => {
                 state::with_materialize(|m| {
                     if let Some(e) = m.maps.get_mut(&cell) {

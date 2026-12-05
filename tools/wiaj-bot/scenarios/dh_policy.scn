@@ -1,0 +1,32 @@
+# Plan 14 C: the Distant Horizons client against a FIXTURE plugin that answers the documented
+# world policy messages (tools/wiaj-bot/fixtures/dh-fixture; the real fork cannot be loaded by this
+# server, see dh_real.scn):
+#   the plugin finds it, sets a world policy for the interior world (render distance 0 = no LODs),
+#   a renewal reports one renewed policy; when the fixture "restarts" (forgets everything) the next
+#   renewal reports 0 and the plugin sets the policy again.
+# plugins: dhfixture
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+wait 40t
+mark
+console jar selftest dh
+expect_log "SELFTEST DH link=ready"
+expect_log "SELFTEST DH renewed=1"
+# (hello and the policy were exchanged at the plugin's start, before the bot joined; the held
+# policy shows what was accepted)
+expect_log "held=Some((\"world_in_a_jar\", 0))"
+expect_no_log "ERROR"
+
+# --- the Distant Horizons plugin restarts: the next renewal reports 0 and the policy is set again
+mark
+console dhfixture reset
+expect_log "DHFIXTURE reset"
+expect_log "DHFIXTURE <- WorldInAJar: {\"v\":1,\"op\":\"renew\"}" 30s
+expect_log "DHFIXTURE <- WorldInAJar: {\"v\":1,\"op\":\"set_world_policy\"" 15s
+mark
+console jar selftest dh
+expect_log "SELFTEST DH renewed=1"
+expect_no_log "ERROR"
+expect_connected 1s

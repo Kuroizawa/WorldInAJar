@@ -453,10 +453,35 @@ pub fn real_world_anchor(server: &Server, jar: &JarRecord) -> Option<Anchor> {
         }
         return fallback_outside(server, jar);
     }
-    match find_carrier(server, jar.id()) {
+    match find_exit_carrier(server, jar.id()) {
         Some(c) => Some(c.location),
-        None => fallback_outside(server, jar),
+        None => ring_safe_fallback(server, jar),
     }
+}
+
+/// [`find_carrier`] for **leaving** the jar (plan 14 D2): `None` when the holder chain of the jar
+/// leads back to the jar itself (its carrier stands inside it, or any longer ring). A carrier found
+/// there would put the player back into the jar they are leaving, so the exit takes the branch Java
+/// has for a carried jar without a carrier: [`ring_safe_fallback`].
+#[must_use]
+pub fn find_exit_carrier(server: &Server, jar: JarId) -> Option<Carrier> {
+    if crate::topology::in_ring(jar) {
+        return None;
+    }
+    find_carrier(server, jar)
+}
+
+/// [`fallback_outside`], and never a place inside the interior world: a jar whose last placement
+/// was inside another jar sends the player to the default world's spawn when the exit is a ring
+/// exit (no carrier is reachable and the old placement may itself be part of the ring).
+#[must_use]
+pub fn ring_safe_fallback(server: &Server, jar: &JarRecord) -> Option<Anchor> {
+    let anchor = fallback_outside(server, jar)?;
+    if crate::topology::in_ring(jar.id()) && anchor.world == interior::world::world_name() {
+        let (world, pos, yaw, pitch) = interior::service::default_world_spawn(server)?;
+        return Some(Anchor { world, pos, yaw, pitch });
+    }
+    Some(anchor)
 }
 
 /// `findCarrier(jarId)` (spec03 §B.12) answered from the location index.

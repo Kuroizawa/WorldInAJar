@@ -63,7 +63,7 @@ use wiaj_core::face::Face;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::item_track::{
     DropProgress, DropRejected, HandAfter, MAX_POLLS_PER_TICK, PENDING_DROP_TTL, PendingDrop, SINGLE_ENTITY_MAX_COUNT,
-    Tracked, Untrack, drop_progress, resolve_drop, would_cycle,
+    Tracked, Untrack, drop_progress, resolve_drop,
 };
 use wiaj_core::layout::CellLayout;
 use wiaj_core::record::JarRecord;
@@ -76,7 +76,7 @@ use wiaj_core::transfer::{
 };
 
 use crate::carrier::{self, CarrierInv};
-use crate::interior::{self, service, world};
+use crate::interior::{service, world};
 use crate::state::{self, PlayerSnapshot};
 use crate::tick::{self, Budget};
 use crate::transfer::containers;
@@ -229,33 +229,6 @@ pub fn doors_near(world_name: &str, pos: [f64; 3], margin: f64) -> Vec<Door> {
 /// Whether any jar has a portal at all (cheap pre-test of every item hook).
 fn any_portal_jar() -> bool {
     state::with_repo(|r| r.all().any(JarRecord::has_portal)).unwrap_or(false)
-}
-
-/// The jar that contains `jar` (where its block or item currently is), for the cycle check
-/// (spec03 §B.4 step 2, Plan 08 A5). Pure: repository, sessions and the location index.
-#[must_use]
-pub fn enclosing_jar(jar: JarId) -> Option<JarId> {
-    let interior_name = world::world_name();
-    let rec = state::with_repo(|r| r.by_id(jar).cloned()).flatten()?;
-    if rec.placed() {
-        if rec.world() == interior_name {
-            return service::jar_id_at_block(rec.outside_origin());
-        }
-        return None;
-    }
-    let sighting = state::with_repo(|r| r.sighting(jar).cloned()).flatten()?;
-    match sighting.holder {
-        Holder::Player(pid) => interior::session_jar(pid),
-        Holder::ItemEntity { world: w, pos, .. } if w == interior_name => service::jar_id_at(pos),
-        Holder::Container { world: w, pos } if w == interior_name => service::jar_id_at_block(pos),
-        Holder::EnderChest(_) | Holder::Unknown | Holder::ItemEntity { .. } | Holder::Container { .. } => None,
-    }
-}
-
-/// Whether jar `moving` may enter jar `target` (not itself, not a jar it contains).
-#[must_use]
-pub fn may_enter(moving: JarId, target: JarId) -> bool {
-    !would_cycle(moving, target, enclosing_jar)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -947,7 +920,7 @@ fn transfer_inside(
         return false;
     };
     if let Some(m) = moving
-        && !may_enter(m, target)
+        && !crate::topology::may_enter(m, target)
     {
         debug!("jar {m} may not enter jar {target} (itself or contained): not transferred");
         untrack(id, Untrack::Transferred);

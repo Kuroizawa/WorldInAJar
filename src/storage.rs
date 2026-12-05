@@ -500,6 +500,7 @@ pub fn load_spectators(default_world: &str) -> usize {
         s.active.clear();
         s.validation_after.clear();
     });
+    crate::voice::mark_dirty();
     count
 }
 

@@ -458,6 +458,12 @@ pub fn run(server: &Server) {
         }
     };
 
+    // Plan 14 checks.
+    record_check(&mut ok, &mut fail, "voice_absent_idle", crate::selftest_voice::check_voice_absent_idle());
+    record_check(&mut ok, &mut fail, "dh_absent_idle", crate::selftest_voice::check_dh_absent_idle());
+    record_check(&mut ok, &mut fail, "voice_table_synthetic", crate::selftest_voice::check_voice_table_synthetic(server));
+    record_check(&mut ok, &mut fail, "containment_ring_safe", crate::selftest_voice::check_containment_ring_safe());
+
     info!("SELFTEST SKIP player_paths (needs a client)");
 
     let start_tick = state::current_tick();

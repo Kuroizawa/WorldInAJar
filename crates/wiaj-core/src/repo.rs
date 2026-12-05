@@ -138,6 +138,8 @@ pub struct JarRepository {
     viewer_radius: f64,
     doomed: DoomedList,
     sightings: CarrierIndex,
+    /// Counts changes of records and of where jar items are: the voice routing polls it.
+    revision: crate::containment::Revision,
 }
 
 impl Default for JarRepository {
@@ -169,7 +171,15 @@ impl JarRepository {
             viewer_radius: DEFAULT_VIEWER_RADIUS,
             doomed: DoomedList::new(),
             sightings: CarrierIndex::new(),
+            revision: crate::containment::Revision::default(),
         }
+    }
+
+    /// Counter of changes that can move a jar: a record was stored or removed, or a sighting
+    /// changed. The voice routing polls it; it is not part of equality.
+    #[must_use]
+    pub fn topology_revision(&self) -> u64 {
+        self.revision.get()
     }
 
     /// Parses a `jars.json` document.
@@ -553,6 +563,7 @@ impl JarRepository {
         }
         self.store_internal(record);
         self.dirty = true;
+        self.revision.bump();
     }
 
     /// Removes a jar record by id and marks dirty only if a record existed.
@@ -572,6 +583,7 @@ impl JarRepository {
             self.dirty = true;
         }
         self.dirty = true;
+        self.revision.bump();
         Some(removed)
     }
 
@@ -638,6 +650,7 @@ impl JarRepository {
         let changed = self.sightings.record(id, holder, tick);
         if changed {
             self.dirty = true;
+            self.revision.bump();
         }
         changed
     }
@@ -647,6 +660,7 @@ impl JarRepository {
         let removed = self.sightings.forget(id);
         if removed {
             self.dirty = true;
+            self.revision.bump();
         }
         removed
     }

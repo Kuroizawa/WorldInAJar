@@ -430,10 +430,10 @@ pub fn check_slot_gesture_helpers() -> Result<(), String> {
         return Err(format!("inward velocity of an east door: {e:?}"));
     }
     let a = JarId::from_u128(ID_CYCLE_A);
-    if items::may_enter(a, a) {
+    if crate::topology::may_enter(a, a) {
         return Err("a jar may enter itself".to_owned());
     }
-    if !items::may_enter(a, JarId::from_u128(ID_MOB)) {
+    if !crate::topology::may_enter(a, JarId::from_u128(ID_MOB)) {
         return Err("unrelated jars must be allowed".to_owned());
     }
     // The tracking table type is usable with the plugin's handle type (compile-time guard).

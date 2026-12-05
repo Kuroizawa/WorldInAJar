@@ -1,0 +1,87 @@
+# Plan 14 D2 (PumpkinVoice really loaded): leaving a jar whose carrier stands inside that same jar.
+#   place a jar, enter, read its id, exit, pick it up -> /jar admin enter: the bot is inside a jar
+#   whose item is in the bot's own inventory (a ring of one)
+#   the voice table is finite (no routes: the ring is cut at the loop point)
+#   walk-through exit  -> the player is NOT put back inside: they land at the jar's last place
+#   /jar admin enter again, /jar admin exit -> the same
+# The bot looks north (-Z); the jar stands 2 blocks north of the anchor.
+# plugins: voiceplugin
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed. Right-click the side facing you to enter."
+wait 5t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+cmd jar admin info
+capture_chat jar_id "Id: "
+wait 5t
+cmd jar exit
+expect_world_change
+wait 15t
+move ~0.5 ~ ~0.5
+wait 5t
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_slot 36 "World in a Jar"
+wait 25t
+
+# --- the ring of one: inside the jar whose item is in the bot's own inventory
+mark
+cmd jar admin enter {jar_id}
+expect_world_change
+wait 15t
+save_pos in_ring
+cmd jar admin info
+expect_chat "State: carried as an item"
+mark
+console jar selftest voice
+expect_log "SELFTEST VOICE link=ready"
+expect_log "zones=1 players=1 routes=0"
+expect_no_log "ERROR"
+
+# --- walk-through exit: out, not back into the same jar
+mark
+walk $in_ring:0,0,3 0.1
+expect_world_change
+expect_near $outside 3.5
+wait 10t
+cmd jar admin info
+expect_chat "You are not inside a jar."
+expect_slot 36 "World in a Jar"
+
+# --- /jar admin exit from the ring
+wait 10t
+mark
+cmd jar admin enter {jar_id}
+expect_world_change
+wait 15t
+cmd jar admin exit
+expect_world_change
+expect_near $outside 3.5
+wait 10t
+cmd jar admin info
+expect_chat "You are not inside a jar."
+mark
+console jar selftest voice
+expect_log "players=0"
+expect_no_log "ERROR"
+expect_connected 1s

@@ -13,8 +13,39 @@ pub const DEFAULT_CONFIG_TOML: &str = r#"# Entity preview backend: "manequeen" (
 # a warning on Pumpkin; uses the built-in backend).
 entity-preview = "manequeen"
 
-# Distant Horizons (DH Support) is not available on Pumpkin. A [distant-horizons] section in an
-# imported config is accepted and ignored with a warning.
+# Optional integrations. Both are soft: with the other plugin missing, too old (a release without
+# the API the forks add) or disabled here, World in a Jar behaves exactly as without them.
+#
+# PumpkinVoice (Simple Voice Chat server): voice crosses the glass of a jar. People inside are heard
+# by whoever carries the jar (or stands near a placed one), quiet and muffled, and the carrier is
+# heard inside from the ceiling. Nothing is routed per audio frame: only the topology is sent.
+[voice]
+enabled = true
+# Loudness of the people inside for the holder, per wall (0.05-1). Walls compound: 0.4, 0.16, ...
+out-gain = 0.4
+# Loudness of the holder for the people inside (0.1-1).
+in-gain = 1.0
+# Extra loudness of the holder inside (1-2); needs PumpkinVoice with effects.
+in-boost = 1.3
+# Muffle ("as if under water") what passes through a wall; needs PumpkinVoice with effects.
+muffle = true
+# Players within this many blocks of a carrier (not the carrier) also hear a carried jar and are
+# heard inside. 0 = off (the jar is private to its carrier), at most 16.
+carried-bystander-radius = 0.0
+# Range around a placed jar in which players hear and are heard through the glass. 0 = the voice
+# plugin's own voice distance.
+placed-range = 0.0
+# Relay whispers through the glass too.
+relay-whisper = false
+# Deepest nesting of jars (carried or placed in each other) the voice follows (1-8).
+max-depth = 8
+
+# Distant Horizons: asks the DistantHorizonsSupportPumpkin plugin (a release with the world policy
+# API) to cap the level of the interior world, so the LODs of other jars' interiors are never served.
+[distant-horizons]
+enabled = true
+# Render distance in chunks for the interior world; 0 = no LODs there.
+interior-render-distance = 0
 
 # Interior edge length in blocks. Existing jars retain the scale they were created with.
 # Note: previewed players/entities are resized with Minecraft's scale attribute, which the
@@ -174,6 +205,67 @@ pub struct Config {
     pub preview: PreviewConfig,
     /// `[performance]` section (port-only).
     pub performance: PerformanceConfig,
+    /// `[voice]` section (PumpkinVoice integration, plan 14).
+    pub voice: VoiceSettings,
+    /// `[distant-horizons]` section (Distant Horizons support integration, plan 14).
+    pub distant_horizons: DistantHorizonsConfig,
+}
+
+/// `[voice]` configuration section (plan 14 A3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoiceSettings {
+    /// `voice.enabled`, default `true`.
+    pub enabled: bool,
+    /// `voice.out-gain`, default `0.4`, clamped `0.05..=1`.
+    pub out_gain: f64,
+    /// `voice.in-gain`, default `1.0`, clamped `0.1..=1`.
+    pub in_gain: f64,
+    /// `voice.in-boost`, default `1.3`, clamped `1..=2`.
+    pub in_boost: f64,
+    /// `voice.muffle`, default `true`.
+    pub muffle: bool,
+    /// `voice.carried-bystander-radius`, default `0` (off), clamped `0..=16`.
+    pub carried_bystander_radius: f64,
+    /// `voice.placed-range`, default `0` (the voice plugin's distance), clamped `0..=1024`.
+    pub placed_range: f64,
+    /// `voice.relay-whisper`, default `false`.
+    pub relay_whisper: bool,
+    /// `voice.max-depth`, default `8`, clamped `1..=8`.
+    pub max_depth: i32,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            out_gain: 0.4,
+            in_gain: 1.0,
+            in_boost: 1.3,
+            muffle: true,
+            carried_bystander_radius: 0.0,
+            placed_range: 0.0,
+            relay_whisper: false,
+            max_depth: 8,
+        }
+    }
+}
+
+/// `[distant-horizons]` configuration section (plan 14 A3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DistantHorizonsConfig {
+    /// `distant-horizons.enabled`, default `true`.
+    pub enabled: bool,
+    /// `distant-horizons.interior-render-distance` in chunks, default `0`, clamped `0..=4096`.
+    pub interior_render_distance: i32,
+}
+
+impl Default for DistantHorizonsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interior_render_distance: 0,
+        }
+    }
 }
 
 /// `[jar]` configuration section.
@@ -474,10 +566,14 @@ impl Config {
                     cfg.entity_preview = parse_entity_preview(val, "entity-preview", &mut warnings);
                 }
                 "distant-horizons" => {
-                    warnings.push(
-                        "Section 'distant-horizons' is not supported on Pumpkin and is ignored."
-                            .to_owned(),
-                    );
+                    if let Some(tbl) = expect_table(val, "distant-horizons", &mut warnings) {
+                        parse_distant_horizons(tbl, &mut cfg.distant_horizons, &mut warnings);
+                    }
+                }
+                "voice" => {
+                    if let Some(tbl) = expect_table(val, "voice", &mut warnings) {
+                        parse_voice(tbl, &mut cfg.voice, &mut warnings);
+                    }
                 }
                 "jar" => {
                     if let Some(tbl) = expect_table(val, "jar", &mut warnings) {
@@ -992,6 +1088,68 @@ fn parse_transfer(tbl: &Table, out: &mut TransferConfig, warnings: &mut Vec<Stri
     }
 }
 
+fn parse_voice(tbl: &Table, out: &mut VoiceSettings, warnings: &mut Vec<String>) {
+    let def = VoiceSettings::default();
+    for (k, v) in tbl {
+        match k.as_str() {
+            "enabled" => out.enabled = parse_bool(v, "voice.enabled", def.enabled, warnings),
+            "out-gain" => {
+                out.out_gain = parse_f64(v, "voice.out-gain", def.out_gain, warnings).clamp(0.05, 1.0);
+            }
+            "in-gain" => {
+                out.in_gain = parse_f64(v, "voice.in-gain", def.in_gain, warnings).clamp(0.1, 1.0);
+            }
+            "in-boost" => {
+                out.in_boost = parse_f64(v, "voice.in-boost", def.in_boost, warnings).clamp(1.0, 2.0);
+            }
+            "muffle" => out.muffle = parse_bool(v, "voice.muffle", def.muffle, warnings),
+            "carried-bystander-radius" => {
+                out.carried_bystander_radius = parse_f64(
+                    v,
+                    "voice.carried-bystander-radius",
+                    def.carried_bystander_radius,
+                    warnings,
+                )
+                .clamp(0.0, 16.0);
+            }
+            "placed-range" => {
+                out.placed_range =
+                    parse_f64(v, "voice.placed-range", def.placed_range, warnings).clamp(0.0, 1024.0);
+            }
+            "relay-whisper" => {
+                out.relay_whisper = parse_bool(v, "voice.relay-whisper", def.relay_whisper, warnings);
+            }
+            "max-depth" => {
+                out.max_depth = parse_i32(v, "voice.max-depth", def.max_depth, warnings).clamp(1, 8);
+            }
+            other => warnings.push(format!("Unknown config key 'voice.{other}'; ignoring.")),
+        }
+    }
+}
+
+fn parse_distant_horizons(tbl: &Table, out: &mut DistantHorizonsConfig, warnings: &mut Vec<String>) {
+    let def = DistantHorizonsConfig::default();
+    for (k, v) in tbl {
+        match k.as_str() {
+            "enabled" => {
+                out.enabled = parse_bool(v, "distant-horizons.enabled", def.enabled, warnings);
+            }
+            "interior-render-distance" => {
+                out.interior_render_distance = parse_i32(
+                    v,
+                    "distant-horizons.interior-render-distance",
+                    def.interior_render_distance,
+                    warnings,
+                )
+                .clamp(0, 4096);
+            }
+            other => warnings.push(format!(
+                "Unknown config key 'distant-horizons.{other}'; ignoring."
+            )),
+        }
+    }
+}
+
 fn parse_performance(tbl: &Table, out: &mut PerformanceConfig, warnings: &mut Vec<String>) {
     let def = PerformanceConfig::default();
     for (k, v) in tbl {
@@ -1098,7 +1256,8 @@ mod tests {
             vec!["entity-preview 'protocol' is not available on Pumpkin; using the built-in backend."]
         );
 
-        let (_, w3) = Config::from_toml(
+        // The distant-horizons section is real since plan 14: no warning.
+        let (c3, w3) = Config::from_toml(
             r#"
 [distant-horizons]
 enabled = true
@@ -1106,8 +1265,8 @@ interior-render-distance = 0
 "#,
         )
         .unwrap();
-        assert_eq!(w3.len(), 1);
-        assert!(w3[0].contains("distant-horizons"));
+        assert!(w3.is_empty(), "{w3:?}");
+        assert!(c3.distant_horizons.enabled);
 
         // Fallback preview.entity-preview key
         let (_, w4) = Config::from_toml(
@@ -1311,4 +1470,50 @@ viewer-scan-ticks = 99
         assert_eq!(bad.performance.outside_cache_mb, 32);
         assert!(!w.is_empty());
     }
+
+    #[test]
+    fn voice_and_dh_defaults_clamps_and_warnings() {
+        let cfg = Config::default();
+        assert!(cfg.voice.enabled && cfg.voice.muffle && !cfg.voice.relay_whisper);
+        assert_eq!((cfg.voice.out_gain, cfg.voice.in_gain, cfg.voice.in_boost), (0.4, 1.0, 1.3));
+        assert_eq!((cfg.voice.carried_bystander_radius, cfg.voice.placed_range, cfg.voice.max_depth), (0.0, 0.0, 8));
+        assert!(cfg.distant_horizons.enabled);
+        assert_eq!(cfg.distant_horizons.interior_render_distance, 0);
+
+        let (c, w) = Config::from_toml(
+            r#"
+[voice]
+enabled = false
+out-gain = 7.0
+in-gain = 0.0
+in-boost = 9
+muffle = false
+carried-bystander-radius = 99.5
+placed-range = -3
+relay-whisper = true
+max-depth = 0
+[distant-horizons]
+enabled = false
+interior-render-distance = 100000
+"#,
+        )
+        .unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!c.voice.enabled && !c.voice.muffle && c.voice.relay_whisper);
+        assert_eq!((c.voice.out_gain, c.voice.in_gain, c.voice.in_boost), (1.0, 0.1, 2.0));
+        assert_eq!((c.voice.carried_bystander_radius, c.voice.placed_range, c.voice.max_depth), (16.0, 0.0, 1));
+        assert!(!c.distant_horizons.enabled);
+        assert_eq!(c.distant_horizons.interior_render_distance, 4096);
+
+        let (c, _) = Config::from_toml("[voice]\nout-gain = 0.0\nmax-depth = 50\n[distant-horizons]\ninterior-render-distance = -5\n").unwrap();
+        assert_eq!(c.voice.out_gain, 0.05);
+        assert_eq!(c.voice.max_depth, 8);
+        assert_eq!(c.distant_horizons.interior_render_distance, 0);
+
+        // wrong types and unknown keys warn and fall back
+        let (c, w) = Config::from_toml("[voice]\nenabled = 3\nbogus = 1\n[distant-horizons]\nextra = 1\n").unwrap();
+        assert!(c.voice.enabled);
+        assert_eq!(w.len(), 3, "{w:?}");
+    }
+
 }

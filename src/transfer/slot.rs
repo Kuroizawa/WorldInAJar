@@ -125,7 +125,7 @@ fn on_swap_click(server: &Server, event: &EventData<InventoryClickEvent>) -> boo
     // A jar never goes into itself (by id) nor into a jar it contains.
     let moving: Option<JarId> = items::jar_id(&stack);
     if let Some(m) = moving
-        && !transfer_items::may_enter(m, target_id)
+        && !crate::topology::may_enter(m, target_id)
     {
         debug!("slot insert refused: jar {m} may not enter jar {target_id}");
         return false;

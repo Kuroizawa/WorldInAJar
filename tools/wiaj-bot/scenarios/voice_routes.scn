@@ -1,0 +1,75 @@
+# Plan 14 (two bots, PumpkinVoice really loaded): jar voice routing through the addon API.
+# This is the CARRIER (WiajBot); the occupant (WiajBot2) plays voice_routes.bot2 at the same time.
+#   A places a jar, B enters it            -> a table with one occupied zone, routes at the glass
+#   A picks the jar up while B is inside   -> the routes follow A (player selectors)
+#   A drops the jar                        -> no holder with a body: the routes disappear
+#   A picks it up and places it again      -> routes at the glass again
+# The bot looks north (-Z); the jar stands 2 blocks north of the anchor.
+# plugins: voiceplugin
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+expect_chat "SYNC_B_READY" 30s
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+
+# --- the voice plugin was found and nothing is routed yet
+mark
+console jar selftest voice
+expect_log "SELFTEST VOICE link=ready generation=None zones=0 players=0 routes=0"
+
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed. Right-click the side facing you to enter."
+console tellraw @a "SYNC_A_PLACED"
+expect_chat "SYNC_B_INSIDE" 40s
+wait 10t
+console jar selftest voice
+expect_log "SELFTEST VOICE remote:"
+print_state
+
+# --- pick the jar up while B is inside
+wait 10t
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_held "World in a Jar"
+wait 20t
+console jar selftest voice
+expect_log "SELFTEST VOICE remote:"
+console tellraw @a "SYNC_A_CARRYING"
+expect_chat "SYNC_B_CHECKED1" 40s
+
+# --- drop it: nobody holds it
+mark
+drop
+expect_item_entity ~0.5 ~1 ~0.5 4
+wait 20t
+console jar selftest voice
+expect_log "SELFTEST VOICE remote:"
+console tellraw @a "SYNC_A_DROPPED"
+expect_chat "SYNC_B_CHECKED2" 40s
+
+# --- pick up, place again
+pickup 6 6s
+expect_held "World in a Jar"
+wait 5t
+move ~0.5 ~ ~0.5
+wait 5t
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed. Right-click the side facing you to enter."
+wait 20t
+console jar selftest voice
+expect_log "SELFTEST VOICE remote:"
+console tellraw @a "SYNC_A_PLACED2"
+expect_chat "SYNC_B_CHECKED3" 40s

@@ -1625,3 +1625,179 @@ The drills log their problems as `WARN (drill) …` lines, not errors. Console c
 The look of everything in the previews, mannequin skins, the spectator camera, that vanilla clients accept the
 nether/end jars' interiors without a chunk resend, and Distant Horizons (planned, not part of 1.0.0).
 
+
+## Plan 14 — PumpkinVoice and Distant Horizons integrations, containment-loop fixes
+
+What the headless bot and the unit tests already cover: the *messages* (which routes, zones and player overrides are
+sent to PumpkinVoice, compared with what the real forked PumpkinVoice reports back from `get_state`), the idle rule
+(nothing but one probe every 10 s while the other plugin is absent), the Distant Horizons policy exchange against a
+fixture plugin, and every ring case. What only a human can judge is **what it sounds like** (muffling, loudness,
+direction) and what a Distant Horizons client renders.
+
+### Deliberate deviations (Plan 14)
+
+- Both integrations are soft: with the other plugin missing, too old or disabled, nothing changes and nothing is logged
+  except one info line per state change. Neither is in the plugin's declared dependencies.
+- Entering a jar that is part of a ring (a jar that is, through carriers and placements, inside itself) is still refused
+  (the Java behavior); *leaving* such a jar takes the "carried jar without a carrier" exit (last outside anchor, or world
+  spawn) instead of putting the player back into the jar they are leaving.
+
+### Prerequisites
+
+- A Pumpkin server (nightly, see the README) with the plugin, PumpkinVoice **built from the fork branch
+  `feat/addon-api`** (upstream releases do not have the API yet), and Simple Voice Chat installed in two or three
+  Minecraft clients (the mod version PumpkinVoice documents). Use headphones: direction matters.
+- `plugins/data/WorldInAJar/config.toml` with the defaults; `/jar selftest voice` prints the link state.
+- Players: **A** (carrier / outside), **B** (inside the jar), **C** (a bystander, outside, ≥ 5 blocks away from A unless a
+  step says otherwise). Keep all three within 48 blocks of each other where "outside" is mentioned (voice range).
+- On the server console, `jar selftest voice` after every step shows `link=ready`, the held routes and
+  `remote: … MATCH` (the table PumpkinVoice holds equals the one we computed). A `MISMATCH` is a bug.
+
+### 0. The link and its states (no audio needed)
+
+1. Start the server **without** PumpkinVoice: the log has `PumpkinVoice is not loaded: jar voice routing stays off`
+   once; `jar selftest voice` says `link=absent`, `builds=0`, `messages=probes`. Play normally: nothing changes.
+2. Load an upstream PumpkinVoice release (no addon API): `…has no addon API (an older release)…` once, `link=too-old`, no table ever built.
+3. Load the fork: `PumpkinVoice <version> found: jar voice routing is on` within ~10 s; `link=ready`.
+4. `voice.enabled = false` + `/jar reload`: the table is cleared (`voice ipc -> {"op":"clear"…}` in the log), `link=disabled`;
+   `true` again + reload: set again.
+5. Stop PumpkinVoice while the server runs: `PumpkinVoice was unloaded` (or similar), `link=absent`, no errors; start it
+   again (or restart the server): found again, the table is sent again.
+
+### 1. Row 1 — a jar carried by A (B inside)
+
+B enters A's jar (A places it, B right-clicks the portal, A picks it up again; or B enters it in A's inventory via
+`/jar admin`). A and B talk.
+
+- **A hears B**: quiet (about 40 % loudness) and *muffled*, as if from a pocket, coming from the body/hip of A (not from
+  a direction in the world).
+- **B hears A**: clearly, **not** quieter with distance, from *above* (the ceiling of the room), slightly louder than normal
+  (boost 1.3).
+- **C (bystander) hears nobody in the jar and is not heard by B** (default `voice.carried-bystander-radius = 0`).
+  Set it to `8`, `/jar reload`: C within 8 blocks of A now hears B, very quiet and muffled (half of A's level), and B
+  hears C quietly from above. Back to `0`: private again.
+- C and A hear each other normally (outside the jar nothing changed).
+- Whisper (the mod's whisper key) from B: **A does not hear it** (default `voice.relay-whisper = false`); with `true` A does.
+
+### 2. Row 2 — A carries two occupied jars (B in J1, D in J2)
+
+A hears B and D, both muffled. B and D each hear A from above. **B and D do not hear each other** (two separate rooms in
+one pocket). `jar selftest voice` shows two zones, no route between them.
+
+### 3. Row 3 — nested jars (chain, hop by hop)
+
+A carries jar J2 and D stands inside J2; D carries jar J1 and B stands inside J1 (J1 ⊂ J2 ⊂ A):
+
+1. A takes J2; D enters J2 (D has J1 in the inventory); B enters J1 (D must carry it, B enters it from D's inventory with
+   `/jar admin`, or D places J1 inside J2 and B enters, then D picks it up).
+2. B speaks: D hears B (one wall: quiet, muffled). **A hears B much quieter and more muffled** (two walls: 0.4 × 0.4 = 0.16,
+   muffle 2). C (outside) hears nothing.
+3. A speaks: D hears A from the ceiling; B hears A from the ceiling too, **quieter** than D does (the second wall still
+   applies, quieting compounds per hop) — and, at depth 8 or when the gain falls under the floor (0.05), not at all.
+   Nobody hears anybody twice (no echo, no doubled voice).
+4. Put the nest **in a loop** (the ring case of step 11): the voice just ends at the loop point, nobody is heard
+   twice, nothing hangs.
+5. `voice.max-depth = 1` + `/jar reload`: only the first wall applies.
+
+### 4. Row 4 — a jar placed at a block
+
+A places the jar, B stays inside. C, D and A are around it.
+
+- Anyone within the voice range (48 blocks, whisper 24; or `voice.placed-range` when set) of the glass hears B: quiet and
+  muffled, coming from **the jar block's position** (walk around the jar: the direction follows; walk away: it fades
+  with distance and ends at the range).
+- B hears those players from above, clearly, **without** falloff while they are within range; beyond the range, nothing.
+- Players beyond the range hear nothing.
+
+### 5. Row 5 — no holder: dropped, ender chest, container, unknown
+
+With B inside:
+
+1. A drops the jar (`Q`): within about a second B and A can no longer hear each other (B hears nobody but jar-mates).
+2. A puts the jar in a chest, then picks it up and puts it in the **ender chest**: nobody hears B, B hears nobody.
+3. A picks the jar up again: routing is back within ~1 s.
+4. B's jar-mate E (a second player in the same jar) hears B normally throughout (proximity inside the jar is untouched).
+
+### 6. Row 6 — the holder changes
+
+Each of these must change who hears whom *within about a second*, with no leftover routing (check with
+`jar selftest voice`, `remote: … MATCH`):
+
+handover (A gives the jar to C: now C hears B, A does not); drop and pickup; place and pick up; A logs out (B hears nobody
+outside, the table has no route for A); A dies (the jar drops: row 5); `/jar back` recall; combining two jars with
+occupants (the occupants of both halves hear each other and the carrier); detaching a part with B inside it.
+
+### 7. Row 7 — spectators (the *body* is what speaks and hears)
+
+1. **Follow carrier**: B is inside A's jar, right-clicks the interior door wall (B spectates from A). B talks: A hears B
+   **once**, muffled and quiet, from A's hip (not doubled by proximity, not from the camera); jar-mates hear B from where B's
+   *body* is inside the room. B hears A from the ceiling (IN) and the jar-mates from where they are relative to B's body.
+2. **Inspect**: A holds a jar with B inside; A shift-right-clicks the jar in the inventory (inspect, flying inside). A talks:
+   players near A's *body* (outside) hear A normally from the body; **B inside hears A once, from the ceiling**, not from
+   the flying camera. A hears nearby outside players normally, and B muffled (as A's carrier-relayed jar).
+3. Vanilla spectators and creative players: unchanged mod behavior; plain `/gamemode spectator` has no override.
+4. Whichever way a spectator comes back (sneak, `/jar exit`, quit, relog): the routing returns to normal within a second.
+
+### 8. Row 8 — everything the mod already does
+
+Unchanged: players who are muted or deafened; per-player volume sliders (the volume applies to relayed voice too); players
+without the mod or on Bedrock (nobody hears them, they do not break anything); **voice groups**: a speaker in a group is
+never relayed through the glass, and a receiver in the speaker's group is not doubled.
+
+### 9. Rows 9–11 — same jar, sibling jars, no echo
+
+- Two jars standing close together in the interior world (create 3 jars, put a player in each, spacing as configured, also
+  with `interior.cell-gap` set low like 24): the occupants of different jars **never** hear each other, whatever the distance.
+- Occupants of one (combined) jar hear each other normally across all its cells.
+- A is in jar J1 and carries jar J2 with B in it: B hears A from the ceiling; J1's other occupants hear A normally; B's
+  voice reaches A (muffled) and **not** J1's other occupants (A is a holder, not a speaker there).
+- At no point does anybody hear the same voice twice or hear their own voice back.
+
+### 10. Rows 12–13 — cost and privacy
+
+- With no occupied jar: `jar selftest voice` `routes=0 zones=0`; `jar selftest phases` shows the `voice` phase at ~0.
+- Many occupants (10 players in one jar): voice stays smooth; the plugin only logs table changes
+  (`voice ipc -> …`), nothing per second except the 5 s heartbeat (debug level).
+- Privacy: nobody outside the voice range of a jar hears it; a private group call inside the jar is not relayed; whispers
+  not relayed by default.
+
+### 11. Containment loops (also without voice)
+
+1. A carries jar J1. B enters J1 and takes jar J2 from their inventory… (anything the Java plugin allows); then try to put J1 inside
+   J2 (insert with the hotbar key, or place it from inside): **refused** with the usual message (cycle).
+2. Make the ring by other means (admin commands / a stale record, or A inside J1 carrying J1: `jar selftest containment_ring_safe`
+   builds rings synthetically). In a real ring of one: A is in J1 and J1 is in A's inventory (possible after a combination or
+   an admin move): **A leaves** through right-click the door wall, walking out, `/jar exit`: A stands at the jar's last outside
+   anchor / the world spawn, not inside the jar again, no loop, no error. `/jar admin exit <name>` the same; an evicted
+   player (admin eviction) the same; relog inside the ring jar: session restore falls back the same way.
+3. A *placed* jar that stands inside a ring: its exterior miniature and its interior view show the sealed room (no outside
+   world scene, no jar rendered as its own surroundings); no crash, no endless chain.
+
+### 12. Distant Horizons (needs a real client with Distant Horizons)
+
+With the real `DistantHorizonsSupportPumpkin` built from the fork branch `feat/dh-world-policy-api`, and `WorldInAJar` in
+`api.allowed` of its config:
+
+1. Log (first ~10 s): `DistantHorizonsSupportPumpkin <version> found: the interior world's LODs are capped`;
+   `jar selftest dh` shows `link=ready` and `held=…`. Without the allow-list entry the log says `…does not allow
+   WorldInAJar to set world policies…` and the interior world is *not* capped.
+2. Enter a jar and look around from far above or fly in spectator mode over the interior world: **no LODs of other jars'
+   interiors** are drawn at the horizon (render distance 0). Set `distant-horizons.interior-render-distance = 8`,
+   `/jar reload`: LODs reach 8 chunks. Back to 0.
+3. The overworld, nether and end keep their full LODs.
+4. Restart the support plugin only (unload/load): within ~20 s the policy is set again (`jar selftest dh renewed=0` → set).
+5. `distant-horizons.enabled = false` + `/jar reload`: the policy is cleared (the interior world gets LODs again), no more
+   messages; with an upstream support plugin without the API: `…no world policy API (an older release)…`, nothing else.
+
+### Selftest lines added by this plan
+
+`voice_absent_idle`, `dh_absent_idle`, `voice_table_synthetic`, `containment_ring_safe`. Console: `jar selftest voice`
+(link, generation, zones, players, routes, messages, probes, builds; held/computed table; `remote: … MATCH|MISMATCH`),
+`jar selftest dh` (`link`, `held`, `renewed`). Bot scenarios: `voice_routes` (+`.bot2`), `voice_spectator` (+`.bot2`),
+`voice_nested`, `containment_ring`, `voice_absent`, `voice_disabled`, `dh_policy`, `dh_real`, `dh_disabled`
+(`docs/BOT_TESTING.md`).
+
+### Not verifiable without a real client
+
+How the routed voice *sounds* (loudness, muffle, direction from the hip/block/ceiling), the per-player volume sliders
+applying to relayed voice, and that a Distant Horizons client stops drawing LODs for the interior world.

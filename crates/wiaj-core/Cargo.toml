@@ -1,6 +1,6 @@
 [package]
 name = "wiaj-core"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "Pure, server-independent logic of World in a Jar (geometry, planning, records). No Pumpkin dependency; unit-tested natively."
 
@@ -8,3 +8,7 @@ description = "Pure, server-independent logic of World in a Jar (geometry, plann
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+# Wire types of the PumpkinVoice addon API (no Pumpkin dependency). Pinned to the head of the fork's
+# feat/addon-api branch (https://github.com/hmdnnrmn/PumpkinVoice/pull/6).
+pumpkin-voice-api = { git = "https://github.com/Kuroizawa/PumpkinVoice", rev = "1e28a0001ca2d3e31c43b59c10697795ab793c3c" }
+uuid = "1"

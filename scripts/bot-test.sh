@@ -16,7 +16,14 @@
 #     directory) to plugins/data/WorldInAJar/<name> before the server starts (e.g. a pre-seeded
 #     jars.json; the fixtures of plan 12 name the default bot, BOT_NAME=WiajBot).
 #     `# plugins: path/to/extra.wasm` header lines (or $BOT_PLUGINS) copy additional plugins next to
-#     ours (`# plugins: gourdperms` builds GourdPerms from .reference/gourd-perms).
+#     ours (`# plugins: gourdperms` builds GourdPerms from .reference/gourd-perms;
+#     `# plugins: voiceplugin` builds the PumpkinVoice fork ($PV_FORK, branch feat/addon-api) into
+#     target/voice-plugin/; `# plugins: dhplugin` builds the Distant Horizons support fork
+#     ($DH_FORK, branch feat/dh-world-policy-api) with its own toolchain (pnpm) and keeps the wasm in
+#     target/dh-plugin/; when that toolchain is missing, or the server refuses the plugin because it
+#     was built for another iteration of the plugin API, the scenario is SKIPPED, loudly;
+#     `# plugins: dhfixture` builds tools/wiaj-bot/fixtures/dh-fixture into target/dh-fixture/: a
+#     tiny plugin named DistantHorizonsSupportPumpkin that answers the documented messages).
 #   env: BOT_PORT (default 25600), BOT_NAME (default WiajBot), BOT_RUST_LOG (server log filter,
 #        default "info,pumpkin_wasm_host_common=debug" so the plugin's debug lines are visible)
 #
@@ -47,7 +54,7 @@ for a in "$@"; do
   case "$a" in
     --no-build) build=0 ;;
     -v) verbose=(-v) ;;
-    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
     *) scenarios+=("$a") ;;
   esac
 done
@@ -174,11 +181,84 @@ build_gourdperms() {
   [ -f "$GOURD_WASM" ] || { echo "BUILD FAILED: no $GOURD_WASM"; exit 2; }
 }
 
+# The forks of the soft integrations (plan 14). Read-only sources: only ignored build output is
+# written, into this repository's target/ (never /tmp).
+PV_FORK="${PV_FORK:-$HOME/Documents/Github/PumpkinVoice}"
+DH_FORK="${DH_FORK:-$HOME/Documents/Github/pumpkin-plugins}"
+VOICE_TARGET="$ROOT/target/voice-plugin"
+VOICE_WASM="$VOICE_TARGET/wasm32-wasip2/release/pumpkin_voice.wasm"
+FIXTURE_SRC="$ROOT/tools/wiaj-bot/fixtures/dh-fixture"
+FIXTURE_TARGET="$ROOT/target/dh-fixture"
+FIXTURE_WASM="$FIXTURE_TARGET/wasm32-wasip2/release/dh_fixture.wasm"
+DH_DIR="$ROOT/target/dh-plugin"
+DH_WASM="$DH_DIR/distant-horizons-support-pumpkin.wasm"
+
+# Builds the PumpkinVoice fork into target/voice-plugin/ unless the wasm is up to date.
+build_voiceplugin() {
+  [ -f "$PV_FORK/Cargo.toml" ] || { echo "PumpkinVoice fork missing: $PV_FORK (set PV_FORK)"; exit 2; }
+  if [ -f "$VOICE_WASM" ] && [ -z "$(find "$PV_FORK/src" "$PV_FORK/pumpkin-voice-api/src" "$PV_FORK/Cargo.toml" "$PV_FORK/Cargo.lock" "$PV_FORK/build.rs" -newer "$VOICE_WASM" -print -quit)" ]; then
+    return 0
+  fi
+  echo "== building PumpkinVoice (target/voice-plugin)"
+  mkdir -p "$VOICE_TARGET"
+  build_or_die "PumpkinVoice" "$ROOT/target/voice-plugin-build.log" \
+    bash -c "cd '$PV_FORK' && CARGO_TARGET_DIR='$VOICE_TARGET' cargo build --release --target wasm32-wasip2 --locked"
+  [ -f "$VOICE_WASM" ] || { echo "BUILD FAILED: no $VOICE_WASM"; exit 2; }
+}
+
+# Builds the fixture that stands in for DistantHorizonsSupportPumpkin.
+build_dhfixture() {
+  if [ -f "$FIXTURE_WASM" ] && [ -z "$(find "$FIXTURE_SRC/src" "$FIXTURE_SRC/Cargo.toml" -newer "$FIXTURE_WASM" -print -quit)" ]; then
+    return 0
+  fi
+  echo "== building the Distant Horizons fixture (target/dh-fixture)"
+  mkdir -p "$FIXTURE_TARGET"
+  build_or_die "dh-fixture" "$ROOT/target/dh-fixture-build.log" \
+    bash -c "cd '$FIXTURE_SRC' && CARGO_TARGET_DIR='$FIXTURE_TARGET' cargo build --release --target wasm32-wasip2"
+  [ -f "$FIXTURE_WASM" ] || { echo "BUILD FAILED: no $FIXTURE_WASM"; exit 2; }
+}
+
+# Builds the Distant Horizons support plugin (TypeScript, built with pnpm in the fork's package
+# directory: its ignored build/ folder is the only thing written there). Returns 1 when the
+# toolchain is not available: the caller skips the scenario, loudly.
+build_dhplugin() {
+  local pkg="$DH_FORK/packages/distant-horizons-support-pumpkin"
+  [ -d "$pkg" ] || { echo "SKIP: Distant Horizons fork missing: $DH_FORK (set DH_FORK)"; return 1; }
+  if [ -f "$DH_WASM" ] && [ -z "$(find "$pkg/src" "$DH_FORK/tools/apis/distant-horizons-support-api/src" "$pkg/package.json" -newer "$DH_WASM" -print -quit)" ]; then
+    return 0
+  fi
+  command -v pnpm >/dev/null 2>&1 || { echo "SKIP: pnpm is not installed: the Distant Horizons plugin cannot be built"; return 1; }
+  echo "== building DistantHorizonsSupportPumpkin (target/dh-plugin)"
+  mkdir -p "$DH_DIR"
+  if ! ( cd "$pkg" && timeout 900 pnpm build ) > "$ROOT/target/dh-plugin-build.log" 2>&1; then
+    echo "SKIP: the Distant Horizons plugin build failed (target/dh-plugin-build.log):"; tail -8 "$ROOT/target/dh-plugin-build.log"
+    return 1
+  fi
+  cp "$pkg/build/distant-horizons-support-pumpkin.wasm" "$DH_WASM" || return 1
+}
+
+# Builds what the scenario's `# plugins:` line names that needs building; returns 1 (scenario
+# skipped) only when the Distant Horizons plugin cannot be built.
+prepare_scenario_plugins() {
+  local scn="$1" list p
+  list="$({ grep -E '^#[[:space:]]*plugins:' "$scn" || true; } | sed -E 's/^#[[:space:]]*plugins:[[:space:]]*//') ${BOT_PLUGINS:-}"
+  for p in $list; do
+    case "$p" in
+      voiceplugin) build_voiceplugin ;;
+      dhplugin) build_dhplugin || return 1 ;;
+      dhfixture) build_dhfixture ;;
+    esac
+  done
+}
+
 copy_scenario_plugins() {
   local scn="$1" list p
   list="$({ grep -E '^#[[:space:]]*plugins:' "$scn" || true; } | sed -E 's/^#[[:space:]]*plugins:[[:space:]]*//') ${BOT_PLUGINS:-}"
   for p in $list; do
     if [ "$p" = gourdperms ]; then build_gourdperms; p="$GOURD_WASM"; fi
+    if [ "$p" = voiceplugin ]; then p="$VOICE_WASM"; fi
+    if [ "$p" = dhplugin ]; then p="$DH_WASM"; fi
+    if [ "$p" = dhfixture ]; then p="$FIXTURE_WASM"; fi
     case "$p" in /*) ;; *) p="$ROOT/$p" ;; esac
     [ -f "$p" ] || { echo "scenario plugin not found: $p"; exit 2; }
     cp "$p" "$OUT/plugins/$(basename "$p")"
@@ -234,15 +314,28 @@ start_server() {
 }
 
 # ---------------------------------------------------------------- run
-total_fail=0
+total_fail=0; skipped=0
 for scn in "${scenarios[@]}"; do
   [ -f "$scn" ] || scn="$SCN_DIR/${scn%.scn}.scn"
   [ -f "$scn" ] || { echo "no such scenario: $scn"; total_fail=1; continue; }
   base="$(basename "$scn" .scn)"
   echo "== scenario $base"
+  if ! prepare_scenario_plugins "$scn"; then
+    echo "== $base: SKIPPED (a plugin this scenario needs could not be built; see above)"
+    skipped=$((skipped + 1))
+    continue
+  fi
   if port_busy "$PORT"; then echo "FAIL port $PORT is already in use (another bot-test run?)"; total_fail=1; break; fi
   prepare_server "$scn"
   if ! start_server; then total_fail=1; stop_server; continue; fi
+  if grep -q 'Failed to load plugin from .*distant-horizons.*different iteration of the API' "$OUT/server.log"; then
+    echo "SKIP: the server refuses the Distant Horizons plugin (built for another iteration of the plugin API: $(grep -m1 'distant-horizons.*different iteration' "$OUT/server.log" | cut -c1-200))"
+    echo "== $base: SKIPPED"
+    skipped=$((skipped + 1))
+    stop_server
+    exec 3>&- 2>/dev/null || true
+    continue
+  fi
   set +e
   "$BOT_BIN" --scenario "$scn" --port "$PORT" --name "$NAME" \
     --console "$OUT/console" --server-log "$OUT/server.log" \
@@ -290,4 +383,5 @@ for scn in "${scenarios[@]}"; do
   if [ "$rc" -ne 0 ]; then total_fail=1; echo "== $base: FAILED (exit $rc)"; else echo "== $base: OK"; fi
   echo "   transcript: target/bot-server/results/$base.transcript  server log: target/bot-server/results/$base.server.log"
 done
+[ "$skipped" -eq 0 ] || echo "== SKIPPED scenarios: $skipped (not counted as failures; see the SKIP lines above)"
 exit $total_fail

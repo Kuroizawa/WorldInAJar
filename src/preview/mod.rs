@@ -98,13 +98,15 @@ pub fn forget(player: PlayerId) {
 }
 
 /// `PreviewService.preparePlayerTransition` (spec03 §A.12 / §A.14): before/after a respawn or a
-/// world change the client's virtual entities are gone; clear its shown state **without**
-/// removes and keep it from being shown anything for a few ticks.
+/// world change the client's virtual entities are gone; clear its shown state and keep it from
+/// being shown anything for a few ticks. Whatever was already sent is removed again (see
+/// `Layer::forget_for_transition`: the event arrives after the client's own reset, so entities sent
+/// in between would otherwise be spawned a second time).
 pub fn prepare_player_transition(player: PlayerId) {
     let now = state::current_tick();
     mirrors::forget_viewer(player);
     state::with_preview(|p| {
-        p.layer.forget(player);
+        p.layer.forget_for_transition(player);
         exterior::detach_viewer(p, player);
         interior::detach_viewer(p, player);
         p.candidates.remove(&player);

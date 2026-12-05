@@ -124,7 +124,7 @@ impl InScene {
     /// Whether `record` describes the geometry this scene was built for.
     fn matches(&self, record: &JarRecord) -> bool {
         let a = &self.jar;
-        self.sealed == !record.placed()
+        self.sealed == crate::topology::scene_sealed(record)
             && a.world() == record.world()
             && a.outside_origin() == record.outside_origin()
             && a.scale() == record.scale()
@@ -264,7 +264,7 @@ pub fn create_scene(
     states: &SurfaceStates,
     now: u64,
 ) {
-    let sealed = !rec.placed();
+    let sealed = crate::topology::scene_sealed(rec);
     let size = [rec.interior_size_x(), rec.interior_size_y(), rec.interior_size_z()];
     let door = rec.door().map(|face| DoorSpec {
         face,
@@ -653,7 +653,7 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64) {
                 continue;
             };
             // A placed jar's scene needs the interior preview to be enabled; a sealed one does not.
-            if rec.placed() && !cfg.preview.interior.enabled {
+            if !crate::topology::scene_sealed(&rec) && !cfg.preview.interior.enabled {
                 continue;
             }
             records.push(rec);
@@ -783,7 +783,7 @@ const ENTRY_READ_LIMIT: std::time::Duration = std::time::Duration::from_millis(3
 /// still loaded; the pure stages (grid, occlusion, selection) run later under the tick budget.
 pub fn prepare_entry(server: &Server, rec: &JarRecord) {
     let cfg = state::config();
-    if !rec.placed() || !cfg.preview.interior.enabled || cfg.preview.interior.max_blocks <= 0 {
+    if crate::topology::scene_sealed(rec) || !cfg.preview.interior.enabled || cfg.preview.interior.max_blocks <= 0 {
         return;
     }
     let now = state::current_tick();

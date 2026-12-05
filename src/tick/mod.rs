@@ -89,6 +89,8 @@ pub enum Job {
     /// A stale jar item (an older copy of a recalled jar) was clicked or carried: delete the
     /// copies the plugin can reach (Plan 12 D).
     PurgeStale { player: PlayerId, jar: JarId, container: bool },
+    /// Marks the voice routing table dirty (a join or quit has settled).
+    VoiceDirty,
 }
 
 /// Queue entry ordered as a min-heap on `(due_tick, seq)` inside `BinaryHeap`.
@@ -216,6 +218,10 @@ const PHASES: &[Phase] = &[
     ("lore", lore::tick_lore),
     ("probe", deferred::tick_probe),
     ("doomed", doomed::tick_doomed),
+    // Soft integrations: a cheap probe every 200 ticks while the other plugin is absent, nothing
+    // else (plan 14 B / C).
+    ("voice", crate::voice::tick),
+    ("dh", crate::dh::tick),
     ("content_flush", interior::content::tick_flush),
     ("storage_flush", storage::tick_flush),
 ];
@@ -517,5 +523,6 @@ fn run_job(server: &Server, budget: &mut Budget, job: Job) {
             Job::PurgeStale { player, jar, container } => {
                 crate::back::run_purge(server, player, jar, container);
             }
+            Job::VoiceDirty => crate::voice::mark_dirty(),
     }
 }

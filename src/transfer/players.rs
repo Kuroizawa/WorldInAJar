@@ -431,9 +431,9 @@ fn transfer_from_carried_jar_destination(
     stats: &mut PhaseStats,
 ) -> Option<(String, [f64; 3], f32, f32)> {
     stats.host_calls = stats.host_calls.saturating_add(3);
-    let anchor = carrier::find_carrier(server, rec.id())
+    let anchor = carrier::find_exit_carrier(server, rec.id())
         .map(|c| c.location)
-        .or_else(|| carrier::fallback_outside(server, rec))?;
+        .or_else(|| carrier::ring_safe_fallback(server, rec))?;
     Some((
         anchor.world,
         [anchor.pos[0], anchor.pos[1] + CARRIED_EXIT_LIFT, anchor.pos[2]],

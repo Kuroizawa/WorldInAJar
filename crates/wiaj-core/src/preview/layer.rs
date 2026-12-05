@@ -257,6 +257,45 @@ impl<K: Copy + Eq + Hash, S: Copy + Eq + Hash, E: Clone> Layer<K, S, E> {
         }
     }
 
+    /// Drops the state of `viewer` after a world change or respawn (plan 14 E1): like [`Self::forget`]
+    /// the queued spawns are discarded, but every entity that was already **sent** is removed again
+    /// with one batched remove packet. The client forgets its entities itself when the dimension
+    /// packet reaches it, but the world-change event is handled up to a tick *after* that packet:
+    /// whatever was sent in between (a spawn for the new surroundings) survives on the client, and
+    /// the same ids would be spawned a second time once the quiet period is over. A remove of an id
+    /// the client does not have is ignored by the client.
+    pub fn forget_for_transition(&mut self, viewer: K) {
+        let dropped = self.outbox.drop_viewer(viewer);
+        let unsent: HashSet<i32> = dropped.spawns.iter().copied().collect();
+        let shown: Vec<i32> = self
+            .viewers
+            .remove(&viewer)
+            .map(|vs| vs.shown.into_values().flatten().collect())
+            .unwrap_or_default();
+        let mut removes: Vec<i32> = Vec::new();
+        let mut seen: HashSet<i32> = HashSet::new();
+        for id in shown {
+            if unsent.contains(&id) {
+                // never sent: nothing to remove, the holder goes away with the state
+                self.release(id);
+            } else if seen.insert(id) {
+                // the show's hold is handed to the queued remove, which releases it when sent
+                removes.push(id);
+            }
+        }
+        for id in dropped.removes {
+            // an already queued remove: its hold was dropped with the queue, hand it over again
+            if seen.insert(id) {
+                removes.push(id);
+            }
+        }
+        if !removes.is_empty() {
+            for id in self.outbox.queue_remove(viewer, &removes) {
+                self.release(id);
+            }
+        }
+    }
+
     /// Whether `viewer` has queued packets.
     #[must_use]
     pub fn has_pending(&self, viewer: K) -> bool {
@@ -412,6 +451,34 @@ mod tests {
         assert!(l.is_idle(), "no packet is queued for a forgotten viewer");
         assert!(l.is_consistent());
         assert!(l.viewer_world(1).is_none());
+    }
+
+    #[test]
+    fn a_transition_removes_what_was_sent_so_ids_are_never_spawned_twice() {
+        let mut l: L = Layer::new();
+        let a = l.alloc("a").unwrap();
+        let b = l.alloc("b").unwrap();
+        let c = l.alloc("c").unwrap();
+        l.show(1, "w", 1, [(a, 0), (b, 0)]);
+        let mut client = Client::new();
+        drain_all(&mut l, &mut client, 100);
+        // c is queued but not yet sent; b has a queued remove
+        l.hide(1, 1, &[b]);
+        l.show(1, "w", 2, [(c, 0)]);
+        // the world-change event arrives after the client already holds a and b
+        l.forget_for_transition(1);
+        assert!(l.is_consistent());
+        // the same ids are shown again after the quiet period: no duplicate spawn, no unknown remove
+        l.show(1, "w", 3, [(a, 0), (c, 0)]);
+        drain_all(&mut l, &mut client, 100);
+        assert_eq!(client[&1], HashSet::from([a, c]));
+        assert!(l.is_consistent());
+        l.retire(a);
+        l.retire(b);
+        l.retire(c);
+        l.hide_scene(1, 3);
+        drain_all(&mut l, &mut client, 100);
+        assert!(l.is_idle());
     }
 
     #[test]

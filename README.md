@@ -8,7 +8,7 @@ through its portal to build, store items and share the space at full size, then 
 without losing anything inside. This is the Rust/WebAssembly port of the Paper plugin of the same
 name for [Pumpkin MC](https://github.com/Pumpkin-MC/Pumpkin).
 
-Version **1.0.0**.
+Version **1.1.0**.
 
 ## Requirements
 
@@ -20,13 +20,13 @@ Version **1.0.0**.
 - Minecraft Java Edition 26.3 clients (protocol 777). Bedrock players can play, but see no
   previews (the previews are Java packets).
 - No other plugin is required. [GourdPerms](https://codeberg.org/stormyyy/GourdPerms) is
-  optional (see *Permissions*). Distant Horizons: *planned: integration with a DH support
-  plugin*.
+  optional (see *Permissions*), and so are PumpkinVoice and the Distant Horizons support plugin
+  (see *Optional integrations*).
 
 ## Install
 
 1. Stop the server.
-2. Copy `world_in_a_jar-1.0.0.wasm` into the server's `plugins/` folder.
+2. Copy `world_in_a_jar-1.1.0.wasm` into the server's `plugins/` folder.
 3. Start the server. The plugin approves its two file permissions (`fs.read.data`,
    `fs.write.data`) when `ask_permission_confirmation = false` in `pumpkin.toml` (the default
    setup), or asks once. On the first start it creates `plugins/data/WorldInAJar/config.toml`,
@@ -164,7 +164,65 @@ afterwards, *restart* needs a server restart.
 | `performance.snapshot-cache-mb` | `64` | live | Memory of the interior snapshot cache (LRU). |
 | `performance.outside-cache-mb` | `32` | live | Memory of the cache of the outside world around placed jars. |
 | `performance.viewer-scan-ticks` | `5` | – | Accepted and ignored. |
-| `[distant-horizons]` | – | – | Accepted and ignored with a warning (*planned: integration with a DH support plugin*). |
+| `voice.enabled` | `true` | live | Route voice through the glass of jars with PumpkinVoice (see *Optional integrations*). |
+| `voice.out-gain` | `0.4` | live | Loudness of the people inside for the holder, per wall (0.05–1). Walls compound (0.4, 0.16, …). |
+| `voice.in-gain` | `1.0` | live | Loudness of the holder for the people inside (0.1–1). |
+| `voice.in-boost` | `1.3` | live | Extra loudness of the holder inside (1–2). |
+| `voice.muffle` | `true` | live | Muffle what passes through a wall (the PumpkinVoice effect, one more step per wall). |
+| `voice.carried-bystander-radius` | `0` | live | Players within this many blocks of a carrier also hear a carried jar and are heard inside; `0` = off (private to the carrier), max 16. |
+| `voice.placed-range` | `0` | live | Range around a placed jar in which players hear and are heard through the glass; `0` = the voice plugin's own distance (max 1024). |
+| `voice.relay-whisper` | `false` | live | Relay whispers through the glass too. |
+| `voice.max-depth` | `8` | live | Deepest nesting of jars (in each other) the voice follows (1–8). |
+| `distant-horizons.enabled` | `true` | live | Ask the Distant Horizons support plugin to cap the interior world (see *Optional integrations*). |
+| `distant-horizons.interior-render-distance` | `0` | live | Render distance in chunks for the interior world, `0` = no LODs there (max 4096). |
+
+## Optional integrations
+
+Both integrations are **soft**: with the other plugin missing, too old, or disabled in the config,
+World in a Jar behaves exactly as without them. Neither is a declared dependency (the plugin loads
+in any order); the plugin asks for them over Pumpkin's plugin-to-plugin messages, at most every ten
+seconds while nobody answers, logs one info line when the state changes (for example
+`PumpkinVoice 1.2.0 found: jar voice routing is on`, `PumpkinVoice is not loaded: …`,
+`… has no addon API (an older release): …`), and does no work per tick while the other side is not
+connected.
+
+### PumpkinVoice (Simple Voice Chat)
+
+Voice crosses the glass of a jar: the people inside a carried jar are heard by the carrier, quiet
+and muffled, and the carrier is heard inside, clearly, from the ceiling. A placed jar relays within
+voice range of its glass. Nested jars chain hop by hop (quieter and more muffled each time, loops
+cut, at most 8 deep). A spectator speaks and hears from their body: following a carrier from inside
+a jar they are *inside* the jar, inspecting a jar from outside they are outside. Jars in an ender
+chest, dropped, in a container or in an unknown place relay nothing; two jars never hear each other.
+The plugin only sends the *topology* (who is in which jar, who holds which jar) when it changes;
+nothing happens per audio frame.
+
+This needs a PumpkinVoice with the addon API, which upstream releases do not have yet:
+[hmdnnrmn/PumpkinVoice#6](https://github.com/hmdnnrmn/PumpkinVoice/pull/6). An upstream release
+without the API is detected and ignored (log: `PumpkinVoice has no addon API (an older release)`). The tunables are
+`voice.*` above. A table that PumpkinVoice has lost (it restarted, or a lease of 15 s ran out
+without a renewal) is sent again within seconds.
+
+### Distant Horizons
+
+The interior world holds the interiors of every jar side by side; a client with Distant Horizons
+must not receive LODs of other people's jars. With the Distant Horizons support plugin
+(`DistantHorizonsSupportPumpkin`) in a release that has the world policy API
+([filiphsps/pumpkin-plugins#224](https://github.com/filiphsps/pumpkin-plugins/pull/224)) World in a
+Jar sets a render-distance policy for the interior world (`distant-horizons.interior-render-distance`,
+`0` = no LODs), renews it every 20 seconds, sets it again when the support plugin restarted, and
+clears it when it is unloaded or the integration is disabled. An upstream release without the API
+answers without a version and is ignored (`DistantHorizonsSupportPumpkin has no world policy API (an older release)`).
+
+The support plugin only accepts policies from plugins it allows: add `WorldInAJar` to the
+`api.allowed` list of the support plugin's configuration, or the log says `DistantHorizonsSupportPumpkin does not allow WorldInAJar to set world policies`.
+
+Verification state: the exchange is tested against the real PumpkinVoice 1.2.0 fork build and, for
+Distant Horizons, against a fixture plugin that answers the documented messages (the real support
+plugin could not be loaded by the server build used for tests: it was built for another iteration of
+the plugin API; `scripts/bot-test.sh` skips `dh_real` loudly then). Whether a Distant Horizons client
+really shows no LODs, and how the voice sounds, needs a human with the real client: see
+`docs/TESTING.md`, plan 14.
 
 ## Differences from the Paper plugin
 
@@ -214,8 +272,8 @@ What a player or admin will notice (details and the reasons are in
 - A trapped plugin (a bug) is unloaded by Pumpkin until the next restart; the plugin is written
   without panics to avoid this.
 - No `/reload` support for plugin recipes (Pumpkin wipes them); restart instead.
-- Distant Horizons: *planned: integration with a DH support plugin*; the `[distant-horizons]`
-  config section is ignored for now.
+- Distant Horizons and PumpkinVoice need the forks linked under *Optional integrations* (until
+  those are merged); the audio and the LOD behavior were not heard or seen with a real client.
 
 ## Building from source
 
@@ -231,10 +289,10 @@ Needs Rust ≥ 1.99 with the `wasm32-wasip2` target. The plugin crate pins the P
 
 ## Testing
 
-- `scripts/dev.sh test` – 480 unit tests of the pure logic.
+- `scripts/dev.sh test` – 531 unit tests of the pure logic.
 - `SMOKE_COMMANDS=$'jar selftest' scripts/dev.sh smoke 15` – boots `run/pumpkin` headless, runs the
   console selftest (host calls that need no player) and fails on any plugin error.
-- `scripts/bot-test.sh` – plays 30 in-game scenarios with a headless bot client against a
+- `scripts/bot-test.sh` – plays 39 in-game scenarios (38 with the default tools; `dh_real` is skipped without the real support plugin) with a headless bot client against a
   throwaway server (join, place, enter, combine, break, walk through portals, spectate, recall,
   relog, GourdPerms…); see [`docs/BOT_TESTING.md`](docs/BOT_TESTING.md).
 - `docs/TESTING.md` – the manual checklists for what the bot cannot see.

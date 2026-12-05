@@ -218,7 +218,7 @@ get a jar id (`cmd jar admin info` then `capture_chat jar_id "Id: "`).
 | `preview_exterior` | the exterior miniature (plan 09): blank jar = portal face only; build inside (gold, emerald, glass, barrier, a 3x3x3 stone cube with an enclosed centre) → exit → exactly the visible blocks as scaled block displays with decoded block state, scale and translation; one spawn per display; static jar = no packets; portal face flips with metadata only; walk away → removed, back → shown once; break one block → 28; pick up → removed; re-place; relog → shown again without duplicates |
 | `jar_combine_shell` | cell materialization (fix "attached cells of a combined jar have no barrier shell"): markers in two jars, the future combined cell's east edge generated as void (a `move` to its edge from inside a jar), attach, enter: the player is frozen then released (`frozen at chunk` / `released` in the log), `/jar selftest shell` finds the whole shell in all 8 chunks, `/jar selftest marker` finds both source markers at the mapped positions, `/jar selftest content` has nothing missing, and after leaving and re-entering everything is still there (the scanner did not erase the snapshot) |
 | `jar_combine_legacy` | the same for a legacy cell (`/jar selftest legacy` right after the attach): void chunks get shell and content (`legacy=true shell_blocks=` in the log), a second "upgrade" after a player removed a block inspects the chunks, finds them fully shelled, writes nothing and does not resurrect the removed block |
-| `spectate_inspect` | plan 11, one bot: shift-right-click (`click 0 36 1 1`) a jar item -> spectator mode (the game-mode event is observed), inside the interior, `/jar exit` -> body position and survival again, inspect again and fly out of the bounds (`walk` beyond the wall) -> automatic return, quit while inspecting in creative mode and rejoin -> restored on join with creative, once more after the clean-up |
+| `spectate_inspect` | plan 11, one bot: shift-right-click (`click 0 36 1 1`) a jar item -> spectator mode (the game-mode event is observed), inside the interior, `/jar exit` -> body position and survival again, inspect again and fly out of the bounds (`walk` beyond the wall) -> automatic return, quit while inspecting in creative mode and rejoin -> restored on join with creative, once more after the clean-up; plan 14 E1: after every transition `expect_entities block_display >= 0` (fails at once on a duplicate block-display spawn) |
 | `spectate_follow` (+ `spectate_follow.bot2`) | plan 11, two bots: A carries a jar that B is inside; B right-clicks the interior door wall -> spectator at A (`CSetCamera` on another entity, re-sent every tick), sneak -> back inside; A drops the jar -> B returned at once; B quits while following and rejoins -> restored on join; `/jar exit` while following; A places the jar -> B returned inside the placed jar; A quits while carrying -> B returned; no sleeping stand-in is left behind (`expect_entities mannequin == 0`); the follower costs at most 4 host calls per tick (`jar selftest phases`) |
 | `jar_back` | plan 12, one bot, `# config: jar.last-holder-minutes=0.05`: `/jar back` before any jar is remembered; hold a jar -> the promotion log line after ~3 s (not before); the menu (name, three lore lines, a never-held jar is not listed); every click is cancelled (Ctrl-Q from the bottom inventory keeps the stack); recall of a placed jar (glass gone, item given, `Retrieved a world jar...`, menu refreshed with `Loose as an item`); recall again from the inventory state (`/clear` finds exactly one, epoch 2); Esc, then normal inventory clicks; a stale copy given with `/give` (custom data without the epoch) is deleted by the carrier scan; the console `jar selftest` with a player online (`recall_container_strip`) |
 | `jar_back_pages` | plan 12, one bot, `# file: jars.json=...` with 100 pre-seeded carried jars "Jar 001".."Jar 100": three pages, previous/next arrows and the `Page n of 3` indicator, clicks on the indicator / empty slots / the inventory do nothing, navigation back and forth, recall of a jar whose location is unknown (epoch 1, then 2: the item is replaced in place), `Your inventory is full.` for another jar with 2240 stones in the inventory while the held jar can still be recalled |
@@ -237,6 +237,28 @@ get a jar id (`cmd jar admin info` then `capture_chat jar_id "Id: "`).
 New selftest hooks used by scenarios: `jar selftest phases` (now also `counters: ticks=… packets/tick=… host_calls/tick=…`),
 `restore_giveup`, `styled_item`. The bot's item description now ends with `name_color=` / `lore_color=` when a style
 color is present.
+
+### Plan 14 scenarios (voice, Distant Horizons, containment loops)
+
+Headers: `# plugins: voiceplugin` builds the PumpkinVoice fork (`$PV_FORK`, branch `feat/addon-api`) into `target/voice-plugin/`;
+`# plugins: dhplugin` builds the Distant Horizons support fork (`$DH_FORK`, branch `feat/dh-world-policy-api`, pnpm) into
+`target/dh-plugin/`; `# plugins: dhfixture` builds `tools/wiaj-bot/fixtures/dh-fixture` (a tiny plugin named
+`DistantHorizonsSupportPumpkin` that answers the documented messages, command `dhfixture reset` makes it forget its state)
+into `target/dh-fixture/`. When a toolchain is missing, or the server refuses the plugin because it was built for another
+iteration of the plugin API, the scenario is **SKIPPED, loudly** (a `SKIP` line, not a pass).
+
+| Scenario | Covers |
+|---|---|
+| `voice_routes` (+`.bot2`) | the real PumpkinVoice loaded: a jar placed with B inside → routes at the glass; carried → routes follow the carrier by player selector; dropped → no routes; placed again; each step compares the table we computed with PumpkinVoice's `get_state` (`remote: … MATCH`); the IPC lines in the server log |
+| `voice_spectator` (+`.bot2`) | follow-carrier and inspect: the spectator's player override carries the body (`speak_from`/`listen_at`, `spectator_exempt`), the zone of the body (inside for follow, outside for inspect), nothing taken from `session_jar` |
+| `voice_nested` | a nest of jars: hop-2 routes with compounded gain/muffle |
+| `containment_ring` | a ring of one (a jar carried by its own occupant): entry refused, every exit path leaves through the ring-safe fallback, no routes (loop cut), `containment_ring_safe` selftest |
+| `voice_absent` / `voice_disabled` | no PumpkinVoice / `voice.enabled=false`: `messages=probes` (at most one probe per 10 s), `builds=0`, no table |
+| `dh_policy` | the fixture: found, policy set (render distance 0), renewal reports 1, after `dhfixture reset` the next renewal reports 0 and the policy is set again |
+| `dh_real` | the real support plugin; **SKIPPED** while the server build cannot load it (plugin API iteration mismatch) |
+| `dh_disabled` | `distant-horizons.enabled=false`: no message at all |
+
+Selftest commands used: `jar selftest voice`, `jar selftest dh` (the `SELFTEST VOICE …` / `SELFTEST DH …` lines), `jar selftest containment_ring_safe`.
 
 ### Selftest commands for scenarios (cell materialization)
 

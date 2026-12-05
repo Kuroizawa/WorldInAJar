@@ -56,6 +56,8 @@ pub struct Sessions {
     /// it does not trigger a write (and its fsync) on its own — a walking player would otherwise
     /// rewrite the file once per second (Workflow R4).
     pose_dirty: bool,
+    /// Counts changes of who is in which jar (not poses): the voice routing polls it.
+    revision: crate::containment::Revision,
 }
 
 /// What the session poll does with the session of an online player who stands **outside** the
@@ -76,6 +78,12 @@ impl Sessions {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Counter of membership changes (a player entered, left or changed jar).
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.get()
     }
 
     /// Parses `sessions.json` (`{"version":1,"sessions":[...]}`).
@@ -242,6 +250,7 @@ impl Sessions {
 
         if jar_changed {
             self.dirty = true;
+            self.revision.bump();
         } else if pose_changed {
             self.pose_dirty = true;
         }
@@ -342,6 +351,7 @@ impl Sessions {
         self.offline.remove(&player);
         self.remove_from_jar_index(removed.jar, player);
         self.dirty = true;
+        self.revision.bump();
         Some(removed)
     }
 
@@ -360,6 +370,7 @@ impl Sessions {
         }
         if !removed.is_empty() {
             self.dirty = true;
+            self.revision.bump();
         }
         removed
     }

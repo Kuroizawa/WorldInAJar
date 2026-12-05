@@ -664,6 +664,7 @@ impl EventHandler<PlayerJoinEvent> for InteriorJoinHandler {
         event: pumpkin_plugin_api::events::EventData<PlayerJoinEvent>,
     ) -> pumpkin_plugin_api::events::EventData<PlayerJoinEvent> {
         crate::lore::refresh_player(&server, &event.player);
+        crate::voice::mark_dirty_soon();
         let player_id = state::player_id_from_uuid(event.player.get_id());
         // §A.9 step 2: a player with a spectator recovery skips the session restore; the
         // recovery brings them back (and decides whether they are inside a jar afterwards).
@@ -712,6 +713,7 @@ impl EventHandler<PlayerLeaveEvent> for InteriorLeaveHandler {
         server: Server,
         event: pumpkin_plugin_api::events::EventData<PlayerLeaveEvent>,
     ) -> pumpkin_plugin_api::events::EventData<PlayerLeaveEvent> {
+        crate::voice::mark_dirty_soon();
         let player_id = state::player_id_from_uuid(event.player.get_id());
         let interior_world = world::world_name();
         let current_world = crate::worlds::key_of(&event.player.get_world());
