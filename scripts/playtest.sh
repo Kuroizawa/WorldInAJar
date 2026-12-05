@@ -13,7 +13,7 @@ TARGET="$ROOT/target/play"
 
 server_pid() {
   local p
-  for p in $(pgrep -x pumpkin || true); do
+  for p in $(pgrep -x wiaj-playtest || true); do
     if [ "$(readlink -f "/proc/$p/cwd" 2>/dev/null)" = "$(readlink -f "$PLAY")" ]; then echo "$p"; return; fi
   done
 }
@@ -33,7 +33,7 @@ stop_server() {
 start_server() {
   cd "$PLAY"
   rm -f console && mkfifo console
-  ( setsid nohup sh -c 'while true; do cat console; done | ./pumpkin > server.log 2>&1' >/dev/null 2>&1 & )
+  ( setsid nohup sh -c 'while true; do cat console; done | ./wiaj-playtest > server.log 2>&1' >/dev/null 2>&1 & )
   for _ in $(seq 1 30); do
     if grep -q 'Server is now running' server.log 2>/dev/null; then return 0; fi
     sleep 1
@@ -58,6 +58,9 @@ case "${1:-pumpkin-port}" in
     wasm="$TARGET/wasm32-wasip2/release/world_in_a_jar.wasm"
     [ -f "$wasm" ] || { echo "build produced no wasm" >&2; exit 1; }
     stop_server
+    # The server binary runs under its own process name so that a stray `pkill pumpkin` from a
+    # test run cannot take the playtest server down.
+    cp -u "$PLAY/pumpkin" "$PLAY/wiaj-playtest"
     cp "$wasm" "$PLAY/plugins/world_in_a_jar.wasm"
     echo "deployed: $commit ($(git -C "$ROOT" log -1 --format=%s "$commit")) at $(date '+%F %T')" > "$PLAY/DEPLOYED"
     start_server

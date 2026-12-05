@@ -97,6 +97,10 @@ reviewer can diff behavior against the spec.
 - **R13 Always the release profile.** Every cargo invocation uses `--release` (`scripts/dev.sh`
   already does): tests, clippy, builds. Never build the debug profile and never run `cargo clean`.
 
+- **R14 Never kill processes by name.** `pkill`, `killall`, `pkill -f pumpkin` and the like are
+  forbidden: other servers (the owner's playtest server, other agents' test servers) run on this
+  machine. Stop only processes whose PID you started yourself (the scripts do this for you).
+
 ## 5. Testing
 There is no human at a Minecraft client during your task, but there **is** a headless bot client:
 - `scripts/bot-test.sh [scenario…]` builds the plugin from the working tree, starts a throwaway
