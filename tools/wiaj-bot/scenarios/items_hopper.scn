@@ -1,0 +1,35 @@
+# Plan 08 C1: a hopper touching the inside of the portal wall receives a stack through the real
+# insertion code (run by /jar selftest while the interior is loaded around the bot).
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+save_pos in
+cmd give {bot} minecraft:hopper
+wait 10t
+hotbar 0
+expect_held "hopper"
+# the layer touching the south (door) wall is local z = 30; place the hopper on the floor at x+1
+use_on $in:1,-1,0.5 up
+wait 10t
+mark
+cmd jar selftest
+expect_log "SELFTEST OK hopper_live"
+expect_log "SELFTEST OK drop_live"
+expect_log "took 3 of 3 cobblestone"
+expect_no_log "SELFTEST FAIL"
+echo "the hopper at the door wall took and gave back the test stack"

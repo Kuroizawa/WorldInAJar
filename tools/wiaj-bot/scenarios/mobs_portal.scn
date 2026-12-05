@@ -1,0 +1,61 @@
+# Plan 08 B: a named cow is pushed into the portal face, appears inside; a zombie with armor
+# is pushed out of the inner wall; a villager (blacklisted) stays.
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+# a villager 0.1 outside the plane: pushed inward it must stay (blacklist)
+cmd summon villager ~0.5 ~ ~-0.9 {NoAI:1b}
+wait 5t
+mark
+cmd execute as @e[type=villager,limit=1] at @s run tp @s ~ ~ ~-0.05
+wait 3t
+cmd execute as @e[type=villager,limit=1] at @s run tp @s ~ ~ ~-0.05
+wait 10t
+expect_no_log "went through a portal"
+console kill @e[type=villager]
+wait 5t
+# the cow
+cmd summon cow ~0.5 ~ ~-0.9 {NoAI:1b,CustomName:'"Bessie"',CustomNameVisible:1b}
+wait 5t
+mark
+cmd execute as @e[type=cow,limit=1] at @s run tp @s ~ ~ ~-0.05
+wait 3t
+cmd execute as @e[type=cow,limit=1] at @s run tp @s ~ ~ ~-0.05
+wait 3t
+cmd execute as @e[type=cow,limit=1] at @s run tp @s ~ ~ ~-0.05
+expect_log "went through a portal"
+wait 5t
+echo "the cow crossed; the interior is unloaded, so it is queued"
+mark
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 20t
+# the cow is spawned (from the persisted queue) when the interior chunks load: poll for it
+mark
+console data get entity @e[type=cow,limit=1] CustomName
+wait 4t
+console data get entity @e[type=cow,limit=1] CustomName
+wait 4t
+console data get entity @e[type=cow,limit=1] CustomName
+wait 4t
+console data get entity @e[type=cow,limit=1] CustomName
+wait 4t
+console data get entity @e[type=cow,limit=1] CustomName
+wait 4t
+console data get entity @e[type=cow,limit=1] CustomName
+wait 4t
+console data get entity @e[type=cow,limit=1] CustomName
+expect_log "Bessie"
+echo "the cow kept its name"

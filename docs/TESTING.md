@@ -739,3 +739,234 @@ Each step needs `isolation.teleports: true`.
      `anchor_fallback`, `guard_in_flight_marker`, `walkthrough_idle`, `pending_op_discard`,
      `pending_op_recovery` and `SELFTEST DONE ok=<N> fail=0`.
 
+
+---
+
+## Plan 08 — Items and mobs through portals, hopper delivery, sending a slot into a carried jar
+
+### Deliberate Deviations from Java (Plan 08)
+
+- **Item entities are only moved while the plugin is certain what they hold.** Pumpkin cannot read
+  the stack of an item entity (UPSTREAM I2), so the plugin remembers the stack it saw being
+  created and moves the item only while nothing could have changed it. An item the plugin did not
+  see being created simply **does not transfer** (it stays an ordinary item). A missed transfer is
+  expected behaviour; a duplicated or lost item is a bug.
+  - **Tracked** (can transfer): items thrown with the drop key `Q` (also `Ctrl+Q`) within about
+    12 blocks of a portal, and items the plugin itself dropped within 8 blocks of a portal (a
+    picked-up jar, items it delivered through a portal).
+  - **Not tracked** (never transfer): items dropped by clicking outside an inventory screen or by
+    the drop key over a slot in a screen, mob and block drops, items from dispensers, hoppers,
+    water or other plugins, anything that existed before a server restart (the table is memory
+    only), and any stack of more than 10 items that was split into several entities.
+  - **Untracked the moment certainty is lost**: any pickup of that item type near a player (or by
+    a mob anywhere), any merge with another stack, a hopper below it or a hopper minecart within
+    3 blocks, 600 ticks of age, a world change, or the entity not being found.
+- **The cursor cannot be written**, so Java's "click a carried jar with an item on the cursor"
+  becomes **hover the carried jar in your own inventory and press a hotbar key `1`–`9` or `F`**
+  (see test 10). There is no lore hint (parity).
+- **Mobs are copied, not moved** (the host cannot move a non-player entity to another world). The
+  copy keeps: type, custom name (plain text) and visibility, health / max health / absorption,
+  age (baby or adult), all eight equipment slots with their exact stacks, fire ticks, velocity,
+  yaw / pitch, the silent / glowing / gravity / invulnerable / invisible flags, AI on/off, and the
+  type-specific data of sheep (colour, sheared), wolves and cats (tamed, owner, sitting, collar
+  colour, anger), villagers (profession, level, xp), creepers (powered, fuse, ignited, radius),
+  slimes (size), endermen (carried block, screaming, staring), iron golems (player-made), foxes
+  (sitting, sleeping, crouching), ageable animals (baby, age, love ticks), zombies (baby, door
+  breaking) and shulkers (face, peek, colour).
+  **Lost on the way**: the UUID, villager trades and villager biome type, wolf / cat / frog /
+  axolotl variants, active potion effects, memories and targets, leashes, the chest / saddle
+  inventories of horses and llamas, name styling (colours), data other plugins stored on the mob,
+  and passengers (a mob that is riding or carrying something never transfers).
+- **Never transferred**: players (plan 07), non-living entities (arrows, boats, minecarts, XP orbs,
+  displays), and every type on `transfer.mob-blacklist` (default: villager, wandering trader, ender
+  dragon, wither). `transfer.mobs = false` switches mob transfers (and relocation) off.
+- **A mob entering a jar nobody is in** (interior chunks unloaded) is persisted and appears the
+  next time somebody is close enough to load that chunk (`deferred.json`, `SpawnEntity`).
+- **Combine / detach** re-creates the mobs standing in the abandoned cell at the matching position
+  of the new cell (as it does for occupants). Only a cell somebody is standing in can be seen:
+  **mobs in an unloaded old cell stay behind in the abandoned cell**, and so do blacklisted types
+  and mobs with passengers. Non-mob entities (items on the floor, minecarts) are not moved.
+- **Hoppers** touching the inside of the portal wall receive thrown items first (any orientation,
+  any hopper in the wall plane, as in Java). A wall hopper in an **unloaded** chunk is skipped.
+- Item entities polled near a portal are looked up through the nearest player (within 24 blocks):
+  an item with nobody close enough is not polled (no player means unloaded or frozen chunks anyway).
+
+### Prerequisites
+
+- Server with the plugin; one or two players; a flat area; a placed jar **with a portal side**
+  (the portal faces you when you place it). Operator for `/give`, `/summon`, `/gamemode`.
+- Useful: a hopper inside the jar touching the inner wall of the portal side (test 2), a cow and a
+  zombie (`/summon`), a name tag, armor, a villager.
+- Set the log level to `debug` to see `player drop ... pending resolution`, `tracking item entity`,
+  `item entity N entered jar ...`, `pickup of ... untracked ...`, `mob ... went through a portal`
+  and `slot N ... sent into carried jar ...` lines.
+
+### 1. Throw a stack at the portal
+
+1. Take a stack of 20 renamed items (rename cobblestone on an anvil; name and lore are what you
+   check) and, separately, one **enchanted, renamed sword**. Stand 4 blocks from the portal face
+   and throw the stack with `Ctrl+Q` straight at the face; then throw the sword with `Q`.
+   - Expected: the item flies into the glass face and **appears inside the jar**, 1–2 blocks in
+     front of the inner wall, at the same height as the door tile (+1.4), still moving inward.
+     Name, enchantments, lore and count are exactly the same. Nothing remains outside.
+2. Throw **one** item with `Q` the same way. Expected: the same.
+3. Check the server log (debug): `player drop of ...`, `tracking item entity ...`,
+   `item entity ... entered jar ...`.
+
+### 2. A hopper behind the door
+
+1. Inside the jar, place a **hopper** against the inner wall right behind the portal door (the
+   layer touching the wall; any facing) with a chest below it. Leave the jar.
+2. Throw a stack of 16 cobblestone at the portal.
+   - Expected: the hopper receives it first (it holds up to 5 stacks). Throw a stack larger than
+     what the hopper can still take: the **rest** appears inside the jar in front of the wall.
+3. Fill all 5 hopper slots with a different item and throw again: the whole stack appears inside.
+4. Throw an item that **stacks onto** an existing hopper stack (same item, same name): it merges
+   up to the stack limit and the remainder is dropped inside.
+
+### 3. Throw from inside out
+
+1. Enter the jar, stand 4 blocks from the inner door wall, throw a stack with `Ctrl+Q` into the wall.
+   - Expected: it appears **outside in front of the portal face** (about 0.5 blocks above the
+     door block's floor), moving away from the jar, identical in every way.
+2. Repeat with the jar **carried** by a friend (see test 9).
+
+### 4. A jar thrown into a jar
+
+1. With two jars A (placed, with a portal) and B (in your hand, any jar), throw B at A's portal.
+   - Expected: B arrives inside A as an item; picking it up gives the same jar (same name/lore).
+2. Refusal: in creative mode pick-block A's glass to get a second item of A (same jar id) and
+   throw it at A's own portal.
+   - Expected: it does **not** enter A (a jar never goes into itself); it bounces off the glass.
+3. Put A (as an item) inside B's interior, then throw **B's item** at A's portal while A is inside B:
+   it does **not** enter (B would end up inside a jar that is inside B).
+
+### 5. Items that must NOT transfer (expected)
+
+1. Put a hopper on the floor in front of the portal (below the item path), throw an item so it
+   comes to rest on it: **it does not transfer** (hopper below).
+2. Let an item lie next to the hopper (dropped), pick up a stack of the **same** item while the
+   other still flies: the flying one is untracked as soon as you pick the other up.
+3. Drop an item in a chest-less place, wait 40 seconds, then push it into the portal with water:
+   not tracked after 600 ticks (30 s) — expected not to transfer.
+4. **Restart the server**, then walk a dropped item into the portal: not tracked.
+5. Drop with the cursor (click outside an inventory screen) and throw it into the portal:
+   not tracked, does not transfer (documented limit).
+
+### 6. Two stacks of the same item thrown together
+
+1. Throw two stacks of the same item, with the **same name**, at the same moment so they overlap
+   and try to merge (very close to each other at the portal).
+   - Expected: either both transfer separately (they did not merge) **or** neither transfers (they
+     merged: the plugin gave up). The total number of items inside + outside must equal what you
+     threw. **Never** more, never fewer.
+
+### 7. Lead a cow / zombie through
+
+1. `/summon cow` next to the portal, lead it with a lead (or let it be pushed / use a lure) into
+   the portal face.
+   - Expected: the cow **appears inside** in front of the inner wall; the original is gone. Debug
+     log: `mob minecraft:cow went through a portal`. A named cow keeps its name tag; a baby stays a
+     baby; a hurt cow keeps its health.
+2. Inside, walk the cow into the door wall: it appears **outside** in front of the portal face.
+3. Repeat with a **zombie** (use `/gamemode creative` so it does not attack; or a husk in daylight
+   wearing a helmet).
+4. A mob does not ping-pong: after crossing it stays on the other side for at least 5 ticks.
+
+### 8. Armor, name tag, enchantments, colour
+
+1. `/summon zombie ~ ~ ~ {CustomName:'"Bob"',CustomNameVisible:1b}` (or use a name tag), give it a
+   diamond helmet and a **named, enchanted** sword in the main hand (dispenser or `/item replace
+   entity @e[type=zombie,limit=1] armor.head with minecraft:diamond_helmet`).
+2. Push it through the portal (creative-mode lure / lead / boat-less push).
+   - Expected: on the other side the same name, helmet, sword **with its name and enchantments**,
+     health, baby/adult state. Sheep keep their colour and sheared state; wolves their owner and
+     collar colour.
+
+### 9. Blacklisted and unsupported
+
+1. Lead a **villager** to the portal.
+   - Expected: it does **not** transfer (default blacklist) and just stands there.
+2. Remove `minecraft:villager` from `transfer.mob-blacklist` in `config.toml`, `/jar reload`, lead
+   it again: it transfers but loses its trades (documented).
+3. A mob that is **riding** (e.g. a skeleton in a boat) or **carrying a passenger**: never transfers.
+4. `transfer.mobs = false` + `/jar reload`: nothing transfers.
+5. A mob walking into a portal of a jar **nobody is inside**: it disappears and appears inside when
+   you next enter the jar (queued in `deferred.json`).
+
+### 10. Press 1–9 / F over a carried jar (slot → jar)
+
+1. Carry a jar **with a portal** in your inventory and a stack of 10 named cobblestone in hotbar
+   slot 3. Open your inventory (`E`), hover the jar and press the **`3` key**.
+   - Expected: nothing swaps; hotbar slot 3 becomes empty and the stack is inside the jar (enter it
+     and look in front of the inner door wall: the stack is lying there / in a wall hopper).
+2. Put a stack in the **off hand**, hover the jar, press **`F`**: the off-hand stack goes in.
+3. Press a number key whose hotbar slot is **empty**: vanilla behaviour (the jar swaps there).
+4. Press the key of the slot the jar itself is in: vanilla behaviour (no insertion).
+5. With a **hopper** behind the door that is full: the stack is dropped inside instead. With the jar
+   **placed** (not carried): the click is not touched.
+6. Hover jar A and press the key of the slot holding jar A's **own item** or a jar that contains A:
+   vanilla swap, nothing inserted (jar-in-itself rule).
+7. Try the same while the jar is being combined (right after combining): you get
+   `That jar world is not ready yet. Please wait.` and nothing happens.
+
+### 11. An item leaving a carried jar lands in the carrier's inventory
+
+1. Carry a jar with a portal, enter it (through a placed jar? Use `/jar admin enter <jar>`), throw
+   an item at the **door wall** from inside.
+   - Expected: it appears in the **carrier's inventory** (the player holding the jar), not on the
+     ground. A full inventory: the rest drops at the carrier's feet.
+2. Let the carrier put the jar into a **chest** and repeat: the item goes into the chest (first
+   free slots); a full chest drops it on top of the chest.
+3. Drop the jar on the ground and repeat: the item drops at the jar item's position.
+
+### 12. Combine / detach moves the mobs
+
+1. Put a cow inside jar A, stay inside, and combine A with another jar (plan 05/06 test).
+   - Expected: you are relocated into the new cell, and the cow stands at the matching position
+     there shortly afterwards (or appears when you walk to that part).
+2. A villager inside stays in the abandoned cell (blacklisted).
+
+### 13. Cost
+
+- With nothing tracked and no player near a portal the plugin's tick does not call the host for
+  items or mobs: check `/jar selftest` lines `item_tracking_idle` and `mob_scan_idle`.
+- Throwing an item makes one `get_nearby_entities` call per tick while it is tracked near a portal.
+
+### Selftest lines added by this plan
+
+`item_tracking_idle`, `mob_scan_idle`, `entity_blob_roundtrip`, `hopper_merge_plan`,
+`slot_gesture_helpers` (console: `jar selftest`). They need no player.
+
+Two more run **only when the situation exists** and are otherwise logged as `SELFTEST SKIP`:
+`hopper_live` (a player is inside a jar that has a hopper touching the inside of its door wall:
+a test stack goes through the real hopper insertion and is taken out again) and `drop_live` (a
+player is inside the interior world: a stack is delivered next to them and must become exactly
+one tracked item entity at the requested position and velocity). To run them: enter a jar, place
+a hopper on the floor against the door wall (one block beside the arrival point), and type
+`/jar selftest` as an operator; read the `SELFTEST OK hopper_live` / `drop_live` lines in the log.
+
+### Debug log lines (set the log level to `debug`)
+
+`player drop of N x item near a portal: pending resolution`, `player drop of ...: no portal door
+within 12 blocks` (and the other reasons a drop is not tracked), `tracking item entity N`,
+`pickup of item by entity N: untracked [...]`, `item merge A + B: untracked [...]`, `hopper
+pickup of item entity N: untracked`, `item entity N entered jar J: hoppers took X of Y, Z dropped
+inside`, `item entity N left jar J` / `left carried jar J`, `mob N approaches a door: from ... to
+... velocity ... size ...`, `mob minecraft:cow went through a portal to <world> <pos>`,
+`swap click on jar J: ...` (why a number-key click was left to vanilla), `slot N of <player>
+sent into carried jar J`, and a `WARN` `could not drop a transferred stack at ... queued for
+later` whenever the destination chunk was not loaded and the stack went to `deferred.json`.
+That warning is **normal** for the first throw into a jar nobody is in.
+
+### Observed with the headless bot (`scripts/bot-test.sh`)
+
+These flows were run end to end against the nightly server (scenarios kept outside the
+repository): a stack of 20 (and a renamed stack with `max_stack_size` 16) thrown into the portal
+arrives inside exactly once and, thrown back, outside exactly once; a named, coloured, sheared
+sheep wearing a diamond helmet keeps all of it through the portal; a villager stays; a named
+cow arrives and does not bounce back; `1`–`9` / `F` over a carried jar send the stack into the
+jar (and an empty source slot is left to vanilla); an item thrown at the inner wall of a carried
+jar lands in the carrier's inventory; a hopper at the door wall accepts the stack.
+Not reachable with one bot: a throw that meets a **loaded** destination chunk on the first try
+(the interior is unloaded while nobody is inside), which is why `drop_live` exists.

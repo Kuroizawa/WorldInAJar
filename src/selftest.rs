@@ -26,7 +26,7 @@ use crate::interior::{content, palette, scanner};
 use crate::permissions::{self, perm};
 use crate::text::{self, msg};
 use crate::tick::{self, Budget, Job};
-use crate::{combine, deferred, doomed, hooks, interior, items, recipes, selftest_transfer, state, storage};
+use crate::{combine, deferred, doomed, hooks, interior, items, recipes, selftest_entities, selftest_transfer, state, storage};
 
 const STEP_TICK_ADVANCES: u32 = 1;
 const STEP_WAIT_ASYNC: u32 = 2;
@@ -343,6 +343,47 @@ pub fn run(server: &Server) {
         "pending_op_discard",
         selftest_transfer::check_pending_op_discard(server),
     );
+    // Plan 08 checks.
+    record_check(
+        &mut ok,
+        &mut fail,
+        "item_tracking_idle",
+        selftest_entities::check_item_tracking_idle(server),
+    );
+    record_check(
+        &mut ok,
+        &mut fail,
+        "mob_scan_idle",
+        selftest_entities::check_mob_scan_idle(server),
+    );
+    record_check(
+        &mut ok,
+        &mut fail,
+        "entity_blob_roundtrip",
+        selftest_entities::check_entity_blob_roundtrip(server),
+    );
+    record_check(
+        &mut ok,
+        &mut fail,
+        "hopper_merge_plan",
+        selftest_entities::check_hopper_merge_plan(),
+    );
+    record_check(
+        &mut ok,
+        &mut fail,
+        "slot_gesture_helpers",
+        selftest_entities::check_slot_gesture_helpers(),
+    );
+    match selftest_entities::check_drop_live(server) {
+        Ok(true) => record_check(&mut ok, &mut fail, "drop_live", Ok(())),
+        Ok(false) => info!("SELFTEST SKIP drop_live (needs a player inside the interior world)"),
+        Err(reason) => record_check(&mut ok, &mut fail, "drop_live", Err(reason)),
+    }
+    match selftest_entities::check_hopper_live(server) {
+        Ok(true) => record_check(&mut ok, &mut fail, "hopper_live", Ok(())),
+        Ok(false) => info!("SELFTEST SKIP hopper_live (needs a player inside a jar with a hopper at its door wall)"),
+        Err(reason) => record_check(&mut ok, &mut fail, "hopper_live", Err(reason)),
+    }
     let (recovery_op, recovery_done) = match selftest_transfer::start_pending_op_recovery(server) {
         Ok(op_id) => (Some(op_id), false),
         Err(reason) => {

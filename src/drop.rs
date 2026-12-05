@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use pumpkin_plugin_api::block_entity::{BlockEntityType, ContainerBlockEntity};
 use pumpkin_plugin_api::world::{BlockFlags, BlockPos};
-use pumpkin_plugin_api::{EntityType, ItemStack, Player, Server, World};
+use pumpkin_plugin_api::{Entity, EntityType, ItemStack, Player, Server, World};
 use tracing::{debug, error, warn};
 use wiaj_core::deferred::Action;
 
@@ -46,6 +46,29 @@ pub enum DropResult {
     /// Dropping failed (world missing, no loaded free block, container unavailable, ...). The
     /// stack was **not** consumed: the caller falls back to inventory/deferred.
     Failed(String),
+}
+
+/// Everything [`drop_stack_ex`] learned about a drop (Plan 08 A4).
+pub struct DropOutcome {
+    /// Whether the stack became item entities.
+    pub result: DropResult,
+    /// The new item entities (`natural = false` only; relocated to the exact drop position with
+    /// the requested velocity). The scatter splits stacks of more than 10 items into several
+    /// entities of unknown counts.
+    pub entities: Vec<Entity>,
+    /// A full-fidelity copy of the dropped stack taken from the barrel before the scatter
+    /// (`ItemStack` cannot be cloned). Only meaningful when exactly one entity exists.
+    pub copy: Option<ItemStack>,
+}
+
+impl DropOutcome {
+    fn failed(reason: String) -> Self {
+        Self {
+            result: DropResult::Failed(reason),
+            entities: Vec::new(),
+            copy: None,
+        }
+    }
 }
 
 /// Returns whether any temporary drop barrel is currently in flight (no host call).
@@ -74,18 +97,38 @@ pub fn drop_stack(
     make: impl FnOnce() -> ItemStack,
     natural: bool,
 ) -> DropResult {
+    let outcome = drop_stack_ex(server, world_name, pos, make, natural, None);
+    if matches!(outcome.result, DropResult::Dropped) && !natural {
+        // Plan 08 A1b: a stack the plugin dropped near a portal is known for certain.
+        crate::transfer::items::note_plugin_drop(world_name, pos, &outcome.entities, outcome.copy);
+    }
+    outcome.result
+}
+
+/// [`drop_stack`] that also reports the new entities and a copy of the stack (Plan 08 A4).
+///
+/// With `natural = false` every new item entity is moved to exactly `pos` and gets `velocity`
+/// (zero when `None`).
+pub fn drop_stack_ex(
+    server: &Server,
+    world_name: &str,
+    pos: [f64; 3],
+    make: impl FnOnce() -> ItemStack,
+    natural: bool,
+    velocity: Option<[f64; 3]>,
+) -> DropOutcome {
     let started = Instant::now();
     let Some(block) = floor_block(pos) else {
-        return DropResult::Failed(format!("non-finite or out-of-range drop position {pos:?}"));
+        return DropOutcome::failed(format!("non-finite or out-of-range drop position {pos:?}"));
     };
     let Some(world) = server.get_world_by_name(world_name) else {
-        return DropResult::Failed(format!("world '{world_name}' is not loaded"));
+        return DropOutcome::failed(format!("world '{world_name}' is not loaded"));
     };
     let Some(barrel) = barrel_state_id() else {
-        return DropResult::Failed("minecraft:barrel could not be resolved".to_owned());
+        return DropOutcome::failed("minecraft:barrel could not be resolved".to_owned());
     };
     let Some((target, original)) = pick_block(&world, world_name, block) else {
-        return DropResult::Failed(format!(
+        return DropOutcome::failed(format!(
             "no loaded free air block at or next to {block:?} in '{world_name}'"
         ));
     };
@@ -102,22 +145,28 @@ pub fn drop_stack(
         d.in_flight.remove(&(world_name.to_owned(), target_arr));
     });
 
-    let dropped_jar = match result {
-        Ok(jar) => jar,
-        Err(reason) => return DropResult::Failed(reason),
+    let (dropped_jar, copy) = match result {
+        Ok(ok) => ok,
+        Err(reason) => return DropOutcome::failed(reason),
     };
     if let Some(jar) = dropped_jar {
         // The scattered item entity's uuid is unknown; its position is the drop point.
         carrier::note_item_entity(jar, world_name, pos, None);
     }
-    if !natural {
-        relocate_new_items(&world, target, pos, &before);
-    }
+    let entities = if natural {
+        Vec::new()
+    } else {
+        relocate_new_items(&world, target, pos, &before, velocity.unwrap_or([0.0; 3]))
+    };
     debug!(
         "drop_stack ok at {world_name} {pos:?} (block {target_arr:?}, natural={natural}) in {:?}",
         started.elapsed()
     );
-    DropResult::Dropped
+    DropOutcome {
+        result: DropResult::Dropped,
+        entities,
+        copy,
+    }
 }
 
 /// Attempts `drop_stack`; if it fails, falls back to [`give_or_defer`] so no item is ever lost
@@ -162,14 +211,15 @@ pub fn give_or_defer(
 }
 
 /// Places the barrel, moves the stack in, replaces the barrel by its original state (which
-/// scatters the stack) and verifies that no barrel is left behind.
+/// scatters the stack) and verifies that no barrel is left behind. Returns the dropped jar id (if
+/// the stack is a jar) and a copy of the stack taken from the barrel before the scatter.
 fn scatter_through_barrel(
     world: &World,
     target: BlockPos,
     original: u16,
     barrel: u16,
     make: impl FnOnce() -> ItemStack,
-) -> Result<Option<wiaj_core::ids::JarId>, String> {
+) -> Result<(Option<wiaj_core::ids::JarId>, Option<ItemStack>), String> {
     // Step 1: the block entity is created by the placed callback, so no SKIP_BLOCK_ADDED_CALLBACK.
     world.set_block_state(target, barrel, BlockFlags::empty());
     if world.get_block_state_id(target) != barrel {
@@ -188,7 +238,10 @@ fn scatter_through_barrel(
     // Plan 07 C1: remember which jar (if any) is being dropped, before the stack is consumed.
     let dropped_jar = items::jar_id(&stack);
     container.set_stack(0, Some(stack));
-    if container.get_stack(0).is_none() {
+    // `get_stack` returns a full-fidelity copy: it doubles as the "did the host keep it" probe
+    // and as the tracking handle of Plan 08 (the stack itself is moved into the barrel).
+    let kept = container.get_stack(0);
+    if kept.is_none() {
         // The host did not keep the stack; nothing to scatter. The caller rebuilds the item.
         remove_empty_barrel(world, target, original, barrel);
         return Err("barrel inventory rejected the stack".to_owned());
@@ -214,7 +267,7 @@ fn scatter_through_barrel(
         container.clear();
         return Err("barrel inventory was not scattered".to_owned());
     }
-    Ok(dropped_jar)
+    Ok((dropped_jar, kept))
 }
 
 /// Restores `original` over an **empty** barrel with the skip-callback flag (nothing may scatter)
@@ -300,12 +353,19 @@ fn item_entity_ids(world: &World) -> Vec<u32> {
         .collect()
 }
 
-/// Moves the item entities that appeared near `target` since `before` to the exact `pos`, with
-/// zero velocity (`natural = false` only).
-fn relocate_new_items(world: &World, target: BlockPos, pos: [f64; 3], before: &[u32]) {
+/// Moves the item entities that appeared near `target` since `before` to the exact `pos` with
+/// `velocity` (`natural = false` only) and returns them.
+fn relocate_new_items(
+    world: &World,
+    target: BlockPos,
+    pos: [f64; 3],
+    before: &[u32],
+    velocity: [f64; 3],
+) -> Vec<Entity> {
     let cx = f64::from(target.x) + 0.5;
     let cy = f64::from(target.y) + 0.5;
     let cz = f64::from(target.z) + 0.5;
+    let mut moved = Vec::new();
     for entity in world.get_entities() {
         if !matches!(entity.get_type(), EntityType::Item) || before.contains(&entity.get_id()) {
             continue;
@@ -318,8 +378,10 @@ fn relocate_new_items(world: &World, target: BlockPos, pos: [f64; 3], before: &[
             continue;
         }
         entity.teleport((pos[0], pos[1], pos[2]), entity.get_world());
-        entity.set_velocity((0.0, 0.0, 0.0));
+        entity.set_velocity((velocity[0], velocity[1], velocity[2]));
+        moved.push(entity);
     }
+    moved
 }
 
 /// Floors a finite world position to block coordinates, or `None` when out of `i32` range.

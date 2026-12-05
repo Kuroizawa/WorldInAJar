@@ -320,7 +320,7 @@ fn relocate_occupants(server: &Server, op: &PendingOp) {
     .flatten();
 
     for old in &op.old_cells {
-        entities::relocate_cell(old.old_cell, &old.targets);
+        entities::relocate_cell(server, old);
         let rows: Vec<(PlayerId, Session)> = state::with_sessions(|s| {
             s.iter()
                 .filter(|(_, sess)| sess.jar == old.old_jar)

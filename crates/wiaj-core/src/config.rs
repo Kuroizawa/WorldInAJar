@@ -42,6 +42,15 @@ teleports = true
 # rules apply everywhere.
 respawns = true
 
+# Entities walking or flying through a jar's portal (players always go through).
+[transfer]
+# Re-create non-player mobs on the other side of a portal. The host cannot move a mob between
+# worlds, so the mob is copied (name, health, equipment, age, colour, owner, ...) and the
+# original removed. Lost on the way: villager trades, wolf/cat variants, potion effects, UUID.
+mobs = true
+# Mobs that never go through a portal because their important state cannot be copied.
+mob-blacklist = ["minecraft:villager", "minecraft:wandering_trader", "minecraft:ender_dragon", "minecraft:wither"]
+
 [interior]
 world = "world_in_a_jar"
 base-y = 64
@@ -141,6 +150,8 @@ pub struct Config {
     pub jar: JarConfig,
     /// `[isolation]` section.
     pub isolation: IsolationConfig,
+    /// `[transfer]` section (port-only: Pumpkin cannot move mobs between worlds).
+    pub transfer: TransferConfig,
     /// `[interior]` section.
     pub interior: InteriorConfig,
     /// `[preview]` section.
@@ -188,6 +199,29 @@ impl Default for IsolationConfig {
         Self {
             teleports: true,
             respawns: true,
+        }
+    }
+}
+
+/// `[transfer]` configuration section (Plan 08 B2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferConfig {
+    /// Re-create non-player mobs through portals (`transfer.mobs`, default `true`).
+    pub mobs: bool,
+    /// Entity types that never transfer (`transfer.mob-blacklist`).
+    pub mob_blacklist: Vec<String>,
+}
+
+impl Default for TransferConfig {
+    fn default() -> Self {
+        Self {
+            mobs: true,
+            mob_blacklist: vec![
+                "minecraft:villager".to_owned(),
+                "minecraft:wandering_trader".to_owned(),
+                "minecraft:ender_dragon".to_owned(),
+                "minecraft:wither".to_owned(),
+            ],
         }
     }
 }
@@ -422,6 +456,11 @@ impl Config {
                 "isolation" => {
                     if let Some(tbl) = expect_table(val, "isolation", &mut warnings) {
                         parse_isolation(tbl, &mut cfg.isolation, &mut warnings);
+                    }
+                }
+                "transfer" => {
+                    if let Some(tbl) = expect_table(val, "transfer", &mut warnings) {
+                        parse_transfer(tbl, &mut cfg.transfer, &mut warnings);
                     }
                 }
                 "interior" => {
@@ -878,6 +917,35 @@ fn parse_preview_markers(tbl: &Table, out: &mut MarkerPreviewConfig, warnings: &
     }
 }
 
+fn parse_transfer(tbl: &Table, out: &mut TransferConfig, warnings: &mut Vec<String>) {
+    let def = TransferConfig::default();
+    for (k, v) in tbl {
+        match k.as_str() {
+            "mobs" => out.mobs = parse_bool(v, "transfer.mobs", def.mobs, warnings),
+            "mob-blacklist" => match v.as_array() {
+                Some(items) => {
+                    let mut list = Vec::new();
+                    for item in items {
+                        match item.as_str() {
+                            Some(s) if !s.trim().is_empty() => list.push(s.trim().to_owned()),
+                            _ => warnings.push(
+                                "Config key 'transfer.mob-blacklist' entries must be non-empty strings; ignoring entry."
+                                    .to_owned(),
+                            ),
+                        }
+                    }
+                    out.mob_blacklist = list;
+                }
+                None => warnings.push(
+                    "Config key 'transfer.mob-blacklist' expected an array of strings; using the default list."
+                        .to_owned(),
+                ),
+            },
+            other => warnings.push(format!("Unknown config key 'transfer.{other}'; ignoring.")),
+        }
+    }
+}
+
 fn parse_performance(tbl: &Table, out: &mut PerformanceConfig, warnings: &mut Vec<String>) {
     let def = PerformanceConfig::default();
     for (k, v) in tbl {
@@ -1017,6 +1085,57 @@ heads = "yes"
             Config::from_toml("[jar\nscale = 32"),
             Err(CoreError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn transfer_section_defaults_and_overrides() {
+        let cfg = Config::default();
+        assert!(cfg.transfer.mobs);
+        assert_eq!(
+            cfg.transfer.mob_blacklist,
+            vec![
+                "minecraft:villager",
+                "minecraft:wandering_trader",
+                "minecraft:ender_dragon",
+                "minecraft:wither"
+            ]
+        );
+        let (cfg, warnings) = Config::from_toml(
+            r#"
+[transfer]
+mobs = false
+mob-blacklist = ["minecraft:creeper", "  pig  "]
+"#,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!cfg.transfer.mobs);
+        assert_eq!(cfg.transfer.mob_blacklist, vec!["minecraft:creeper", "pig"]);
+        // an empty array really empties the list
+        let (cfg, _) = Config::from_toml("[transfer]\nmob-blacklist = []\n").unwrap();
+        assert!(cfg.transfer.mob_blacklist.is_empty());
+    }
+
+    #[test]
+    fn transfer_section_bad_values_warn_and_fall_back() {
+        let (cfg, warnings) = Config::from_toml(
+            r#"
+[transfer]
+mobs = "yes"
+mob-blacklist = "villager"
+extra = 1
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.transfer, TransferConfig::default());
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        let (cfg, warnings) = Config::from_toml("[transfer]\nmob-blacklist = [\"pig\", 5, \"\"]\n").unwrap();
+        assert_eq!(cfg.transfer.mob_blacklist, vec!["pig"]);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        // a non-table section is rejected like the others
+        let (cfg, warnings) = Config::from_toml("transfer = 5").unwrap();
+        assert_eq!(cfg.transfer, TransferConfig::default());
+        assert_eq!(warnings.len(), 1);
     }
 
     #[test]

@@ -29,7 +29,7 @@ use crate::state::PlayerSnapshot;
 use crate::transfer::players;
 use crate::{carrier, combine, hooks, state, storage};
 
-const SCALE: i32 = 16;
+pub(crate) const SCALE: i32 = 16;
 /// Reserved negative cells (never allocated to real jars).
 const CELL_OLD_TARGET: i32 = -30;
 const CELL_OLD_SOURCE: i32 = -31;
@@ -47,7 +47,7 @@ const PLAYER_WALK: u128 = 0x5e1f_7e57_0000_0000_0000_0000_0000_0043;
 const OP_RECOVERY: u64 = 9_000_077;
 const OP_DISCARD: u64 = 9_000_078;
 
-fn record(id: JarId, cell: i32, door: Option<Face>, assembly: &JarAssembly, placed: bool, world: &str) -> Result<JarRecord, String> {
+pub(crate) fn record(id: JarId, cell: i32, door: Option<Face>, assembly: &JarAssembly, placed: bool, world: &str) -> Result<JarRecord, String> {
     JarRecord::new(
         id,
         None,
@@ -279,7 +279,7 @@ pub fn check_guard_in_flight_marker() -> Result<(), String> {
     result
 }
 
-fn snapshot(id: PlayerId, world: &str, pos: [f64; 3]) -> PlayerSnapshot {
+pub(crate) fn snapshot(id: PlayerId, world: &str, pos: [f64; 3]) -> PlayerSnapshot {
     PlayerSnapshot {
         id,
         name: "selftest".to_owned(),

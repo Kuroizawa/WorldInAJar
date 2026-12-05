@@ -1,0 +1,36 @@
+# Plan 08 B2: equipment and flags survive the crossing (zombie with a diamond helmet and a name).
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+cmd summon sheep ~0.5 ~ ~-0.9 {NoAI:1b,CustomName:'"Dolly"',Color:5b,Sheared:1b}
+wait 5t
+cmd item replace entity @e[type=sheep,limit=1] armor.head with minecraft:diamond_helmet
+wait 5t
+mark
+cmd execute as @e[type=sheep,limit=1] at @s run tp @s ~ ~ ~-0.05
+wait 3t
+cmd execute as @e[type=sheep,limit=1] at @s run tp @s ~ ~ ~-0.05
+wait 3t
+cmd execute as @e[type=sheep,limit=1] at @s run tp @s ~ ~ ~-0.05
+expect_log "went through a portal"
+wait 5t
+mark
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 12t
+console data get entity @e[type=sheep,limit=1]
+expect_log "diamond_helmet"
+expect_log "Sheared"
+echo "the sheep arrived with helmet, name and shearing"

@@ -23,6 +23,7 @@ mod lore;
 mod permissions;
 mod recipes;
 mod selftest;
+mod selftest_entities;
 mod selftest_transfer;
 mod state;
 mod storage;
@@ -88,6 +89,8 @@ fn load_inner(context: &Context) -> Result<(), String> {
     recipes::register_events(context)?;
     interior::register_events(context)?;
     listener::register_events(context)?;
+    transfer::items::register_events(context)?;
+    transfer::slot::register_events(context)?;
     listener::isolation::init(&server);
     commands::register_all(context)?;
     tick::start(context);

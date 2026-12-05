@@ -7,7 +7,7 @@
 //!
 //! `repo` -> `sessions` -> `interior` -> `snapshots` -> `scanner` -> `deferred` -> `palette` -> `storage` -> `tick`
 //! -> `combine` (the combine table is only ever locked on its own)
-//! -> `transfer` / `carrier` / `isolation` (Plan 07; each is only ever locked on its own)
+//! -> `transfer` / `entity_transfer` / `carrier` / `isolation` (Plan 07/08; each is only ever locked on its own)
 //!
 //! `config` is independent and must only be locked long enough to clone or swap the `Arc<Config>`.
 //! Prefer taking only one lock at a time.
@@ -28,7 +28,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use pumpkin_plugin_api::uuid;
+use pumpkin_plugin_api::{ItemStack, uuid};
 use wiaj_core::config::Config;
 use wiaj_core::deferred::Queue as DeferredQueue;
 use wiaj_core::ids::{JarId, PlayerId};
@@ -36,6 +36,7 @@ use wiaj_core::pending_ops::PendingOps;
 use wiaj_core::repo::{JarRepository, LayoutConfig};
 use wiaj_core::sessions::Sessions;
 use wiaj_core::snapshot::{ComposeJob, Snapshot, StateFacts};
+use wiaj_core::item_track::{Pending, Table};
 use wiaj_core::transfer::Cooldowns;
 
 use crate::combine::PendingOp;
@@ -301,6 +302,35 @@ pub struct TransferState {
     pub pending_velocity: HashMap<PlayerId, (u64, [f64; 3])>,
 }
 
+/// Tracked item entities and non-player entity transfers (Plan 08).
+#[derive(Default)]
+pub struct EntityTransferState {
+    /// Item entities whose stack the plugin knows for certain (`ItemStack` copy handles).
+    pub items: Table<ItemStack>,
+    /// Player drops waiting one tick for their entity to appear.
+    pub pending: Pending<ItemStack>,
+    /// 5-tick transfer cooldown keyed by entity id (mobs and re-tracked items).
+    pub cooldowns: Cooldowns<u32>,
+    /// Previous position of mobs seen near a door: `entity id -> (world, position, tick)`.
+    pub mob_prev: HashMap<u32, (String, [f64; 3], u64)>,
+    /// Last tick the mob discovery ran.
+    pub last_mob_tick: u64,
+    /// Host calls made by the most recent item phase run (diagnostics / selftest).
+    pub last_item_calls: u32,
+    /// Host calls made by the most recent mob phase run (diagnostics / selftest).
+    pub last_mob_calls: u32,
+}
+
+impl std::fmt::Debug for EntityTransferState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EntityTransferState")
+            .field("tracked", &self.items.len())
+            .field("pending", &self.pending.len())
+            .field("mob_prev", &self.mob_prev.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Jar location scan bookkeeping (Plan 07 C1).
 #[derive(Debug, Default)]
 pub struct CarrierState {
@@ -355,6 +385,7 @@ struct State {
     lore: Mutex<LoreState>,
     combine: Mutex<CombineState>,
     transfer: Mutex<TransferState>,
+    entity_transfer: Mutex<EntityTransferState>,
     carrier: Mutex<CarrierState>,
     isolation: Mutex<IsolationState>,
     current_tick: AtomicU64,
@@ -382,6 +413,7 @@ pub fn init(data_folder: String) -> Result<(), String> {
         lore: Mutex::new(LoreState::default()),
         combine: Mutex::new(CombineState::default()),
         transfer: Mutex::new(TransferState::default()),
+        entity_transfer: Mutex::new(EntityTransferState::default()),
         carrier: Mutex::new(CarrierState::default()),
         isolation: Mutex::new(IsolationState::default()),
         current_tick: AtomicU64::new(0),
@@ -562,6 +594,16 @@ pub fn with_combine<R>(f: impl FnOnce(&mut CombineState) -> R) -> Option<R> {
 pub fn with_transfer<R>(f: impl FnOnce(&mut TransferState) -> R) -> Option<R> {
     let s = STATE.get()?;
     let mut guard = s.transfer.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`EntityTransferState`] (Plan 08).
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function (dropping an `ItemStack`
+/// handle is a host call: take handles out of the closure before dropping them).
+pub fn with_entity_transfer<R>(f: impl FnOnce(&mut EntityTransferState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.entity_transfer.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(&mut guard))
 }
 

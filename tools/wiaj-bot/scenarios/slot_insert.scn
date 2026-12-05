@@ -1,0 +1,70 @@
+# Plan 08 C2: hover a carried jar in the own inventory and press a hotbar number key / F.
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+# pick the jar up again: it keeps its portal
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_slot 36 "World in a Jar"
+cmd give {bot} minecraft:cobblestone 10
+wait 10t
+expect_slot 37 "cobblestone x10"
+# hover the jar (window slot 36) and press the key of hotbar slot 1 (button 1, swap mode)
+mark
+click 0 36 1 2
+expect_log "sent into carried jar"
+expect_slot 37 empty
+expect_slot 36 "World in a Jar"
+echo "10 cobblestone are inside the carried jar"
+# off hand: put stone in the off hand, hover the jar, press F (button 40)
+cmd give {bot} minecraft:stone 5
+wait 10t
+expect_slot 37 "stone x5"
+hotbar 1
+swap_hands
+wait 5t
+expect_slot 45 "stone x5"
+mark
+click 0 36 40 2
+expect_log "sent into carried jar"
+expect_slot 45 empty
+# a key whose hotbar slot is empty: vanilla behaviour (the jar swaps there)
+click 0 36 3 2
+wait 5t
+expect_slot 39 "World in a Jar"
+expect_slot 36 empty
+echo "empty source slot: vanilla swap"
+# put the jar back and place it, enter it, collect everything
+click 0 39 0 2
+wait 5t
+expect_slot 36 "World in a Jar"
+hotbar 0
+move ~0.5 ~ ~0.5
+wait 10t
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+mark
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+console tp @e[type=item] {bot}
+wait 20t
+expect_inv "cobblestone x10"
+expect_inv "stone x5"
+echo "both stacks arrived inside, exactly once"

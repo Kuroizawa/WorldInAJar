@@ -398,6 +398,31 @@ pub fn synthetic_previous(current: [f64; 3], velocity: [f64; 3]) -> [f64; 3] {
     [current[0] - velocity[0], current[1] - velocity[1], current[2] - velocity[2]]
 }
 
+/// The velocity an entity keeps after crossing a portal, minus any component that points
+/// **back at the door it arrived through** (Plan 08).
+///
+/// Java preserves the velocity unchanged and relies on it pointing away from the portal just
+/// used. A velocity recorded while the entity was nudged against the glass can point the other
+/// way; applied unchanged it would carry the entity straight back through the door it arrived
+/// at. `door` is the face of the **destination** door (the same face on both sides of a portal);
+/// `arriving_inside` is `true` when the entity arrives inside the jar (its door wall is the one
+/// whose outward normal points *toward the wall*), `false` when it arrives outside.
+#[must_use]
+pub fn clamp_arrival_velocity(velocity: [f64; 3], door: Face, arriving_inside: bool) -> [f64; 3] {
+    let outward = outward_velocity(velocity, door);
+    // Inside, "toward the portal" is along the outward normal; outside it is against it.
+    let toward = if arriving_inside { outward } else { -outward };
+    if toward <= 0.0 {
+        return velocity;
+    }
+    let sign = if arriving_inside { 1.0 } else { -1.0 };
+    [
+        velocity[0] - sign * toward * f64::from(door.mod_x()),
+        velocity[1],
+        velocity[2] - sign * toward * f64::from(door.mod_z()),
+    ]
+}
+
 /// Where the real-world anchor of a jar is, as far as the teleport guard cares.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AnchorState {
@@ -549,6 +574,36 @@ mod tests {
         assert!(overlaps(0.0, 1.0, 0.5, 1.5));
         assert!(!overlaps(0.0, 1.0, 1.0, 2.0));
         assert!(!overlaps(0.0, 1.0, 2.0, 3.0));
+    }
+
+    #[test]
+    fn arrival_velocity_never_points_back_at_the_door() {
+        // Arriving inside a jar whose door wall is south (+z): +z points at the wall.
+        let v = clamp_arrival_velocity([0.1, -0.2, 0.09], Face::South, true);
+        assert_eq!(v, [0.1, -0.2, 0.0]);
+        // A velocity pointing away from the wall is untouched.
+        let v = clamp_arrival_velocity([0.1, 0.0, -0.3], Face::South, true);
+        assert_eq!(v, [0.1, 0.0, -0.3]);
+        // Arriving outside: the portal is against the normal (-z for a south door).
+        let v = clamp_arrival_velocity([0.0, 0.0, -0.2], Face::South, false);
+        assert_eq!(v, [0.0, 0.0, 0.0]);
+        let v = clamp_arrival_velocity([0.0, 0.0, 0.2], Face::South, false);
+        assert_eq!(v, [0.0, 0.0, 0.2]);
+        // East / west doors use x.
+        assert_eq!(clamp_arrival_velocity([0.5, 0.1, 0.2], Face::East, true), [0.0, 0.1, 0.2]);
+        assert_eq!(clamp_arrival_velocity([-0.5, 0.1, 0.2], Face::West, true), [0.0, 0.1, 0.2]);
+        // The clamped velocity is never "approaching" in the cheap direction tests.
+        for door in Face::HORIZONTAL {
+            for sx in [-1.0, 0.0, 1.0] {
+                for sz in [-1.0, 0.0, 1.0] {
+                    let v = [0.3 * sx, 0.0, 0.3 * sz];
+                    let inside = clamp_arrival_velocity(v, door, true);
+                    assert!(outward_velocity(inside, door) <= 1e-12, "{door:?} {v:?}");
+                    let outside = clamp_arrival_velocity(v, door, false);
+                    assert!(outward_velocity(outside, door) >= -1e-12, "{door:?} {v:?}");
+                }
+            }
+        }
     }
 
     #[test]

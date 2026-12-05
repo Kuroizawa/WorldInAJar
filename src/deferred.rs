@@ -380,6 +380,10 @@ fn apply_entry(
             }
             let spawned = world.spawn_entity(entity_type, (pos[0], pos[1], pos[2]));
             spawned.set_rotation(*yaw, *pitch);
+            if !entity.data.is_empty() {
+                // Plan 08 B2: a re-created mob carries its captured properties.
+                crate::transfer::mobs::apply_blob(&spawned, *yaw, *pitch, entity);
+            }
             ApplyOutcome::Applied
         }
         Action::InsertItem {
@@ -500,7 +504,7 @@ fn apply_insert_item(world: &World, pos: [i32; 3], item: &mut ItemBlob) -> Apply
     }
 }
 
-fn build_item_stack(item: &ItemBlob, count: u8) -> Result<ItemStack, String> {
+pub(crate) fn build_item_stack(item: &ItemBlob, count: u8) -> Result<ItemStack, String> {
     let stack = ItemStack::new(&item.key, count);
     let want = item.key.strip_prefix("minecraft:").unwrap_or(&item.key);
     let got_key = stack.get_registry_key();
@@ -530,7 +534,7 @@ fn components_equal(a: &[DataComponentValue], b: &[DataComponentValue]) -> bool 
     })
 }
 
-fn extract_container(be: BlockEntityType) -> Option<ContainerBlockEntity> {
+pub(crate) fn extract_container(be: BlockEntityType) -> Option<ContainerBlockEntity> {
     match be {
         BlockEntityType::ContainerBlockEntity(c) => Some(c),
         BlockEntityType::ChestBlockEntity(b) => Some(b.get_container()),

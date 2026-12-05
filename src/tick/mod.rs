@@ -151,6 +151,8 @@ const PHASES: &[fn(&Server, &mut Budget)] = &[
     interior::policy::tick_expire,
     interior::sync_sessions_tick,
     transfer::players::tick_walkthrough,
+    transfer::items::tick,
+    transfer::mobs::tick,
     interior::scanner::tick_scan,
     deferred::tick_probe,
     listener::protect::tick_integrity_sweep,

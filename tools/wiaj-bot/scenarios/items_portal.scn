@@ -1,0 +1,61 @@
+# Plan 08: a stack thrown with Q at a portal face arrives inside the jar; a stack thrown from
+# inside arrives outside. The count is verified by pulling every item entity to the bot with
+# /tp (so a duplicate would show as x40) and reading the inventory.
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+cmd give {bot} minecraft:cobblestone 20
+wait 10t
+hotbar 0
+expect_held "cobblestone"
+# stand 0.9 blocks from the portal face (plane z = anchor - 1; the window starts at 0.85), look
+# steeply down at it, throw all 20
+move ~0.5 ~ ~-0.1
+wait 10t
+look 180 70
+wait 3t
+mark
+drop stack
+expect_log "player drop of 20 x"
+expect_log "tracking item entity"
+expect_log "entered jar"
+expect_held_empty
+echo "thrown at the portal; the interior is unloaded, so the stack is queued"
+wait 10t
+mark
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+console tp @e[type=item] {bot}
+wait 20t
+expect_inv "cobblestone x20"
+echo "all 20 arrived inside (exactly 20, no duplicate)"
+# now throw them back out against the inner door wall
+hotbar 0
+expect_held "cobblestone x20"
+look 0 25
+wait 3t
+mark
+drop stack
+expect_log "left jar"
+wait 10t
+cmd jar exit
+expect_world_change
+wait 15t
+console tp @e[type=item] {bot}
+wait 20t
+expect_inv "cobblestone x20"
+echo "all 20 are outside again (exactly 20, no duplicate)"

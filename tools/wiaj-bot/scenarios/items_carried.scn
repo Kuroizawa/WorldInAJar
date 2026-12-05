@@ -1,0 +1,62 @@
+# Plan 08 A4.4: an item thrown at the inner door wall of a CARRIED jar lands in the carrier's
+# inventory (here: the bot itself carries the jar and stands inside it).
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+cmd jar admin info
+capture_chat jar_id "Id: "
+wait 5t
+cmd jar exit
+expect_world_change
+wait 15t
+move ~0.5 ~ ~0.5
+wait 5t
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_slot 36 "World in a Jar"
+wait 25t
+# now enter the carried jar as an admin
+cmd jar admin enter {jar_id}
+expect_world_change
+wait 15t
+cmd give {bot} minecraft:cobblestone 20
+wait 10t
+cmd give {bot} minecraft:dirt 2176
+wait 15t
+save_pos here
+hotbar 1
+expect_held "cobblestone x20"
+look 0 25
+wait 3t
+mark
+drop stack
+wait 3t
+cmd give {bot} minecraft:dirt 64
+expect_log "left carried jar"
+expect_item_entity $here 6 5s
+echo "inventory full: the overflow was dropped at the carrier (direct drop in a loaded chunk)"
+wait 10t
+cmd clear {bot} minecraft:dirt
+wait 10t
+console tp @e[type=item] {bot}
+wait 20t
+expect_inv "cobblestone x20"
+echo "exactly 20 cobblestone, no duplicate"
