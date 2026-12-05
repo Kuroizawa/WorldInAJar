@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Rebuilds the plugin from the committed tip of a branch (default: pumpkin-port) in a separate
+# worktree and restarts the local playtest server (playtest/, port 25565) with it.
+#   scripts/playtest.sh [branch]   - build + deploy + restart
+#   scripts/playtest.sh status     - is it running, which commit is deployed
+#   scripts/playtest.sh stop       - stop the server
+# Console commands: echo "<command>" > playtest/console     Log: playtest/server.log
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PLAY="$ROOT/playtest"
+WT="$ROOT/../WorldInAJar-play"
+TARGET="$ROOT/target/play"
+
+server_pid() {
+  local p
+  for p in $(pgrep -x pumpkin || true); do
+    if [ "$(readlink -f "/proc/$p/cwd" 2>/dev/null)" = "$(readlink -f "$PLAY")" ]; then echo "$p"; return; fi
+  done
+}
+
+stop_server() {
+  local pid; pid="$(server_pid)"
+  [ -z "$pid" ] && return 0
+  ( echo "say Server restarting to update World in a Jar..." > "$PLAY/console" ) 2>/dev/null || true
+  sleep 3
+  ( echo "stop" > "$PLAY/console" ) 2>/dev/null || true
+  for _ in $(seq 1 30); do [ -z "$(server_pid)" ] && return 0; sleep 1; done
+  kill -INT "$pid" 2>/dev/null || true
+  for _ in $(seq 1 15); do [ -z "$(server_pid)" ] && return 0; sleep 1; done
+  echo "server did not stop" >&2; return 1
+}
+
+start_server() {
+  cd "$PLAY"
+  rm -f console && mkfifo console
+  ( setsid nohup sh -c 'while true; do cat console; done | ./pumpkin > server.log 2>&1' >/dev/null 2>&1 & )
+  for _ in $(seq 1 30); do
+    if grep -q 'Server is now running' server.log 2>/dev/null; then return 0; fi
+    sleep 1
+  done
+  echo "server did not report startup; see playtest/server.log" >&2; return 1
+}
+
+case "${1:-pumpkin-port}" in
+  status)
+    pid="$(server_pid)"; echo "running: ${pid:-no}"; cat "$PLAY/DEPLOYED" 2>/dev/null || echo "deployed: unknown"
+    ;;
+  stop)
+    stop_server; echo "stopped"
+    ;;
+  *)
+    branch="$1"; branch="${branch:-pumpkin-port}"
+    commit="$(git -C "$ROOT" rev-parse --short "$branch")"
+    [ -d "$WT" ] || git -C "$ROOT" worktree add -q --detach "$WT" "$branch"
+    git -C "$WT" checkout -q --detach "$commit"
+    git -C "$WT" reset -q --hard "$commit"
+    ( cd "$WT" && CARGO_TARGET_DIR="$TARGET" cargo build --release 2>&1 | tail -2 )
+    wasm="$TARGET/wasm32-wasip2/release/world_in_a_jar.wasm"
+    [ -f "$wasm" ] || { echo "build produced no wasm" >&2; exit 1; }
+    stop_server
+    cp "$wasm" "$PLAY/plugins/world_in_a_jar.wasm"
+    echo "deployed: $commit ($(git -C "$ROOT" log -1 --format=%s "$commit")) at $(date '+%F %T')" > "$PLAY/DEPLOYED"
+    start_server
+    sed 's/\x1b\[[0-9;]*m//g' "$PLAY/server.log" | grep -E 'Starting Pumpkin|WorldInAJar [0-9]| ERROR ' | cut -c1-140
+    cat "$PLAY/DEPLOYED"
+    ;;
+esac
