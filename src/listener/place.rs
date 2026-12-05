@@ -45,6 +45,10 @@ impl EventHandler<BlockPlaceEvent> for JarPlaceHandler {
         _server: Server,
         event: EventData<BlockPlaceEvent>,
     ) -> EventData<BlockPlaceEvent> {
+        // The temporary barrel of `drop::drop_stack` is never a jar block.
+        if crate::drop::is_temp_block([event.block_pos.x, event.block_pos.y, event.block_pos.z]) {
+            return event;
+        }
         // Hot path: every block placement on the server lands here. Only glass can be a jar, so
         // everything else returns before any host call.
         let placed_key = event

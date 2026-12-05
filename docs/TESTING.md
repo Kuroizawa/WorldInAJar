@@ -273,10 +273,13 @@ Test with an **op (level >= 2)** player:
   containers cannot be rewritten by the API; their lore is rebuilt whenever the jar is picked up.
 - **Anvil renames** are detected by a 20-tick poll of the hands of 8 players per run, and when a
   jar is placed. A jar item with the default name never clears a stored name.
-- **Item drops** use a helper bat that is killed with a guaranteed equipment drop (PARITY D7). It
-  needs the global `doMobLoot` game rule; when it is off, or the drop fails, the item goes into the
-  player's inventory, otherwise into the persistent deferred queue (`deferred.json`, kind
-  `drop_item`) and is dropped as soon as dropping works again. Nothing is ever discarded.
+- **Item drops** use Pumpkin's native container scatter (PARITY D7): a temporary barrel is placed in
+  a free air block of a loaded chunk, the exact item stack is moved into it and the barrel is
+  replaced by air, which scatters the stack as item entities (no command is run, so ops see no
+  command feedback; no mob and no game rule is involved). When the chunk is not loaded or no free
+  block is found, the item goes into the player's inventory, otherwise into the persistent deferred
+  queue (`deferred.json`, kind `drop_item`) and is dropped as soon as the chunk is loaded. Nothing
+  is ever discarded.
 
 ### Prerequisites
 
@@ -368,14 +371,19 @@ Test with an **op (level >= 2)** player:
    - Expected: the glass is restored (immediately if the command fires a break event, otherwise
      within the sweep, 4 jars per tick).
 
-### 8. Item Drops When Inventory Is Full or `doMobLoot` Is Off
+### 8. Item Drops (Native Container Scatter)
 
-1. `/gamerule doMobLoot false`, then break a jar:
-   - Expected: no item on the ground; the jar item is put into your inventory (it is not lost).
-2. Fill your inventory completely (36 slots) with the game rule still off, break a jar:
-   - Expected: nothing visible; `run/plugins/data/WorldInAJar/deferred.json` contains a
-     `"type": "drop_item"` entry for the jar item. Re-enable the rule (`/gamerule doMobLoot true`) and stand
-     near the spot: the item appears within a few seconds and the entry disappears.
+1. Fill your inventory completely (36 slots), stand next to a placed jar and break it:
+   - Expected: the jar item appears on the ground next to the jar (scattered, a short pop). No chat
+     message such as "Modified entity data" appears, no bat is visible, and no barrel flashes.
+2. Do the same with `/gamerule doMobLoot false`:
+   - Expected: identical to step 1 (the game rule is irrelevant).
+3. Detach a part or remove a portal side so the portal-side item is dropped:
+   - Expected: it lands on the ground at the jar, exactly like step 1.
+4. Look at the console after the drops:
+   - Expected: no `ERROR` line; with debug logging, a `drop_stack ok ... in <time>` line (a few ms).
+5. The unloaded-chunk fallback (`Failed` → persisted `drop_item` entry in `deferred.json`) cannot be
+   triggered by hand reliably; it is covered by `drop_stack_failure_defers` in `/jar selftest` (see 10).
 
 ### 9. Lore of Carried Jars
 
@@ -391,7 +399,9 @@ Test with an **op (level >= 2)** player:
 1. Run `/jar selftest` from the console or in game.
    - Expected: `SELFTEST DONE ok=<N> fail=0` including `glass_state_resolved`, `face_from_eye`,
      `piston_line_helper`, `interact_dedupe`, `integrity_sweep_idle`, `lore_idle` and
-     `drop_stack_creates_item` (its INFO line reports the `drop_stack` time, ~10 ms).
+     `drop_stack_failure_defers`. `drop_stack_creates_item` needs a loaded chunk: in the headless smoke
+     run (no player online) it prints `SELFTEST SKIP drop_stack_creates_item (needs a loaded chunk)`; with
+     a player online it runs the real scatter and its INFO line reports the `drop_stack` time.
 
 ## Plan 06 — Combining Jars and Detaching Parts
 

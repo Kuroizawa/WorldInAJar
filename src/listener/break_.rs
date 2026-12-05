@@ -44,6 +44,10 @@ impl EventHandler<BlockBreakEvent> for JarBreakHandler {
             return event;
         }
         let pos = [event.block_pos.x, event.block_pos.y, event.block_pos.z];
+        // The temporary barrel of `drop::drop_stack` is never a jar block.
+        if crate::drop::is_temp_block(pos) {
+            return event;
+        }
 
         // Hot path: O(1) footprint index in every world, then the O(1) barrier-shell test. Both
         // are pure; no host call unless the block can possibly belong to a jar.

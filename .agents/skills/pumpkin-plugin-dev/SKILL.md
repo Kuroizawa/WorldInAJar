@@ -136,4 +136,5 @@ If your own host call must not be handled by your own handler (for example your 
 22. [ ] Never register `PacketSentEvent`. Register `PacketReceivedEvent` only with a trivial handler: it runs for every packet of every player on the tick.
 23. [ ] `PlayerInteractEvent` fires 1 to 4 times per click and carries no hand, face or item. Deduplicate per player per tick, and read the held item yourself (`Hand::Right` = main hand).
 24. [ ] Player state that must survive a relog (which custom world the player was in) is persisted by you and restored on `PlayerJoinEvent`. Players rejoin in the default world of the same dimension.
-25. [ ] Anything new that needs a real client is labelled UNVERIFIED in comments or docs, and its failure mode is harmless (no trap, no server crash).
+25. [ ] Never use `server.execute_command` for gameplay mechanics: ops see the command feedback in chat. Items are dropped through the native container scatter (temporary barrel, see `references/items-gui-commands-permissions.md` section 2), not through a helper mob or `/give`.
+26. [ ] Anything new that needs a real client is labelled UNVERIFIED in comments or docs, and its failure mode is harmless (no trap, no server crash).

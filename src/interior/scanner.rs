@@ -164,6 +164,10 @@ impl EventHandler<BlockBreakEvent> for InteriorBlockBreakHandler {
 }
 
 fn mark_block_hot(pos: BlockPos) {
+    // The temporary barrel of `drop::drop_stack` is not a player edit.
+    if crate::drop::is_temp_block([pos.x, pos.y, pos.z]) {
+        return;
+    }
     let active_layout = world::active_layout();
     let pitch = active_layout.pitch();
     let Some(cell_idx) = layout::index_at(pos.x, pos.z, pitch) else {
@@ -226,6 +230,10 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
     })
     .unwrap_or(true);
     if idle {
+        return;
+    }
+    // A temporary drop barrel is in the world: never snapshot it (retry next tick).
+    if crate::drop::any_in_flight() {
         return;
     }
 

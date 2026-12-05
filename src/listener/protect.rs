@@ -188,7 +188,7 @@ pub fn integrity_jar(server: &Server, jar_id: JarId) -> u32 {
                 l
             }
         };
-        if !loaded {
+        if !loaded || crate::drop::is_temp_block(pos) {
             continue;
         }
         let bp = BlockPos {

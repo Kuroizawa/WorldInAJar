@@ -94,10 +94,20 @@ The bytes are the **Java network encoding of that one component's value**: no co
 | `CustomModelData` | VarInt n + n×f32 BE, VarInt n + n×bool, VarInt n + n×(VarInt len + UTF-8), VarInt n + n×i32 BE |
 | `CustomData` | network NBT. Use `set_custom_data` instead. |
 
-## 2. Giving items: there is no give, cursor or drop API
+## 2. Giving items: there is no give or cursor API; drop through a container scatter
 
-- There is no `add_item`/`give`/`offer` function, no cursor read or write outside the click event, and no "drop stack at position".
-- `world.spawn_entity(EntityType::Item, ..)` creates an item entity holding **air** [RUN, id only], and its stack cannot be set.
+- There is no `add_item`/`give`/`offer` function and no cursor read or write outside the click event.
+- There is no "drop stack at position" function either, and `world.spawn_entity(EntityType::Item, ..)` creates an item entity holding **air** [RUN, id only] whose stack cannot be set.
+- **Do not use `server.execute_command` for gameplay mechanics** (give, data merge, summon, ...). Ops see the command feedback in chat ("Modified entity data of Bat", "Gave 1 ..."), and the result depends on game rules and on the command parser. Use the native API only.
+
+**Dropping an `ItemStack` on the ground: native container scatter [SRC, crate `src/drop.rs`].**
+When a block that has a container block entity is replaced by another block **without** `SKIP_BLOCK_ENTITY_REPLACED_CALLBACK`, Pumpkin calls `on_block_replaced`, whose default is `world.scatter_inventory(pos, &inventory)`. That spawns real item entities (random offset inside the block, velocity like a broken chest). So:
+1. The block must be in a **loaded chunk** and currently air (try the block containing the position, then its 6 neighbours; never overwrite a non-air block).
+2. `world.set_block_state(pos, barrel_state, BlockFlags::empty())`. The barrel state id is resolved once with `resolve_block_state("minecraft:barrel", &[])` (empty property list). **Do not** pass `SKIP_BLOCK_ADDED_CALLBACK`: the block entity is created by the placed callback. No `NOTIFY_LISTENERS` means clients never see the barrel.
+3. `world.get_block_entity(pos)` → `BlockEntityType::BarrelBlockEntity(b)` → `b.get_container().set_stack(0, Some(stack))`. The real stack with all components is moved; nothing is re-serialized. Build the stack only after the container is ready, so a failure loses nothing.
+4. `world.set_block_state(pos, original_air_state, BlockFlags::NOTIFY_LISTENERS)` (no skip flag) → the stack is scattered. Verify afterwards that the position is not a barrel any more; on an abort path (container unavailable) restore with `SKIP_BLOCK_ENTITY_REPLACED_CALLBACK` while the barrel is still empty. A stray barrel must never stay in the world.
+5. Writes that your own handlers could see (block place/break handlers, integrity sweeps, scanners) need an "in flight" position set that is set before the first write and cleared after the last (never hold a lock across the host calls).
+If the chunk is not loaded, fail and fall back to giving the item to the player or to a persisted deferred drop that retries when the chunk is loaded. Items are never discarded.
 
 Manual placement [COMPILED]:
 
@@ -114,16 +124,11 @@ pub fn give_unstackable(player: &Player, make: impl Fn() -> ItemStack) -> bool {
             return true;
         }
     }
-    false   // full: queue it and retry later, or tell the player. There is no API to drop it on the ground.
+    false   // full: drop it through the container scatter (see above), or queue it and retry later.
 }
 ```
 
-Fallback (UNVERIFIED: the SNBT syntax was not exercised): `/give` inserts the item and drops any overflow natively:
-
-```rust,ignore
-server.execute_command(&format!("give {name} glass_bottle[custom_data={{worldinajar:{{jar_id:\"{id}\"}}}},max_stack_size=1] 1"),
-                       pumpkin_plugin_api::server::CommandSender::Console);   // returns (); success is not observable
-```
+Do not use `/give` through `server.execute_command` as a fallback: ops would see the command feedback. When the inventory is full, drop the item through the container scatter above, or queue it.
 
 ## 3. GUIs (chest-style menus)
 
@@ -504,6 +509,8 @@ pub fn feedback(player: &Player) {
 
 ## Common mistakes
 
+- Using `server.execute_command` for gameplay mechanics (`give`, `data merge`, killing a helper mob for a "death drop", ...). Ops see the command feedback in chat, and it depends on game rules such as `doMobLoot`. Drop items with the native container scatter (section 2) instead.
+- Placing the temporary drop barrel with `SKIP_BLOCK_ADDED_CALLBACK` (no block entity is created) or removing it with `SKIP_BLOCK_ENTITY_REPLACED_CALLBACK` (the items are not scattered but lost).
 - Treating an `ItemStack` from an event or `get_inventory_item` as live, or reusing a stack after passing it to a setter: it was moved. There is no `clone`.
 - Identifying custom items by display name or by `get_registry_key() == "minecraft:..."`. Use `has_custom_data`.
 - Expecting `get_max_count()` to reflect `max_stack_size`, or a colored custom name to stay colored.

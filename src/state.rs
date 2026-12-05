@@ -250,15 +250,15 @@ pub struct CombineState {
     pub journal: PendingOps,
 }
 
-/// Runtime state for the death-drop item spawning helper (Plan 05 B1–B2).
+/// Runtime state for the native container-scatter item drop (`crate::drop`).
 #[derive(Debug, Default)]
 pub struct DropState {
-    /// Live helper entity ids currently being used for `drop_stack` (ignored by entity handlers).
-    pub helper_entities: HashSet<u32>,
-    /// Cached `(tick, doMobLoot_enabled)` refreshed every 200 ticks.
-    pub mob_loot_cache: Option<(u64, bool)>,
-    /// Xorshift64 PRNG state for natural item drop offset and velocity.
-    pub prng_state: u64,
+    /// Cached default state id of `minecraft:barrel`, resolved once with no properties.
+    pub barrel_state: Option<u16>,
+    /// `(world name, block position)` of temporary drop barrels currently placed. Set before the
+    /// first write and cleared after the last; our own handlers, the integrity sweep and the
+    /// interior scanner ignore these positions.
+    pub in_flight: HashSet<(String, [i32; 3])>,
 }
 
 /// Per-player interact deduplication and integrity sweep cursor (Plan 05 E–F; the rename poll moved

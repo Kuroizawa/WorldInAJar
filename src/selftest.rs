@@ -255,9 +255,14 @@ pub fn run(server: &Server) {
     record_check(
         &mut ok,
         &mut fail,
-        "drop_stack_creates_item",
-        check_drop_stack_creates_item(server),
+        "drop_stack_failure_defers",
+        check_drop_stack_failure_defers(server),
     );
+    match check_drop_stack_creates_item(server) {
+        Ok(true) => record_check(&mut ok, &mut fail, "drop_stack_creates_item", Ok(())),
+        Ok(false) => info!("SELFTEST SKIP drop_stack_creates_item (needs a loaded chunk)"),
+        Err(reason) => record_check(&mut ok, &mut fail, "drop_stack_creates_item", Err(reason)),
+    }
 
     // Kick off async compose_job_runs before installing ACTIVE_RUN (ComposeDone runs on next tick).
     let (compose_done, pending_compose) = match start_compose_job_check(server) {
@@ -2182,57 +2187,101 @@ fn check_lore_idle(server: &Server) -> Result<(), String> {
     Ok(())
 }
 
-fn check_drop_stack_creates_item(server: &Server) -> Result<(), String> {
-    use pumpkin_plugin_api::{EntityType, GameRule};
-
+/// Failed → fallback path of `drop::drop_stack`: an unloaded chunk must yield `Failed` (stack not
+/// consumed, no barrel placed) and the fallback must persist a deferred `DropItem` (never lost).
+fn check_drop_stack_failure_defers(server: &Server) -> Result<(), String> {
     let world = server
         .get_all_worlds()
         .into_iter()
         .next()
         .ok_or("no world available")?;
-    if world.get_game_rule_bool(GameRule::MobDrops) == Some(false) {
-        info!("SELFTEST INFO drop_stack_creates_item: doMobLoot is off, check skipped");
-        return Ok(());
+    let name = world.get_name();
+    // Far outside anything a test server ever loads: chunk (62500, 62500).
+    let pos = [1_000_000.5, 90.0, 1_000_000.5];
+    let (cx, cz) = (62_500, 62_500);
+    if world.get_chunk(cx, cz).is_some() {
+        return Err("selftest chunk unexpectedly loaded".to_owned());
     }
-    let pos = [5000.5, 90.0, 5000.5];
-    let near = |e: &pumpkin_plugin_api::Entity| {
+
+    let mut made = false;
+    let result = crate::drop::drop_stack(server, &name, pos, || {
+        made = true;
+        items::make_blank_jar()
+    }, true);
+    if !matches!(result, crate::drop::DropResult::Failed(_)) {
+        return Err(format!("drop into an unloaded chunk returned {result:?}"));
+    }
+    if made {
+        return Err("drop_stack built the stack although it failed".to_owned());
+    }
+    if crate::drop::any_in_flight() {
+        return Err("in-flight drop position leaked".to_owned());
+    }
+
+    let before = deferred::len();
+    let id = crate::drop::give_or_defer(None, &name, pos, items::make_blank_jar)
+        .ok_or("fallback did not queue a deferred drop")?;
+    let queued = deferred::len().saturating_sub(before);
+    let pending = deferred::has_pending(&name, cx, cz);
+    let removed = deferred::remove_by_id(id);
+    if queued != 1 || !pending || !removed {
+        return Err(format!(
+            "deferred fallback: queued={queued} pending={pending} removed={removed}"
+        ));
+    }
+    Ok(())
+}
+
+/// Native container-scatter drop. Needs a loaded chunk (an online player); returns `Ok(false)`
+/// (skipped) when none is available, e.g. in the headless smoke run.
+fn check_drop_stack_creates_item(server: &Server) -> Result<bool, String> {
+    use pumpkin_plugin_api::EntityType;
+
+    let Some(player) = server.get_all_players().into_iter().next() else {
+        return Ok(false);
+    };
+    let world = player.get_world();
+    let name = world.get_name();
+    let pp = player.get_position();
+    let base = [pp.0.floor() + 0.5, pp.1.floor() + 4.0, pp.2.floor() + 0.5];
+    let bp = BlockPos {
+        x: base[0].floor() as i32,
+        y: base[1].floor() as i32,
+        z: base[2].floor() as i32,
+    };
+    if world.get_chunk(bp.x >> 4, bp.z >> 4).is_none() || !palette::is_air(world.get_block_state_id(bp)) {
+        return Ok(false);
+    }
+    let near = |e: &pumpkin_plugin_api::Entity, p: [f64; 3]| {
         if !matches!(e.get_type(), EntityType::Item) {
             return false;
         }
-        let p = e.get_position();
-        (p.0 - pos[0]).abs() <= 2.0 && (p.1 - pos[1]).abs() <= 2.0 && (p.2 - pos[2]).abs() <= 2.0
+        let q = e.get_position();
+        (q.0 - p[0]).abs() <= 2.0 && (q.1 - p[1]).abs() <= 2.0 && (q.2 - p[2]).abs() <= 2.0
     };
-    let initial_total = world.get_entities().len();
-    let initial_items = world.get_entities().iter().filter(|e| near(e)).count();
+    let before = world.get_entities().iter().filter(|e| near(e, base)).count();
+    let original = world.get_block_state_id(bp);
 
-    let name = world.get_name();
     let start = Instant::now();
-    let result = crate::drop::drop_stack(server, &name, pos, items::make_blank_jar, true);
-    let elapsed = start.elapsed();
-    info!("SELFTEST INFO drop_stack_creates_item: drop_stack took {elapsed:?} -> {result:?}");
+    let result = crate::drop::drop_stack(server, &name, base, items::make_blank_jar, true);
+    info!("SELFTEST INFO drop_stack_creates_item: drop_stack took {:?} -> {result:?}", start.elapsed());
     if let crate::drop::DropResult::Failed(reason) = result {
         return Err(format!("drop_stack failed: {reason}"));
     }
-
-    let after: Vec<pumpkin_plugin_api::Entity> =
-        world.get_entities().into_iter().filter(|e| near(e)).collect();
-    let created = after.len().saturating_sub(initial_items);
-    for e in &after {
+    let created: Vec<pumpkin_plugin_api::Entity> =
+        world.get_entities().into_iter().filter(|e| near(e, base)).collect();
+    let created_n = created.len().saturating_sub(before);
+    for e in &created {
         e.remove();
     }
-    let final_total = world.get_entities().len();
-    let helpers_left = state::with_drop(|d| d.helper_entities.len()).unwrap_or(0);
-    if created != 1 {
-        return Err(format!("{created} item entities created near the drop position, expected 1"));
+    if created_n != 1 {
+        return Err(format!("{created_n} item entities created, expected 1"));
     }
-    if final_total != initial_total.saturating_sub(initial_items) {
-        return Err(format!(
-            "entity count {final_total} after cleanup, expected {} (helper left behind?)",
-            initial_total.saturating_sub(initial_items)
-        ));
+    if world.get_block_state_id(bp) != original || world.get_block_entity(bp).is_some() {
+        return Err("temporary barrel left behind".to_owned());
     }
-    if helpers_left != 0 {
-        return Err(format!("{helpers_left} helper id(s) still tracked"));
+    if crate::drop::any_in_flight() {
+        return Err("in-flight drop position leaked".to_owned());
     }
-    Ok(())
+    Ok(true)
 }
