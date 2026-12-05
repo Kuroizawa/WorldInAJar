@@ -230,7 +230,7 @@ fn apply_decision(
         }
         ClickDecision::Attach => {
             if let (Some(j), Some(stack)) = (jar, held_stack.as_ref()) {
-                listener::attach::attach(player, j, pos, face, stack);
+                listener::attach::attach(server, player, j, pos, face, stack);
             }
         }
         ClickDecision::ExitCarried => {
@@ -257,8 +257,10 @@ fn apply_decision(
 }
 
 fn exit_now(server: &Server, player: &Player) {
-    if matches!(interior::exit(server, player), interior::ExitResult::Clogged) {
-        text::send_player(player, msg::DOOR_CLOGGED);
+    match interior::exit(server, player) {
+        interior::ExitResult::Clogged => text::send_player(player, msg::DOOR_CLOGGED),
+        interior::ExitResult::NotReady => text::send_player(player, msg::JAR_NOT_READY),
+        interior::ExitResult::Exited | interior::ExitResult::NotInside => {}
     }
 }
 

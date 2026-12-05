@@ -21,7 +21,7 @@ pub mod preview_hooks {
 
 #[allow(unused_imports)]
 pub use service::{
-    ExitResult, destroy, enter, exit, force_enter, forget, is_clogged, is_inside, occupants,
+    ExitResult, destroy, destroy_cell, enter, exit, force_enter, forget, is_clogged, is_inside, occupants, player_busy,
     register_events, restore_session, session_jar, sync_player_now, sync_sessions_tick,
 };
 pub use world::{active_layout, apply_reload, generator_id, init, ready, tick_ensure_world, world_name};

@@ -171,9 +171,19 @@ pub fn after_break(
 
     let player_handle = player.and_then(|id| server.get_player_by_uuid(state::uuid_from_player_id(id)));
 
-    // 7.3: detach granularity is a part (plan 06 fills detach_part in).
+    // 7.3: detach granularity is a part (spec03 §A.4 step 7.3, Plan 06 B).
     if detach_requested && current.parts().len() > 1 {
         detach::detach_part(server, player_handle.as_ref(), &current, pos);
+        return;
+    }
+
+    // The jar may have been reserved by a combination between the break and this tick (Plan 06 F):
+    // the block is already gone, so put it back and tell the breaker.
+    if hooks::is_reserved(jar_id) {
+        restore_glass(&world, pos);
+        if let Some(p) = player_handle.as_ref() {
+            text::send_player(p, msg::JAR_STILL_BEING_CHANGED);
+        }
         return;
     }
 
@@ -234,10 +244,20 @@ fn pick_up(
 /// Sets every footprint block that is still glass to air (spec03 §A.28 `placeFootprint(AIR)`).
 /// Blocks in unloaded chunks are cleared later through the deferred queue (D12, R3).
 fn clear_footprint(world: &World, jar: &JarRecord) {
+    clear_glass_positions(world, jar.world(), footprint_cells(jar.outside_origin(), jar.assembly()));
+}
+
+/// Sets every position of `positions` that is still glass to air (no physics); positions in
+/// unloaded chunks are pushed to the deferred queue (D12, R3). Notifies the preview hook for each.
+pub(crate) fn clear_glass_positions(
+    world: &World,
+    world_name: &str,
+    positions: impl Iterator<Item = [i32; 3]>,
+) {
     let glass = palette::glass_state_id();
     let mut deferred_by_chunk: std::collections::BTreeMap<(i32, i32), Vec<[i32; 3]>> =
         std::collections::BTreeMap::new();
-    for pos in footprint_cells(jar.outside_origin(), jar.assembly()) {
+    for pos in positions {
         let chunk = (pos[0] >> 4, pos[2] >> 4);
         if world.get_chunk(chunk.0, chunk.1).is_some() {
             let bp = BlockPos {
@@ -251,11 +271,11 @@ fn clear_footprint(world: &World, jar: &JarRecord) {
         } else {
             deferred_by_chunk.entry(chunk).or_default().push(pos);
         }
-        hooks::preview::transport_block(jar.world(), pos);
+        hooks::preview::transport_block(world_name, pos);
     }
     for (_, positions) in deferred_by_chunk {
         deferred::push(
-            jar.world(),
+            world_name,
             Action::ClearBlocksIf {
                 positions,
                 only_if: "minecraft:glass".to_owned(),
@@ -264,7 +284,8 @@ fn clear_footprint(world: &World, jar: &JarRecord) {
     }
 }
 
-fn restore_glass(world: &World, pos: [i32; 3]) {
+/// Puts the glass block back at `pos` (loaded chunks only).
+pub(crate) fn restore_glass(world: &World, pos: [i32; 3]) {
     if let Some(id) = palette::glass_state_id()
         && world.get_chunk(pos[0] >> 4, pos[2] >> 4).is_some()
     {

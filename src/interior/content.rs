@@ -829,7 +829,8 @@ fn advance_compose_job_by_token(token: u64, mut budget: Option<&mut Budget>) -> 
 
 /// Callback entrypoint invoked by `Job::ComposeDone { target_cell, token }` (Plan 04 E6).
 ///
-/// Plan 05 will register combine/detach continuation callbacks here; currently forwards to selftest.
-pub fn on_compose_done(target_cell: i32, token: u64) {
-    selftest::on_compose_done(target_cell, token);
+/// Combination / detachment completions are handled first by [`crate::combine::on_compose_done`]
+/// (Plan 06); tokens that are not theirs (selftest jobs) are forwarded to the selftest.
+pub fn on_compose_done(server: &Server, target_cell: i32, token: u64) {
+    selftest::on_compose_done(server, target_cell, token);
 }

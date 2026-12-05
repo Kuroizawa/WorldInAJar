@@ -299,6 +299,7 @@ pub fn tick_rename_poll(server: &Server, _budget: &mut Budget) {
             let Some(id) = items::jar_id(&stack) else {
                 continue;
             };
+            crate::doomed::saw(id);
             let Some(assembly) = items::jar_assembly(&stack) else {
                 continue;
             };

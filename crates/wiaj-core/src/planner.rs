@@ -317,6 +317,93 @@ impl CombinationPlanner {
     }
 }
 
+/// Computes the combined jar's portal for `candidate` as `(face, cell, adopted)`
+/// (spec03 §A.31 step 3). `cell` is in the **normalized** combined assembly.
+///
+/// - Target has a portal: it is kept (`adopted == false`); candidates already guarantee its
+///   front cell stays free.
+/// - Target has none and `source` has one whose front cell is **not** part of the combined
+///   assembly: the source portal is adopted (`adopted == true`).
+/// - Otherwise `(None, [0, 0, 0], false)`; the source's portal side, if any, is returned to the
+///   player by the caller.
+///
+/// Java: `JarListener.applyAttachment` steps 3 and 10 (`sourcePortalAdopted`).
+#[must_use]
+pub fn combined_portal(
+    target: &JarRecord,
+    source: Option<&JarRecord>,
+    candidate: &AttachmentCandidate,
+) -> (Option<Face>, [i32; 3], bool) {
+    let global = candidate.global();
+    let min = [global.min_x(), global.min_y(), global.min_z()];
+    if let Some(face) = target.door() {
+        return (
+            Some(face),
+            [
+                target.x().wrapping_add(target.door_x()).wrapping_sub(min[0]),
+                target.y().wrapping_add(target.door_y()).wrapping_sub(min[1]),
+                target.z().wrapping_add(target.door_z()).wrapping_sub(min[2]),
+            ],
+            false,
+        );
+    }
+    if let Some(src) = source
+        && let Some(face) = src.door()
+    {
+        let gx = candidate.source_origin_x().wrapping_add(src.door_x());
+        let gy = candidate.source_origin_y().wrapping_add(src.door_y());
+        let gz = candidate.source_origin_z().wrapping_add(src.door_z());
+        let front_covered = global.contains(
+            gx.wrapping_add(face.mod_x()),
+            gy,
+            gz.wrapping_add(face.mod_z()),
+        );
+        if !front_covered {
+            return (
+                Some(face),
+                [
+                    gx.wrapping_sub(min[0]),
+                    gy.wrapping_sub(min[1]),
+                    gz.wrapping_sub(min[2]),
+                ],
+                true,
+            );
+        }
+    }
+    (None, [0, 0, 0], false)
+}
+
+/// Placement of the two source assemblies inside the combined (normalized) assembly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentOffsets {
+    /// Outside-world block of the combined assembly's minimal cell (the combined record origin).
+    pub global_min: [i32; 3],
+    /// Cell offset of the target assembly inside the combined assembly.
+    pub target_offset: [i32; 3],
+    /// Cell offset of the source assembly inside the combined assembly.
+    pub source_offset: [i32; 3],
+}
+
+/// Computes the compose offsets (in assembly cells) for `candidate` (spec03 §A.31 step 5).
+#[must_use]
+pub fn attachment_offsets(target: &JarRecord, candidate: &AttachmentCandidate) -> AttachmentOffsets {
+    let global = candidate.global();
+    let min = [global.min_x(), global.min_y(), global.min_z()];
+    AttachmentOffsets {
+        global_min: min,
+        target_offset: [
+            target.x().wrapping_sub(min[0]),
+            target.y().wrapping_sub(min[1]),
+            target.z().wrapping_sub(min[2]),
+        ],
+        source_offset: [
+            candidate.source_origin_x().wrapping_sub(min[0]),
+            candidate.source_origin_y().wrapping_sub(min[1]),
+            candidate.source_origin_z().wrapping_sub(min[2]),
+        ],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,5 +638,242 @@ mod tests {
             (plan.detached_portal_x, plan.detached_portal_y, plan.detached_portal_z),
             (0, 0, 0)
         );
+    }
+    fn portal_jar(
+        id: &str,
+        x: i32,
+        door: Option<(Face, [i32; 3])>,
+        parts: Vec<JarPart>,
+        placed: bool,
+    ) -> JarRecord {
+        let (face, d) = match door {
+            Some((f, d)) => (Some(f), d),
+            None => (None, [0, 0, 0]),
+        };
+        JarRecord::new(
+            JarId::parse(id).unwrap(),
+            None,
+            "world",
+            x,
+            64,
+            10,
+            face,
+            d[0],
+            d[1],
+            d[2],
+            0,
+            32,
+            parts,
+            placed,
+        )
+        .unwrap()
+    }
+
+    const ID_A: &str = "5b0c2d0e-6a51-4f0b-9c3e-2f6a1d7e8b90";
+    const ID_B: &str = "9a1e7c44-3d2b-4c7e-8f10-b6d5a4c3e2f1";
+
+    fn one_candidate(target: &JarRecord, source: &JarRecord) -> AttachmentCandidate {
+        let mut c = CombinationPlanner::attachment_candidates(
+            target,
+            target.x(),
+            target.y(),
+            target.z(),
+            Face::East,
+            source.assembly(),
+            9,
+            320,
+            256,
+        );
+        assert!(!c.is_empty());
+        c.remove(0)
+    }
+
+    #[test]
+    fn combined_portal_target_has_portal() {
+        let target = portal_jar(
+            ID_A,
+            10,
+            Some((Face::North, [0, 0, 0])),
+            vec![JarPart::new(0, 0, 0, 1, 1, 1).unwrap()],
+            true,
+        );
+        let source = portal_jar(
+            ID_B,
+            0,
+            Some((Face::North, [0, 0, 0])),
+            vec![JarPart::new(0, 0, 0, 1, 1, 1).unwrap()],
+            false,
+        );
+        let cand = one_candidate(&target, &source);
+        let (face, cell, adopted) = combined_portal(&target, Some(&source), &cand);
+        assert_eq!(face, Some(Face::North));
+        assert_eq!(cell, [0, 0, 0]);
+        assert!(!adopted);
+    }
+
+    #[test]
+    fn combined_portal_target_has_portal_with_offset_origin() {
+        // Source is attached on the WEST side: combined min moves, target portal follows.
+        let target = portal_jar(
+            ID_A,
+            10,
+            Some((Face::North, [0, 0, 0])),
+            vec![JarPart::new(0, 0, 0, 1, 1, 1).unwrap()],
+            true,
+        );
+        let source = portal_jar(
+            ID_B,
+            0,
+            None,
+            vec![JarPart::new(0, 0, 0, 1, 1, 1).unwrap()],
+            false,
+        );
+        let cands = CombinationPlanner::attachment_candidates(
+            &target,
+            10,
+            64,
+            10,
+            Face::West,
+            source.assembly(),
+            9,
+            320,
+            256,
+        );
+        let cand = cands.first().unwrap();
+        let (face, cell, adopted) = combined_portal(&target, Some(&source), cand);
+        assert_eq!(face, Some(Face::North));
+        assert_eq!(cell, [1, 0, 0]);
+        assert!(!adopted);
+        let offsets = attachment_offsets(&target, cand);
+        assert_eq!(offsets.global_min, [9, 64, 10]);
+        assert_eq!(offsets.target_offset, [1, 0, 0]);
+        assert_eq!(offsets.source_offset, [0, 0, 0]);
+    }
+
+    #[test]
+    fn combined_portal_source_only_front_free_is_adopted() {
+        let target = portal_jar(
+            ID_A,
+            10,
+            None,
+            vec![JarPart::new(0, 0, 0, 1, 1, 1).unwrap()],
+            true,
+        );
+        let source = portal_jar(
+            ID_B,
+            0,
+            Some((Face::North, [0, 0, 0])),
+            vec![JarPart::new(0, 0, 0, 1, 1, 1).unwrap()],
+            false,
+        );
+        let cand = one_candidate(&target, &source);
+        // Source lands at x = 11; its north face is free.
+        let (face, cell, adopted) = combined_portal(&target, Some(&source), &cand);
+        assert_eq!(face, Some(Face::North));
+        assert_eq!(cell, [1, 0, 0]);
+        assert!(adopted);
+    }
+
+    #[test]
+    fn combined_portal_source_only_front_covered_is_not_adopted() {
+        // Source is an L (cells (0,0,0) and (0,0,-1)... use a 2-part source whose portal looks at
+        // a cell that the combined assembly covers: source portal faces WEST at cell (0,0,0) and
+        // the target sits directly west of it.
+        let target = portal_jar(
+            ID_A,
+            10,
+            None,
+            vec![JarPart::new(0, 0, 0, 1, 1, 1).unwrap()],
+            true,
+        );
+        let source = portal_jar(
+            ID_B,
+            0,
+            Some((Face::West, [0, 0, 0])),
+            vec![JarPart::new(0, 0, 0, 1, 1, 1).unwrap()],
+            false,
+        );
+        let cand = one_candidate(&target, &source);
+        let (face, cell, adopted) = combined_portal(&target, Some(&source), &cand);
+        assert_eq!(face, None);
+        assert_eq!(cell, [0, 0, 0]);
+        assert!(!adopted);
+    }
+
+    #[test]
+    fn combined_portal_neither_has_portal() {
+        let target = portal_jar(
+            ID_A,
+            10,
+            None,
+            vec![JarPart::new(0, 0, 0, 1, 1, 1).unwrap()],
+            true,
+        );
+        let source = portal_jar(
+            ID_B,
+            0,
+            None,
+            vec![JarPart::new(0, 0, 0, 1, 1, 1).unwrap()],
+            false,
+        );
+        let cand = one_candidate(&target, &source);
+        assert_eq!(
+            combined_portal(&target, Some(&source), &cand),
+            (None, [0, 0, 0], false)
+        );
+        assert_eq!(
+            combined_portal(&target, None, &cand),
+            (None, [0, 0, 0], false)
+        );
+    }
+
+    #[test]
+    fn worst_case_candidate_planning_terminates_within_bounds() {
+        // 4x4x4 target + 5x5x5 source fit exactly into the 9-cell limit; 25 contact cells.
+        let target = portal_jar(
+            ID_A,
+            10,
+            None,
+            vec![JarPart::new(0, 0, 0, 4, 4, 4).unwrap()],
+            true,
+        );
+        let source = JarAssembly::cuboid(5, 5, 5).unwrap();
+        let c = CombinationPlanner::attachment_candidates(
+            &target, 13, 66, 12, Face::East, &source, 9, 320, 256,
+        );
+        assert!(c.len() <= 729);
+        // A 9x9x9 source made of 81 separate 1x9x1 columns: 81 contact cells per side.
+        let mut parts = Vec::new();
+        for x in 0..9 {
+            for z in 0..9 {
+                parts.push(JarPart::new(x, 0, z, 1, 9, 1).unwrap());
+            }
+        }
+        let columns = JarAssembly::new(parts).unwrap();
+        let small = portal_jar(
+            ID_A,
+            10,
+            None,
+            vec![JarPart::new(0, 0, 0, 1, 1, 1).unwrap()],
+            true,
+        );
+        let c2 = CombinationPlanner::attachment_candidates(
+            &small, 10, 64, 10, Face::Up, &columns, 9, 320, 256,
+        );
+        assert!(c2.len() <= 729);
+        // Full 9x9x9 target against a full 9x9x9 source: every candidate exceeds the limit.
+        let full_target = portal_jar(
+            ID_A,
+            10,
+            None,
+            vec![JarPart::new(0, 0, 0, 9, 9, 9).unwrap()],
+            true,
+        );
+        let full_source = JarAssembly::cuboid(9, 9, 9).unwrap();
+        let c3 = CombinationPlanner::attachment_candidates(
+            &full_target, 10, 64, 10, Face::East, &full_source, 9, 320, 256,
+        );
+        assert!(c3.len() <= 729);
+        assert!(c3.is_empty());
     }
 }

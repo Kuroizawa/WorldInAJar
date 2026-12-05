@@ -90,6 +90,7 @@ pub fn refresh_player(server: &Server, player: &Player) {
         }
     });
     for (slot, jar_id) in inv_updates {
+        crate::doomed::saw(jar_id);
         if !jar_exists(jar_id) {
             continue;
         }
@@ -111,6 +112,7 @@ pub fn refresh_player(server: &Server, player: &Player) {
         let Some(jar_id) = items::jar_id(&stack) else {
             continue;
         };
+        crate::doomed::saw(jar_id);
         if !jar_exists(jar_id) {
             continue;
         }
@@ -217,10 +219,11 @@ pub fn tick_lore(server: &Server, budget: &mut Budget) {
 fn refresh_player_for_batch(player: &Player, batch: &HashMap<JarId, Vec<String>>) {
     let mut matching_slots: Vec<(u8, JarId)> = Vec::new();
     items::for_each_inventory_item(player, |slot, stack| {
-        if let Some(jar_id) = items::jar_id(stack)
-            && batch.contains_key(&jar_id)
-        {
-            matching_slots.push((slot, jar_id));
+        if let Some(jar_id) = items::jar_id(stack) {
+            crate::doomed::saw(jar_id);
+            if batch.contains_key(&jar_id) {
+                matching_slots.push((slot, jar_id));
+            }
         }
     });
     for (slot, jar_id) in matching_slots {
@@ -236,11 +239,13 @@ fn refresh_player_for_batch(player: &Player, batch: &HashMap<JarId, Vec<String>>
         let Some(stack) = player.get_ender_chest_item(slot) else {
             continue;
         };
-        if let Some(jar_id) = items::jar_id(&stack)
-            && let Some(names) = batch.get(&jar_id)
-            && items::update_occupants(&stack, names)
-        {
-            player.set_ender_chest_item(slot, Some(stack));
+        if let Some(jar_id) = items::jar_id(&stack) {
+            crate::doomed::saw(jar_id);
+            if let Some(names) = batch.get(&jar_id)
+                && items::update_occupants(&stack, names)
+            {
+                player.set_ender_chest_item(slot, Some(stack));
+            }
         }
     }
 }

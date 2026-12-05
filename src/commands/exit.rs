@@ -30,6 +30,7 @@ impl CommandHandler for ExitHandler {
         match interior::exit(&server, &player) {
             ExitResult::NotInside => text::send_player(&player, msg::NOT_INSIDE_JAR),
             ExitResult::Clogged => text::send_player(&player, msg::DOOR_CLOGGED),
+            ExitResult::NotReady => text::send_player(&player, msg::JAR_NOT_READY),
             ExitResult::Exited => {}
         }
         Ok(1)

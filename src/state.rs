@@ -6,6 +6,7 @@
 //! this order:
 //!
 //! `repo` -> `sessions` -> `interior` -> `snapshots` -> `scanner` -> `deferred` -> `palette` -> `storage` -> `tick`
+//! -> `combine` (the combine table is only ever locked on its own)
 //!
 //! `config` is independent and must only be locked long enough to clone or swap the `Arc<Config>`.
 //! Prefer taking only one lock at a time.
@@ -34,6 +35,7 @@ use wiaj_core::repo::{JarRepository, LayoutConfig};
 use wiaj_core::sessions::Sessions;
 use wiaj_core::snapshot::{ComposeJob, Snapshot, StateFacts};
 
+use crate::combine::PendingOp;
 use crate::tick::ScheduledJob;
 
 /// Snapshot of an online player's world and pose, refreshed at most once per server tick.
@@ -227,6 +229,22 @@ pub struct HooksState {
     pub reserved: HashSet<JarId>,
 }
 
+/// In-flight combinations / detachments and relocating cells (Plan 06 A2, C2).
+#[derive(Debug, Default)]
+pub struct CombineState {
+    /// Monotonic operation id source.
+    pub next_op: u64,
+    /// Pending operations by operation id.
+    pub ops: HashMap<u64, PendingOp>,
+    /// Compose-job token -> operation id.
+    pub token_to_op: HashMap<u64, u64>,
+    /// Compose tokens of aborted operations (their `ComposeDone` only frees the orphan snapshot).
+    pub aborted_tokens: HashSet<u64>,
+    /// Old (abandoned) cells whose occupants are being relocated: `old cell -> operation id`.
+    /// The session sync must not drop players standing in these cells (Plan 06 C2).
+    pub relocating: HashMap<i32, u64>,
+}
+
 /// Runtime state for the death-drop item spawning helper (Plan 05 B1–B2).
 #[derive(Debug, Default)]
 pub struct DropState {
@@ -285,6 +303,7 @@ struct State {
     drop: Mutex<DropState>,
     listener: Mutex<ListenerState>,
     lore: Mutex<LoreState>,
+    combine: Mutex<CombineState>,
     current_tick: AtomicU64,
 }
 
@@ -308,6 +327,7 @@ pub fn init(data_folder: String) -> Result<(), String> {
         drop: Mutex::new(DropState::default()),
         listener: Mutex::new(ListenerState::default()),
         lore: Mutex::new(LoreState::default()),
+        combine: Mutex::new(CombineState::default()),
         current_tick: AtomicU64::new(0),
     };
     STATE
@@ -468,6 +488,15 @@ pub fn with_listener<R>(f: impl FnOnce(&mut ListenerState) -> R) -> Option<R> {
 pub fn with_lore<R>(f: impl FnOnce(&mut LoreState) -> R) -> Option<R> {
     let s = STATE.get()?;
     let mut guard = s.lore.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`CombineState`].
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function.
+pub fn with_combine<R>(f: impl FnOnce(&mut CombineState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.combine.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(&mut guard))
 }
 

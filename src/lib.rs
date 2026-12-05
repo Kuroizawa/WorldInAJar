@@ -8,9 +8,12 @@
     clippy::indexing_slicing
 )]
 
+mod combine;
 mod commands;
 mod deferred;
+mod doomed;
 mod drop;
+mod entities;
 mod hooks;
 mod interior;
 mod items;

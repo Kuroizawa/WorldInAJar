@@ -12,6 +12,8 @@ use wiaj_core::config::{Config, DEFAULT_CONFIG_TOML};
 use wiaj_core::deferred::{Action, EntityBlob, ItemBlob, ItemFallback, Queue};
 use wiaj_core::face::Face;
 use wiaj_core::ids::{JarId, PlayerId};
+use wiaj_core::planner::{self, CombinationPlanner};
+use wiaj_core::record::JarRecord;
 use wiaj_core::interior_geo::CellGeo;
 use wiaj_core::item_codec;
 use wiaj_core::layout::{self, CellLayout};
@@ -24,7 +26,7 @@ use crate::interior::{content, palette, scanner};
 use crate::permissions::{self, perm};
 use crate::text::{self, msg};
 use crate::tick::{self, Budget, Job};
-use crate::{deferred, interior, items, recipes, state, storage};
+use crate::{combine, deferred, doomed, hooks, interior, items, recipes, state, storage};
 
 const STEP_TICK_ADVANCES: u32 = 1;
 const STEP_WAIT_ASYNC: u32 = 2;
@@ -37,11 +39,45 @@ const TEST_SNAPSHOT_CELL: i32 = -1;
 const TEST_COMPOSE_TARGET_CELL: i32 = -2;
 const TEST_COMPOSE_SRC_A_CELL: i32 = -3;
 const TEST_COMPOSE_SRC_B_CELL: i32 = -4;
+/// Plan 06 record-level flows: -10/-11 -> -12 (combine), -12 -> -13/-14 (detach).
+const TEST_COMBO_A_CELL: i32 = -10;
+const TEST_COMBO_B_CELL: i32 = -11;
+const TEST_COMBO_OUT_CELL: i32 = -12;
+const TEST_DETACH_REMAINING_CELL: i32 = -13;
+const TEST_DETACH_DETACHED_CELL: i32 = -14;
+const COMBO_SCALE: i32 = 16;
+/// Plan 06 completion flow: -20/-21 -> -22 through the real `combine` machinery.
+const TEST_DONE_TARGET_CELL: i32 = -20;
+const TEST_DONE_SOURCE_CELL: i32 = -21;
+const TEST_DONE_OUT_CELL: i32 = -22;
+const TEST_DONE_TARGET_ID: u128 = 0x5e1f_7e57_0000_0000_0000_0000_0000_0011;
+const TEST_DONE_SOURCE_ID: u128 = 0x5e1f_7e57_0000_0000_0000_0000_0000_0012;
+const TEST_DONE_PLAYER_1: u128 = 0x5e1f_7e57_0000_0000_0000_0000_0000_0021;
+const TEST_DONE_PLAYER_2: u128 = 0x5e1f_7e57_0000_0000_0000_0000_0000_0022;
 
 #[derive(Debug)]
 struct PendingComposeCheck {
     token: u64,
     expected_samples: [([i32; 3], u16); 3],
+}
+
+/// Which record-level flow (Plan 06 E) is waiting for compose jobs.
+#[derive(Debug)]
+enum ComboPhase {
+    Combine,
+    Detach,
+}
+
+/// Plan 06 E: a record-level combine or detach flow waiting for its `ComposeDone` token(s).
+#[derive(Debug)]
+struct ComboCheck {
+    phase: ComboPhase,
+    /// Outstanding compose tokens.
+    tokens: Vec<u64>,
+    /// Combined record (output of the combine phase, input of the detach phase).
+    combined: JarRecord,
+    /// The scratch repository both phases operate on (never the global one).
+    scratch: JarRepository,
 }
 
 #[derive(Debug)]
@@ -53,11 +89,20 @@ struct ActiveRun {
     interior_ready_done: bool,
     compose_done: bool,
     pending_compose: Option<PendingComposeCheck>,
+    combo: Option<ComboCheck>,
+    combo_done: bool,
+    /// Operation id of `combine_completion_flow` while it is pending.
+    completion_op: Option<u64>,
+    completion_done: bool,
 }
 
 impl ActiveRun {
     fn all_done(&self) -> bool {
-        self.tick_done && self.interior_ready_done && self.compose_done
+        self.tick_done
+            && self.interior_ready_done
+            && self.compose_done
+            && self.combo_done
+            && self.completion_done
     }
 }
 
@@ -220,6 +265,37 @@ pub fn run(server: &Server) {
         }
     };
 
+    // Plan 06 checks.
+    record_check(
+        &mut ok,
+        &mut fail,
+        "combine_reservation",
+        check_combine_reservation(),
+    );
+    record_check(
+        &mut ok,
+        &mut fail,
+        "doomed_flow",
+        check_doomed_flow(),
+    );
+    let (combo_done, combo) = match start_combine_flow(server) {
+        Ok(check) => (false, Some(check)),
+        Err(reason) => {
+            cleanup_combo_cells();
+            record_check(&mut ok, &mut fail, "combine_records_flow", Err(reason));
+            (true, None)
+        }
+    };
+
+    let (completion_op, completion_done) = match start_completion_flow(server) {
+        Ok(op_id) => (Some(op_id), false),
+        Err(reason) => {
+            cleanup_completion_flow();
+            record_check(&mut ok, &mut fail, "combine_completion_flow", Err(reason));
+            (None, true)
+        }
+    };
+
     info!("SELFTEST SKIP player_paths (needs a client)");
 
     let start_tick = state::current_tick();
@@ -233,15 +309,25 @@ pub fn run(server: &Server) {
             interior_ready_done: false,
             compose_done,
             pending_compose,
+            combo,
+            combo_done,
+            completion_op,
+            completion_done,
         });
     }
 
     tick::run_later(TICK_ADVANCE_DELAY, Job::SelftestStep(STEP_TICK_ADVANCES));
 }
 
-/// Callback from `Job::ComposeDone { target_cell, token }` for `compose_job_runs` (Plan 04 F).
-pub fn on_compose_done(target_cell: i32, token: u64) {
-    let pending_match = {
+/// Callback from `Job::ComposeDone { target_cell, token }` for `compose_job_runs` (Plan 04 F) and
+/// the Plan 06 record-level combine / detach flows.
+pub fn on_compose_done(server: &Server, target_cell: i32, token: u64) {
+    enum Matched {
+        Compose(PendingComposeCheck),
+        Combo(Box<ComboCheck>),
+        None,
+    }
+    let matched = {
         let mut guard = ACTIVE_RUN.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_mut() {
             Some(run)
@@ -251,35 +337,83 @@ pub fn on_compose_done(target_cell: i32, token: u64) {
                         .as_ref()
                         .is_some_and(|p| p.token == token) =>
             {
-                run.pending_compose.take()
+                run.pending_compose.take().map_or(Matched::None, Matched::Compose)
             }
-            _ => None,
+            Some(run)
+                if !run.combo_done
+                    && run.combo.as_ref().is_some_and(|c| c.tokens.contains(&token)) =>
+            {
+                run.combo.take().map_or(Matched::None, |c| Matched::Combo(Box::new(c)))
+            }
+            _ => Matched::None,
         }
     };
 
-    let Some(pending) = pending_match else {
-        return;
-    };
+    match matched {
+        Matched::None => {}
+        Matched::Compose(pending) => {
+            let result = verify_compose_result(target_cell, &pending.expected_samples);
+            cleanup_compose_test_cells();
+            finish_check("compose_job_runs", result, |run| run.compose_done = true);
+        }
+        Matched::Combo(check) => on_combo_compose_done(server, *check, token),
+    }
+}
 
-    let result = verify_compose_result(target_cell, &pending.expected_samples);
-    cleanup_compose_test_cells();
-
+/// Records one check result on the active run and prints `SELFTEST DONE` when everything ended.
+fn finish_check(name: &str, result: Result<(), String>, mark: impl FnOnce(&mut ActiveRun)) {
     let finished = {
         let mut guard = ACTIVE_RUN.lock().unwrap_or_else(|e| e.into_inner());
         let Some(run) = guard.as_mut() else {
             return;
         };
-        record_check(&mut run.ok, &mut run.fail, "compose_job_runs", result);
-        run.compose_done = true;
-        if run.all_done() {
-            guard.take()
-        } else {
-            None
-        }
+        record_check(&mut run.ok, &mut run.fail, name, result);
+        mark(run);
+        if run.all_done() { guard.take() } else { None }
     };
-
     if let Some(done_run) = finished {
         info!("SELFTEST DONE ok={} fail={}", done_run.ok, done_run.fail);
+    }
+}
+
+fn put_combo_back(check: ComboCheck) {
+    let mut guard = ACTIVE_RUN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(run) = guard.as_mut() {
+        run.combo = Some(check);
+    }
+}
+
+fn on_combo_compose_done(server: &Server, mut check: ComboCheck, token: u64) {
+    check.tokens.retain(|t| *t != token);
+    if !check.tokens.is_empty() {
+        put_combo_back(check);
+        return;
+    }
+    match check.phase {
+        ComboPhase::Combine => match verify_combine_result().and_then(|()| start_detach_flow(server, check)) {
+            Ok(next) => {
+                // `combine_records_flow` is counted as soon as its result is known; the detach
+                // phase continues in the background.
+                {
+                    let mut guard = ACTIVE_RUN.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(run) = guard.as_mut() {
+                        record_check(&mut run.ok, &mut run.fail, "combine_records_flow", Ok(()));
+                    }
+                }
+                put_combo_back(next);
+            }
+            Err(reason) => {
+                cleanup_combo_cells();
+                finish_check("combine_records_flow", Err(reason), |run| {
+                    run.combo_done = true;
+                });
+            }
+        },
+        ComboPhase::Detach => {
+            let result = verify_detach_result();
+            cleanup_combo_cells();
+            finish_check("detach_records_flow", result, |run| run.combo_done = true);
+        }
     }
 }
 
@@ -373,6 +507,33 @@ pub fn on_step(_server: &Server, step: u32) {
                     )),
                 );
                 run.compose_done = true;
+            }
+
+            if let Some(op_id) = run.completion_op
+                && (!combine::is_pending(op_id) || elapsed >= ASYNC_MAX_TICKS)
+            {
+                let result = if combine::is_pending(op_id) {
+                    let _ = combine::abort(op_id);
+                    Err(format!("combination did not complete within {elapsed} ticks"))
+                } else {
+                    verify_completion_flow()
+                };
+                cleanup_completion_flow();
+                record_check(&mut run.ok, &mut run.fail, "combine_completion_flow", result);
+                run.completion_op = None;
+                run.completion_done = true;
+            }
+
+            if !run.combo_done && elapsed >= ASYNC_MAX_TICKS {
+                let _ = run.combo.take();
+                cleanup_combo_cells();
+                record_check(
+                    &mut run.ok,
+                    &mut run.fail,
+                    "combine_records_flow",
+                    Err(format!("ComposeDone did not fire within {elapsed} ticks")),
+                );
+                run.combo_done = true;
             }
 
             if run.all_done() {
@@ -1057,6 +1218,562 @@ fn cleanup_compose_test_cells() {
     content::forget_cell(TEST_COMPOSE_TARGET_CELL);
     content::forget_cell(TEST_COMPOSE_SRC_A_CELL);
     content::forget_cell(TEST_COMPOSE_SRC_B_CELL);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plan 06 checks
+// ---------------------------------------------------------------------------------------------
+
+fn check_combine_reservation() -> Result<(), String> {
+    let a = JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_00a1);
+    let b = JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_00b2);
+    let c = JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_00c3);
+    if !hooks::reserve(a, Some(b)) {
+        return Err("first reserve(a, b) failed".to_owned());
+    }
+    if !(hooks::is_reserved(a) && hooks::is_reserved(b)) {
+        hooks::release_all(&[a, b]);
+        return Err("reserve(a, b) did not reserve both ids".to_owned());
+    }
+    let second_a = hooks::reserve(a, None);
+    let second_b = hooks::reserve(b, None);
+    let third = hooks::reserve(c, Some(a));
+    let c_leaked = hooks::is_reserved(c);
+    hooks::release(a, Some(b)); // no records -> no CheckDeleted job
+    let leftover = hooks::is_reserved(a) || hooks::is_reserved(b);
+    if second_a || second_b || third {
+        return Err("a second reservation of an already reserved jar was accepted".to_owned());
+    }
+    if c_leaked {
+        hooks::release_all(&[c]);
+        return Err("a failed reserve(c, a) left c reserved".to_owned());
+    }
+    if leftover {
+        return Err("release did not clear the reservation".to_owned());
+    }
+    if !hooks::reserve_extra(c) || hooks::reserve_extra(c) {
+        hooks::release_all(&[c]);
+        return Err("reserve_extra semantics are wrong".to_owned());
+    }
+    hooks::release_all(&[c]);
+    if hooks::is_reserved(c) {
+        return Err("release_all did not clear the extra reservation".to_owned());
+    }
+    if combine::pending_count() != 0 {
+        info!("SELFTEST INFO combine_reservation: {} real operation(s) pending", combine::pending_count());
+    }
+    Ok(())
+}
+
+fn check_doomed_flow() -> Result<(), String> {
+    use wiaj_core::doomed::GRACE_TICKS;
+    // `saw` on an empty list must be a no-op without touching anything else.
+    doomed::saw(JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_00d4));
+
+    let mut scratch = JarRepository::empty();
+    let id = JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_00e5);
+    scratch
+        .create_carried(
+            id,
+            None,
+            "selftest",
+            0,
+            0,
+            0,
+            None,
+            0,
+            0,
+            0,
+            COMBO_SCALE,
+            &JarAssembly::single(),
+        )
+        .map_err(|e| e.to_string())?;
+    if !scratch.doom_add(id, GRACE_TICKS) {
+        return Err("doom_add refused an existing jar".to_owned());
+    }
+    let json = scratch.to_json();
+    let loaded = JarRepository::from_json(&json).map_err(|e| e.to_string())?;
+    if loaded.repo.doomed().remaining(id) != Some(GRACE_TICKS) {
+        return Err("doomed list did not survive the jars.json roundtrip".to_owned());
+    }
+    let mut repo = loaded.repo;
+    if !repo.doom_advance(GRACE_TICKS - 1).is_empty() {
+        return Err("doomed jar expired early".to_owned());
+    }
+    if repo.doom_advance(1) != vec![id] {
+        return Err("doomed jar did not expire on time".to_owned());
+    }
+    Ok(())
+}
+
+fn combo_state(name: &str) -> Result<u16, String> {
+    palette::string_to_state(name).ok_or_else(|| format!("failed to resolve {name}"))
+}
+
+fn test_geo(assembly: &JarAssembly) -> CellGeo {
+    CellGeo {
+        min: [0, 64, 0],
+        scale: COMBO_SCALE,
+        assembly: assembly.clone(),
+    }
+}
+
+/// `combine_records_flow` (Plan 06 E): the record-level flow of an attachment against a scratch
+/// repository: planner -> portal/offset math -> `replace_in_new_cell` -> the real
+/// `compose_into` job path for cells -10/-11 -> -12.
+fn start_combine_flow(server: &Server) -> Result<ComboCheck, String> {
+    let stone = combo_state("minecraft:stone")?;
+    let dirt = combo_state("minecraft:dirt")?;
+    let barrier = combo_state("minecraft:barrier")?;
+
+    let mut scratch = JarRepository::empty();
+    let target = scratch
+        .create(
+            JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_0001),
+            None,
+            "selftest",
+            100,
+            64,
+            100,
+            Face::North,
+            COMBO_SCALE,
+            &JarAssembly::single(),
+        )
+        .map_err(|e| e.to_string())?;
+    let source = scratch
+        .create_carried(
+            JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_0002),
+            None,
+            "selftest",
+            0,
+            0,
+            0,
+            None,
+            0,
+            0,
+            0,
+            COMBO_SCALE,
+            &JarAssembly::single(),
+        )
+        .map_err(|e| e.to_string())?;
+
+    let candidates = CombinationPlanner::attachment_candidates(
+        &target,
+        100,
+        64,
+        100,
+        Face::East,
+        source.assembly(),
+        9,
+        320,
+        256,
+    );
+    let plan = candidates
+        .first()
+        .ok_or_else(|| "planner returned no candidate".to_owned())?;
+    let (face, cell, adopted) = planner::combined_portal(&target, Some(&source), plan);
+    if face != Some(Face::North) || cell != [0, 0, 0] || adopted {
+        return Err(format!("unexpected combined portal {face:?} {cell:?} adopted={adopted}"));
+    }
+    let offsets = planner::attachment_offsets(&target, plan);
+    if offsets.target_offset != [0, 0, 0] || offsets.source_offset != [1, 0, 0] {
+        return Err(format!("unexpected offsets {offsets:?}"));
+    }
+    let combined = scratch
+        .replace_in_new_cell(
+            &target,
+            "selftest",
+            offsets.global_min[0],
+            offsets.global_min[1],
+            offsets.global_min[2],
+            face,
+            cell[0],
+            cell[1],
+            cell[2],
+            plan.global(),
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+    if combined.id() != target.id() || combined.cell() == target.cell() || combined.width() != 2 {
+        return Err("replace_in_new_cell did not keep the id / allocate a new cell".to_owned());
+    }
+
+    let mut snap_a = Snapshot::new(COMBO_SCALE);
+    snap_a.set([2, 2, 2], stone);
+    snap_a.set([15, 5, 5], barrier); // east wall of the target (joined face)
+    let mut snap_b = Snapshot::new(COMBO_SCALE);
+    snap_b.set([3, 4, 5], dirt);
+    snap_b.set([0, 5, 5], barrier); // west wall of the source (joined face)
+    content::put(TEST_COMBO_A_CELL, snap_a);
+    content::put(TEST_COMBO_B_CELL, snap_b);
+
+    let sources = [
+        content::ComposeSource {
+            cell: TEST_COMBO_A_CELL,
+            jar_id: None,
+            source_geo: test_geo(target.assembly()),
+            offset_cells: offsets.target_offset,
+            cells: target.assembly().cells().to_vec(),
+        },
+        content::ComposeSource {
+            cell: TEST_COMBO_B_CELL,
+            jar_id: None,
+            source_geo: test_geo(source.assembly()),
+            offset_cells: offsets.source_offset,
+            cells: source.assembly().cells().to_vec(),
+        },
+    ];
+    let token = content::compose_into(
+        server,
+        TEST_COMBO_OUT_CELL,
+        test_geo(combined.assembly()),
+        &sources,
+    )?;
+    Ok(ComboCheck {
+        phase: ComboPhase::Combine,
+        tokens: vec![token],
+        combined,
+        scratch,
+    })
+}
+
+fn expect_blocks(cell: i32, present: &[([i32; 3], u16)], air: &[[i32; 3]]) -> Result<(), String> {
+    content::with_snapshot(cell, |opt| {
+        let Some(snap) = opt else {
+            return Err(format!("snapshot of cell {cell} missing"));
+        };
+        for &(pos, want) in present {
+            let got = snap.get(pos);
+            if got != want {
+                return Err(format!("cell {cell}: block at {pos:?} is {got}, expected {want}"));
+            }
+        }
+        for &pos in air {
+            let got = snap.get(pos);
+            if got != AIR_STATE {
+                return Err(format!("cell {cell}: block at {pos:?} is {got}, expected air"));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn verify_combine_result() -> Result<(), String> {
+    let stone = combo_state("minecraft:stone")?;
+    let dirt = combo_state("minecraft:dirt")?;
+    // Blocks of both sources at the planned offsets (source B shifted by one cell = 16 blocks);
+    // the joined face (x = 15 | x = 16) carries no barrier remnant.
+    expect_blocks(
+        TEST_COMBO_OUT_CELL,
+        &[([2, 2, 2], stone), ([COMBO_SCALE + 3, 4, 5], dirt)],
+        &[[15, 5, 5], [16, 5, 5]],
+    )
+}
+
+/// `detach_records_flow` (Plan 06 E): detaches the source part again: planner -> records ->
+/// two compose jobs (-12 -> -13 remaining, -12 -> -14 detached) sharing a countdown.
+fn start_detach_flow(server: &Server, check: ComboCheck) -> Result<ComboCheck, String> {
+    let ComboCheck {
+        mut scratch,
+        combined,
+        ..
+    } = check;
+    let plan = CombinationPlanner::detach(&combined, 1, 0, 0)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "no detachment plan".to_owned())?;
+    if plan.remaining_portal != Some(Face::North) || plan.detached_portal.is_some() {
+        return Err("the portal did not stay with the remaining jar".to_owned());
+    }
+    let part = plan.detached_part;
+    let remaining = scratch
+        .replace_in_new_cell(
+            &combined,
+            "selftest",
+            combined.x().wrapping_add(plan.shift_x),
+            combined.y().wrapping_add(plan.shift_y),
+            combined.z().wrapping_add(plan.shift_z),
+            plan.remaining_portal,
+            plan.remaining_portal_x,
+            plan.remaining_portal_y,
+            plan.remaining_portal_z,
+            &plan.remaining,
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+    let detached = scratch
+        .create_carried(
+            JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_0003),
+            None,
+            "selftest",
+            combined.x().wrapping_add(part.x()),
+            combined.y().wrapping_add(part.y()),
+            combined.z().wrapping_add(part.z()),
+            plan.detached_portal,
+            plan.detached_portal_x,
+            plan.detached_portal_y,
+            plan.detached_portal_z,
+            combined.scale(),
+            &plan.detached,
+        )
+        .map_err(|e| e.to_string())?;
+    if remaining.id() != combined.id() || remaining.cell() == combined.cell() || detached.placed()
+    {
+        return Err("detached records are inconsistent".to_owned());
+    }
+
+    let old_geo = test_geo(combined.assembly());
+    let t_detached = content::compose_into(
+        server,
+        TEST_DETACH_DETACHED_CELL,
+        test_geo(detached.assembly()),
+        &[content::ComposeSource {
+            cell: TEST_COMBO_OUT_CELL,
+            jar_id: None,
+            source_geo: old_geo.clone(),
+            offset_cells: [
+                part.x().wrapping_neg(),
+                part.y().wrapping_neg(),
+                part.z().wrapping_neg(),
+            ],
+            cells: plan.detached_cells.iter().copied().collect(),
+        }],
+    )?;
+    let t_remaining = content::compose_into(
+        server,
+        TEST_DETACH_REMAINING_CELL,
+        test_geo(remaining.assembly()),
+        &[content::ComposeSource {
+            cell: TEST_COMBO_OUT_CELL,
+            jar_id: None,
+            source_geo: old_geo,
+            offset_cells: [
+                plan.shift_x.wrapping_neg(),
+                plan.shift_y.wrapping_neg(),
+                plan.shift_z.wrapping_neg(),
+            ],
+            cells: plan.remaining_cells.iter().copied().collect(),
+        }],
+    )?;
+    Ok(ComboCheck {
+        phase: ComboPhase::Detach,
+        tokens: vec![t_detached, t_remaining],
+        combined,
+        scratch,
+    })
+}
+
+fn verify_detach_result() -> Result<(), String> {
+    let stone = combo_state("minecraft:stone")?;
+    let dirt = combo_state("minecraft:dirt")?;
+    expect_blocks(
+        TEST_DETACH_REMAINING_CELL,
+        &[([2, 2, 2], stone)],
+        &[[COMBO_SCALE + 3, 4, 5], [3, 4, 5]],
+    )?;
+    expect_blocks(
+        TEST_DETACH_DETACHED_CELL,
+        &[([3, 4, 5], dirt)],
+        &[[2, 2, 2]],
+    )
+}
+
+/// `combine_completion_flow` (Plan 06 A2 completion, C1): registers a real [`combine`] operation
+/// whose records exist only in memory (negative cells, never in the global repository), runs
+/// the real compose job and lets `ComposeDone` drive `combine::finish`. Two fake **offline**
+/// sessions (one per old cell) must be relocated to the matching position of the new cell, the
+/// old snapshots forgotten and the reservation released.
+fn start_completion_flow(server: &Server) -> Result<u64, String> {
+    use wiaj_core::relocate::RelocTarget;
+
+    let stone = combo_state("minecraft:stone")?;
+    let dirt = combo_state("minecraft:dirt")?;
+    let tid = JarId::from_u128(TEST_DONE_TARGET_ID);
+    let sid = JarId::from_u128(TEST_DONE_SOURCE_ID);
+    let single = JarAssembly::single();
+    let wide = JarAssembly::cuboid(2, 1, 1).map_err(|e| e.to_string())?;
+    let make = |id: JarId, cell: i32, door: Option<Face>, assembly: &JarAssembly, placed: bool| {
+        JarRecord::new(
+            id,
+            None,
+            "selftest",
+            100,
+            64,
+            100,
+            door,
+            0,
+            0,
+            0,
+            cell,
+            COMBO_SCALE,
+            assembly.parts().to_vec(),
+            placed,
+        )
+        .map_err(|e| e.to_string())
+    };
+    let target = make(tid, TEST_DONE_TARGET_CELL, Some(Face::North), &single, true)?;
+    let source = make(sid, TEST_DONE_SOURCE_CELL, None, &single, false)?;
+    let combined = make(tid, TEST_DONE_OUT_CELL, Some(Face::North), &wide, true)?;
+
+    let old_geo = test_geo(&single);
+    let new_geo = CellGeo {
+        min: [1000, 64, 0],
+        scale: COMBO_SCALE,
+        assembly: wide.clone(),
+    };
+    let cells_of = |a: &JarAssembly| -> std::collections::HashSet<Cell> {
+        a.cells().iter().copied().collect()
+    };
+
+    let mut snap_t = Snapshot::new(COMBO_SCALE);
+    snap_t.set([2, 2, 2], stone);
+    let mut snap_s = Snapshot::new(COMBO_SCALE);
+    snap_s.set([3, 4, 5], dirt);
+    content::put(TEST_DONE_TARGET_CELL, snap_t);
+    content::put(TEST_DONE_SOURCE_CELL, snap_s);
+
+    if !hooks::reserve(tid, Some(sid)) {
+        return Err("could not reserve the test jars".to_owned());
+    }
+    let session = |pos: [f64; 3]| Session {
+        jar: tid,
+        pos,
+        yaw: 10.0,
+        pitch: 5.0,
+        pending_until: None,
+    };
+    state::with_sessions(|s| {
+        s.insert(PlayerId::from_u128(TEST_DONE_PLAYER_1), session([5.5, 66.0, 5.5]));
+        s.insert(
+            PlayerId::from_u128(TEST_DONE_PLAYER_2),
+            Session {
+                jar: sid,
+                ..session([3.5, 66.0, 3.5])
+            },
+        );
+    });
+
+    let op = combine::PendingOp {
+        kind: combine::OpKind::Attach {
+            target: target.clone(),
+            combined: combined.clone(),
+            source: Some(source.clone()),
+        },
+        old_cells: vec![
+            combine::OldCell {
+                old_jar: tid,
+                old_cell: TEST_DONE_TARGET_CELL,
+                old_geo: old_geo.clone(),
+                targets: vec![RelocTarget {
+                    jar: tid,
+                    new_geo: new_geo.clone(),
+                    offset_cells: [0, 0, 0],
+                    cells: cells_of(&single),
+                }],
+            },
+            combine::OldCell {
+                old_jar: sid,
+                old_cell: TEST_DONE_SOURCE_CELL,
+                old_geo: old_geo.clone(),
+                targets: vec![RelocTarget {
+                    jar: tid,
+                    new_geo: new_geo.clone(),
+                    offset_cells: [1, 0, 0],
+                    cells: cells_of(&single),
+                }],
+            },
+        ],
+        tokens_left: 0,
+        fallback: tid,
+    };
+    let op_id = combine::begin(op).ok_or_else(|| "combine::begin failed".to_owned())?;
+    let sources = [
+        content::ComposeSource {
+            cell: TEST_DONE_TARGET_CELL,
+            jar_id: None,
+            source_geo: old_geo.clone(),
+            offset_cells: [0, 0, 0],
+            cells: single.cells().to_vec(),
+        },
+        content::ComposeSource {
+            cell: TEST_DONE_SOURCE_CELL,
+            jar_id: None,
+            source_geo: old_geo,
+            offset_cells: [1, 0, 0],
+            cells: single.cells().to_vec(),
+        },
+    ];
+    match content::compose_into(server, TEST_DONE_OUT_CELL, new_geo, &sources) {
+        Ok(token) => {
+            combine::register_token(op_id, token);
+            Ok(op_id)
+        }
+        Err(err) => {
+            let _ = combine::abort(op_id);
+            Err(err)
+        }
+    }
+}
+
+fn verify_completion_flow() -> Result<(), String> {
+    let stone = combo_state("minecraft:stone")?;
+    let dirt = combo_state("minecraft:dirt")?;
+    let tid = JarId::from_u128(TEST_DONE_TARGET_ID);
+    let sid = JarId::from_u128(TEST_DONE_SOURCE_ID);
+
+    let p1 = state::with_sessions(|s| s.get(PlayerId::from_u128(TEST_DONE_PLAYER_1)).cloned())
+        .flatten()
+        .ok_or_else(|| "session of occupant 1 vanished".to_owned())?;
+    // Target part: offset 0 -> x + 1000.
+    if p1.jar != tid || p1.pos != [1005.5, 66.0, 5.5] || p1.pending_until.is_some() {
+        return Err(format!("occupant 1 relocated wrongly: {p1:?}"));
+    }
+    let p2 = state::with_sessions(|s| s.get(PlayerId::from_u128(TEST_DONE_PLAYER_2)).cloned())
+        .flatten()
+        .ok_or_else(|| "session of occupant 2 vanished".to_owned())?;
+    // Source part: offset 1 cell (16 blocks) -> x + 1000 + 16, and the source id is gone.
+    if p2.jar != tid || p2.pos != [1019.5, 66.0, 3.5] || (p2.yaw - 10.0).abs() > f32::EPSILON {
+        return Err(format!("occupant 2 relocated wrongly: {p2:?}"));
+    }
+    if hooks::is_reserved(tid) || hooks::is_reserved(sid) {
+        return Err("the reservation was not released".to_owned());
+    }
+    for cell in [TEST_DONE_TARGET_CELL, TEST_DONE_SOURCE_CELL] {
+        let gone = content::with_snapshot(cell, |o| o.is_none());
+        if !gone {
+            return Err(format!("old snapshot of cell {cell} was not forgotten"));
+        }
+    }
+    expect_blocks(
+        TEST_DONE_OUT_CELL,
+        &[([2, 2, 2], stone), ([COMBO_SCALE + 3, 4, 5], dirt)],
+        &[],
+    )
+}
+
+fn cleanup_completion_flow() {
+    state::with_sessions(|s| {
+        s.remove(PlayerId::from_u128(TEST_DONE_PLAYER_1));
+        s.remove(PlayerId::from_u128(TEST_DONE_PLAYER_2));
+    });
+    hooks::release_all(&[
+        JarId::from_u128(TEST_DONE_TARGET_ID),
+        JarId::from_u128(TEST_DONE_SOURCE_ID),
+    ]);
+    for cell in [TEST_DONE_TARGET_CELL, TEST_DONE_SOURCE_CELL, TEST_DONE_OUT_CELL] {
+        content::forget_cell(cell);
+    }
+}
+
+fn cleanup_combo_cells() {
+    for cell in [
+        TEST_COMBO_A_CELL,
+        TEST_COMBO_B_CELL,
+        TEST_COMBO_OUT_CELL,
+        TEST_DETACH_REMAINING_CELL,
+        TEST_DETACH_DETACHED_CELL,
+    ] {
+        content::forget_cell(cell);
+    }
 }
 
 fn check_deferred_roundtrip() -> Result<(), String> {

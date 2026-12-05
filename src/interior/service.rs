@@ -41,6 +41,8 @@ pub enum ExitResult {
     Exited,
     NotInside,
     Clogged,
+    /// The jar (or the cell the player stands in) is being combined / detached (Plan 06 F).
+    NotReady,
 }
 
 /// Enters `jar` through its portal (spec02 §3.9.1, Plan 03 C2).
@@ -62,7 +64,7 @@ pub fn force_enter(server: &Server, player: &Player, jar: &JarRecord) -> bool {
 }
 
 fn enter_inner(server: &Server, player: &Player, jar: &JarRecord) -> bool {
-    if !world::ready() {
+    if !world::ready() || crate::hooks::is_reserved(jar.id()) {
         return false;
     }
     let poisoned = state::with_repo(|r| r.is_poisoned()).unwrap_or(true);
@@ -125,6 +127,9 @@ fn enter_inner(server: &Server, player: &Player, jar: &JarRecord) -> bool {
 
 /// Attempts a normal exit from the jar `player` is currently inside (spec02 §3.9.4, Plan 03 C3).
 pub fn exit(server: &Server, player: &Player) -> ExitResult {
+    if player_busy(player) {
+        return ExitResult::NotReady;
+    }
     let Some(jar) = sync_player_now(server, player) else {
         return ExitResult::NotInside;
     };
@@ -150,6 +155,19 @@ pub fn exit(server: &Server, player: &Player) -> ExitResult {
     forget(player);
     maybe_finalize_if_empty(server, jar.id(), jar.cell());
     ExitResult::Exited
+}
+
+/// Whether `player` is inside a jar that is being combined / detached right now: their session
+/// jar is reserved, or they stand in an abandoned cell whose occupants are being relocated
+/// (Plan 06 C2, F). Exiting is refused meanwhile (`ExitResult::NotReady`).
+#[must_use]
+pub fn player_busy(player: &Player) -> bool {
+    let player_id = state::player_id_from_uuid(player.get_id());
+    if session_jar(player_id).is_some_and(crate::hooks::is_reserved) {
+        return true;
+    }
+    let pos = player.get_position();
+    crate::combine::is_relocating_position([pos.0, pos.1, pos.2])
 }
 
 /// Returns whether `jar`'s outside portal doorway is clogged or unavailable (spec02 §3.9.4,
@@ -287,6 +305,10 @@ pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
             Some(jar)
         }
         None => {
+            // Plan 06 C2: an occupant of a cell that is being relocated keeps their session.
+            if crate::combine::is_relocating_position(pos) {
+                return None;
+            }
             let removed_jar = state::with_sessions(|sessions| {
                 sessions.remove(player_id).map(|s| s.jar)
             })
@@ -368,6 +390,11 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                     }
                 }
                 None => {
+                    // Plan 06 C2: a player standing in an abandoned cell that is being relocated
+                    // keeps their session until the relocation teleport lands.
+                    if crate::combine::is_relocating_position(snap.pos) {
+                        continue;
+                    }
                     // Player is in the interior world outside every jar cell: keep no session.
                     let removed = state::with_sessions(|sessions| {
                         sessions.remove(snap.id).map(|s| s.jar)
@@ -589,6 +616,23 @@ pub fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) {
         return;
     };
 
+    // Plan 06 F: never restore into a jar that is being combined / detached; its new cell is
+    // not composed yet (the relocation at completion rewrites the session). Retry later.
+    if crate::hooks::is_reserved(jar.id()) {
+        if attempt < REJOIN_MAX_ATTEMPTS {
+            tick::run_later(
+                REJOIN_RETRY_DELAY_TICKS,
+                Job::RestoreSession {
+                    player: player_id,
+                    attempt: attempt.saturating_add(1),
+                },
+            );
+        } else {
+            warn!("Could not restore interior session for {player_id}: jar {} is still being changed", jar.id());
+        }
+        return;
+    }
+
     let active_layout = world::active_layout();
     let geo = CellGeo::from_record_with_layout(
         &jar,
@@ -715,6 +759,16 @@ pub fn destroy(server: &Server, jar: &JarRecord) {
 
     scanner::forget_jar(jar.id(), jar.cell());
     content::forget_cell(jar.cell());
+}
+
+/// Forgets an abandoned cell after a structural change (spec02 §3.8.7 `destroyCell`, adapted):
+/// drops its scanner occupancy and snapshot (memory and file). No block is wiped: the cell index
+/// is never reused (Plan 06 A2 step 11.1).
+pub fn destroy_cell(cell: i32) {
+    state::with_scanner(|s| {
+        s.occupied_cells.remove(&cell);
+    });
+    content::forget_cell(cell);
 }
 
 /// Finalizes and marks `jar_id` empty in the live scanner if no confirmed online occupants remain

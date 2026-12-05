@@ -57,7 +57,6 @@ pub mod msg {
     pub const ADMIN_INFO_OCCUPANTS_PREFIX: &str = "§7Occupants: §e";
 
     // Plan 05 additions (spec03 §A.36 verbatim)
-    pub const NOT_AVAILABLE_YET: &str = FEATURE_NOT_AVAILABLE;
     pub const INVALID_ASSEMBLY: &str = "§cThis jar has invalid assembly data.";
     pub const JAR_STILL_BEING_CHANGED: &str = "§cThat jar is still being changed.";
     pub const NOT_ENOUGH_SPACE_PREFIX: &str = "§cThere is not enough empty space for this ";
@@ -72,6 +71,25 @@ pub mod msg {
     pub const PORTAL_NEEDS_EXPOSED_FACE: &str =
         "§cA portal side can only be installed on an exposed face.";
     pub const PORTAL_INSTALLED: &str = "§aPortal side installed.";
+
+    // Plan 06 additions (spec03 §A.36 verbatim)
+    pub const TARGET_NOT_READY: &str = "§cThe target jar world is not ready yet. Please wait.";
+    pub const SIDE_ALREADY_JOINED: &str = "§cThat side is already joined to this jar.";
+    pub const REMOVE_PORTAL_BEFORE_ATTACH: &str =
+        "§cRemove the portal side before attaching a jar there.";
+    pub const CANNOT_ATTACH: &str = "§cThat jar cannot be attached.";
+    pub const DIFFERENT_SCALES: &str =
+        "§cJars created with different interior scales cannot be attached.";
+    pub const HELD_NOT_READY: &str =
+        "§cThe held jar world is not ready yet. Please wait before combining it.";
+    pub const ONE_BEING_CHANGED: &str = "§cOne of those jars is already being changed.";
+    pub const DOES_NOT_FIT: &str =
+        "§cThe held jar does not fit on that side or exceeds the size limit.";
+    pub const JAR_ATTACHED: &str =
+        "§aJar attached. Its interior is being prepared in the background.";
+    pub const JAR_ALREADY_BEING_CHANGED: &str = "§cThat jar is already being changed.";
+    pub const JAR_PART_DETACHED: &str =
+        "§aJar part detached. Its interior is being prepared in the background.";
 
     /// Every constant message in this module, verified by `/jar selftest`.
     pub const ALL_CONSTANTS: &[&str] = &[
@@ -127,6 +145,17 @@ pub mod msg {
         ALREADY_HAS_PORTAL,
         PORTAL_NEEDS_EXPOSED_FACE,
         PORTAL_INSTALLED,
+        TARGET_NOT_READY,
+        SIDE_ALREADY_JOINED,
+        REMOVE_PORTAL_BEFORE_ATTACH,
+        CANNOT_ATTACH,
+        DIFFERENT_SCALES,
+        HELD_NOT_READY,
+        ONE_BEING_CHANGED,
+        DOES_NOT_FIT,
+        JAR_ATTACHED,
+        JAR_ALREADY_BEING_CHANGED,
+        JAR_PART_DETACHED,
     ];
 
     /// Formats `§cThere is not enough empty space for this <W>x<H>x<D> jar assembly.`.

@@ -101,6 +101,10 @@ fn handle_glass(mut event: EventData<BlockPlaceEvent>) -> EventData<BlockPlaceEv
     let stored_id = items::jar_id(&stack);
     let existing_jar: Option<JarRecord> =
         stored_id.and_then(|id| state::with_repo(|r| r.by_id(id).cloned()).flatten());
+    if let Some(id) = stored_id {
+        // The plugin saw this jar's item: it is no longer a deletion candidate (Plan 06 D2).
+        crate::doomed::saw(id);
+    }
 
     // Step 6: refuse while the jar is reserved by a combination / detachment.
     if let Some(jar) = existing_jar.as_ref()

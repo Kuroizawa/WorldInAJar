@@ -10,7 +10,7 @@ use tracing::warn;
 use wiaj_core::ids::{JarId, PlayerId};
 
 use crate::state::PlayerSnapshot;
-use crate::{deferred, interior, listener, lore, recipes, selftest, state, storage};
+use crate::{combine, deferred, doomed, interior, listener, lore, recipes, selftest, state, storage};
 
 /// Hard cap on delayed jobs executed in a single server tick (Plan C4).
 const MAX_JOBS_PER_TICK: usize = 256;
@@ -45,6 +45,11 @@ pub enum Job {
     /// Verifies and repairs the glass footprint of every jar with a block near `pos` after an
     /// explosion (Plan 05 F3).
     IntegrityNear { pos: [i32; 3] },
+    /// Java `checkDeletedNextTick(id)` after a failed combination (Plan 06 D1, spec03 §A.33).
+    CheckDeleted(JarId),
+    /// Ends the "relocating" guard of an abandoned cell a while after its occupants were moved
+    /// (Plan 06 C2).
+    EndRelocation { cell: i32, op: u64 },
 }
 
 /// Queue entry ordered as a min-heap on `(due_tick, seq)` inside `BinaryHeap`.
@@ -128,6 +133,7 @@ const PHASES: &[fn(&Server, &mut Budget)] = &[
     listener::protect::tick_integrity_sweep,
     listener::protect::tick_rename_poll,
     lore::tick_lore,
+    doomed::tick_doomed,
     interior::content::tick_flush,
     storage::tick_flush,
 ];
@@ -286,7 +292,9 @@ fn phase_delayed_jobs(server: &Server, budget: &mut Budget) {
                 interior::content::step_compose(server, budget);
             }
             Job::ComposeDone { target_cell, token } => {
-                interior::content::on_compose_done(target_cell, token);
+                if !combine::on_compose_done(server, target_cell, token) {
+                    interior::content::on_compose_done(server, target_cell, token);
+                }
             }
             Job::SelftestStep(step) => {
                 selftest::on_step(server, step);
@@ -304,6 +312,12 @@ fn phase_delayed_jobs(server: &Server, budget: &mut Budget) {
             }
             Job::IntegrityNear { pos } => {
                 listener::protect::integrity_near(server, pos);
+            }
+            Job::CheckDeleted(id) => {
+                doomed::check_deleted(server, id);
+            }
+            Job::EndRelocation { cell, op } => {
+                combine::end_relocation(server, cell, op);
             }
         }
     }

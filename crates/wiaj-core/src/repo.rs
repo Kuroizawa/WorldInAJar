@@ -5,6 +5,7 @@
 //! Java: `JarRepository` (adapted per plan R6: JSON schema, quarantine, O(1) footprint index).
 
 use crate::assembly::{JarAssembly, JarPart};
+use crate::doomed::DoomedList;
 use crate::error::CoreError;
 use crate::face::Face;
 use crate::ids::{JarId, PlayerId};
@@ -125,6 +126,7 @@ pub struct JarRepository {
     world_ids: HashMap<String, u32>,
     next_world_id: u32,
     footprint: HashMap<(u32, i32, i32, i32), FootprintEntry>,
+    doomed: DoomedList,
 }
 
 impl Default for JarRepository {
@@ -151,6 +153,7 @@ impl JarRepository {
             world_ids: HashMap::new(),
             next_world_id: 0,
             footprint: HashMap::new(),
+            doomed: DoomedList::new(),
         }
     }
 
@@ -256,6 +259,14 @@ impl JarRepository {
             }
         }
 
+        if let Some(doomed_val) = obj.get("doomed") {
+            let (list, bad) = DoomedList::from_value(doomed_val);
+            if bad > 0 {
+                skipped.push(format!("Skipped {bad} invalid entr(ies) of the 'doomed' list"));
+            }
+            repo.doomed = list;
+        }
+
         repo.next_cell = max_next_cell;
         repo.dirty = false;
         Ok(LoadOutcome { repo, skipped })
@@ -281,6 +292,9 @@ impl JarRepository {
         }
         let jars: Vec<Value> = self.records.values().map(record_to_json).collect();
         root.insert("jars".to_owned(), Value::Array(jars));
+        if !self.doomed.is_empty() {
+            root.insert("doomed".to_owned(), self.doomed.to_value());
+        }
         if !self.quarantined.is_empty() {
             root.insert(
                 "quarantined".to_owned(),
@@ -512,6 +526,7 @@ impl JarRepository {
     /// Java: `JarRepository.remove`.
     pub fn remove(&mut self, id: JarId) -> Option<JarRecord> {
         let removed = self.records.remove(&id)?;
+        self.doomed.remove(id);
         self.portal_ids.remove(&id);
         if self.cell_index.get(&removed.cell()) == Some(&id) {
             self.cell_index.remove(&removed.cell());
@@ -519,6 +534,47 @@ impl JarRepository {
         self.remove_footprint(&removed);
         self.dirty = true;
         Some(removed)
+    }
+
+    /// The persisted doomed list (jars awaiting a deletion verdict, Plan 06 D2).
+    #[must_use]
+    pub const fn doomed(&self) -> &DoomedList {
+        &self.doomed
+    }
+
+    /// Lists `id` as doomed for `grace` ticks. Returns `false` if it was already listed or does
+    /// not exist. Marks the repository dirty when added.
+    pub fn doom_add(&mut self, id: JarId, grace: u64) -> bool {
+        if !self.records.contains_key(&id) || !self.doomed.add(id, grace) {
+            return false;
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Takes `id` off the doomed list. Returns whether it was listed; marks dirty when it was.
+    pub fn doom_remove(&mut self, id: JarId) -> bool {
+        if self.doomed.is_empty() {
+            return false;
+        }
+        let removed = self.doomed.remove(id);
+        if removed {
+            self.dirty = true;
+        }
+        removed
+    }
+
+    /// Advances all doomed countdowns by `ticks`; returns the jars whose grace period ended
+    /// (already removed from the list). Marks dirty when any expired.
+    pub fn doom_advance(&mut self, ticks: u64) -> Vec<JarId> {
+        if self.doomed.is_empty() {
+            return Vec::new();
+        }
+        let expired = self.doomed.advance(ticks);
+        if !expired.is_empty() {
+            self.dirty = true;
+        }
+        expired
     }
 
     /// Looks up a jar record by id.
@@ -1892,5 +1948,68 @@ mod tests {
         assert!(repo.placed_near_any_world([110, 70, 105], 16, 1).is_empty(), "world over the cap is skipped");
         assert!(repo.placed_near_any_world([110, 70, 105], -1, 64).is_empty());
         assert!(repo.placed_near_any_world([200, 70, 200], 16, 64).is_empty());
+    }
+
+    #[test]
+    fn doomed_list_persists_and_is_cleared_with_the_jar() {
+        let mut repo = JarRepository::empty();
+        let a = jid(1);
+        let b = jid(2);
+        repo.create(a, None, "world", 0, 64, 0, Face::North, 32, &JarAssembly::single()).unwrap();
+        repo.create_carried(b, None, "world", 0, 64, 0, None, 0, 0, 0, 32, &JarAssembly::single())
+            .unwrap();
+        let _ = repo.take_dirty();
+        assert!(!repo.doom_add(jid(99), 100), "unknown jar cannot be doomed");
+        assert!(repo.doom_add(b, 500));
+        assert!(repo.is_dirty());
+        assert!(!repo.doom_add(b, 900), "already listed");
+        let json = repo.to_json();
+        assert!(json.contains("\"doomed\""));
+        let loaded = JarRepository::from_json(&json).unwrap();
+        assert!(loaded.skipped.is_empty());
+        assert_eq!(loaded.repo.doomed().remaining(b), Some(500));
+        assert!(!loaded.repo.is_dirty());
+        assert_eq!(loaded.repo.to_json(), json);
+
+        let mut repo = loaded.repo;
+        assert!(repo.doom_advance(499).is_empty());
+        assert_eq!(repo.doomed().remaining(b), Some(1));
+        assert_eq!(repo.doom_advance(1), vec![b]);
+        assert!(repo.doomed().is_empty());
+        // No "doomed" key when empty.
+        assert!(!repo.to_json().contains("doomed"));
+
+        assert!(repo.doom_add(b, 10));
+        assert!(repo.doom_remove(b));
+        assert!(!repo.doom_remove(b));
+        assert!(repo.doom_add(b, 10));
+        repo.remove(b);
+        assert!(repo.doomed().is_empty(), "removing a jar drops it from the list");
+    }
+
+    #[test]
+    fn replace_in_new_cell_keeps_id_and_moves_cell_index() {
+        let mut repo = JarRepository::empty();
+        let a = jid(7);
+        let old = repo
+            .create(a, Some(pid(1)), "world", 10, 64, 10, Face::North, 32, &JarAssembly::single())
+            .unwrap();
+        repo.rename(a, Some("Keep"));
+        let wide = JarAssembly::cuboid(2, 1, 1).unwrap();
+        let new = repo
+            .replace_in_new_cell(&old, "world", 9, 64, 10, Some(Face::North), 1, 0, 0, &wide, true)
+            .unwrap();
+        assert_eq!(new.id(), a);
+        assert_ne!(new.cell(), old.cell());
+        assert_eq!(new.name(), Some("Keep"));
+        assert!(repo.by_cell(old.cell()).is_none(), "old cell is abandoned");
+        assert_eq!(repo.by_cell(new.cell()).map(JarRecord::id), Some(a));
+        assert_eq!(repo.next_cell(), new.cell() + 1);
+        // Restoring the old record (rollback) swaps the cell index back.
+        repo.put(old.clone());
+        assert_eq!(repo.by_cell(old.cell()).map(JarRecord::id), Some(a));
+        assert!(repo.by_cell(new.cell()).is_none());
+        assert_eq!(repo.placed_at("world", 10, 64, 10).map(JarRecord::id), Some(a));
+        assert!(repo.placed_at("world", 9, 64, 10).is_none());
     }
 }

@@ -191,6 +191,12 @@ impl CommandHandler for AdminExitHandler {
             return Ok(1);
         }
 
+        // Plan 06 F: refuse while the jar is being combined / detached.
+        if interior::player_busy(&player) {
+            text::send_player(&player, msg::JAR_NOT_READY);
+            return Ok(1);
+        }
+
         let current_jar = interior::sync_player_now(&server, &player);
         let destination = match current_jar {
             Some(ref jar)

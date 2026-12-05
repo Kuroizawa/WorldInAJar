@@ -1,13 +1,14 @@
-//! Cross-plan hooks and combination reservation set (Plan 05 A).
+//! Cross-plan hooks and combination reservation set (Plan 05 A, Plan 06 D1).
 //!
-//! All `preview::*` and `spectator::*` bodies are stubs in Plan 05 and will be filled in by
-//! Plans 06 and 07. The combination reservation set (`reserve` / `release` / `is_reserved`) is
-//! live and guards in-progress attach/detach operations against concurrent place, break, interact,
-//! and integrity-sweep actions.
+//! The `preview::*` and `spectator::*` bodies are stubs that later plans fill in. The combination
+//! reservation set (`reserve` / `release` / `is_reserved`) is live and guards in-progress
+//! attach/detach operations against concurrent place, break, interact, enter, exit and
+//! integrity-sweep actions.
 
 use wiaj_core::ids::JarId;
 
 use crate::state;
+use crate::tick::{self, Job};
 
 /// Preview-service hooks (filled in by Plan 07).
 pub mod preview {
@@ -37,7 +38,6 @@ pub mod preview {
 
     /// Java: `PreviewService.remove` (Plan 07).
     #[inline]
-    #[allow(dead_code)]
     pub fn remove(_jar: JarId) {}
 
     /// Java: `PreviewService.seal` (Plan 07).
@@ -45,7 +45,7 @@ pub mod preview {
     pub fn seal(_jar: JarId) {}
 }
 
-/// Spectator-service hooks (filled in by Plan 06).
+/// Spectator-service hooks (filled in by Plan 09).
 pub mod spectator {
     use pumpkin_plugin_api::Player;
     use wiaj_core::ids::JarId;
@@ -66,10 +66,14 @@ pub mod spectator {
     #[inline]
     pub fn placed(_jar: JarId) {}
 
-    /// Java: `SpectatorService.deleted` (Plan 06).
+    /// Java: `SpectatorService.deleted` (Plan 09).
     #[inline]
-    #[allow(dead_code)]
     pub fn deleted(_jar: JarId) {}
+
+    /// Java: `SpectatorService.prepareAttachment(source, target, offsetX, offsetY, offsetZ)`
+    /// (Plan 09): called before the source record is removed by a combination.
+    #[inline]
+    pub fn prepare_attachment(_source: JarId, _combined: JarId, _offset_cells: [i32; 3]) {}
 
     /// Java: `SpectatorService.tryStart` (Plan 06).
     #[inline]
@@ -83,7 +87,6 @@ pub mod spectator {
 /// detachment operation (spec03 §A.31 `reserveCombination`).
 ///
 /// Returns `false` without mutating the set if either id is already reserved.
-#[allow(dead_code)]
 #[must_use]
 pub fn reserve(first: JarId, second: Option<JarId>) -> bool {
     state::with_hooks(|h| {
@@ -105,9 +108,19 @@ pub fn reserve(first: JarId, second: Option<JarId>) -> bool {
     .unwrap_or(false)
 }
 
+/// Reserves one additional id (the detached jar of a detachment) without Java's
+/// `checkDeletedNextTick` semantics on release. Returns `false` if it was already reserved.
+#[must_use]
+pub fn reserve_extra(id: JarId) -> bool {
+    state::with_hooks(|h| h.reserved.insert(id)).unwrap_or(false)
+}
+
 /// Releases `first` (and optionally `second`) from the combination reservation set
 /// (spec03 §A.31 `releaseCombination`).
-#[allow(dead_code)]
+///
+/// When `second` still has a record that is not placed (a combination attempt that reserved a
+/// held source jar and **failed**), `checkDeletedNextTick(second)` is scheduled (spec03 §A.33,
+/// Plan 06 D1): next tick [`Job::CheckDeleted`] decides whether the jar item still exists.
 pub fn release(first: JarId, second: Option<JarId>) {
     state::with_hooks(|h| {
         h.reserved.remove(&first);
@@ -115,7 +128,23 @@ pub fn release(first: JarId, second: Option<JarId>) {
             h.reserved.remove(&other);
         }
     });
-    // plan 06: schedule checkDeletedNextTick for released ids.
+    if let Some(other) = second {
+        let unplaced = state::with_repo(|r| r.by_id(other).is_some_and(|rec| !rec.placed()))
+            .unwrap_or(false);
+        if unplaced {
+            tick::run_later(1, Job::CheckDeleted(other));
+        }
+    }
+}
+
+/// Releases every id in `ids` without any deletion check (used by detachment, which never has a
+/// "held source" whose item could have vanished).
+pub fn release_all(ids: &[JarId]) {
+    state::with_hooks(|h| {
+        for id in ids {
+            h.reserved.remove(id);
+        }
+    });
 }
 
 /// Returns whether `jar` is currently reserved by an in-progress attach/detach operation.

@@ -336,8 +336,8 @@ Test with an **op (level >= 2)** player:
      inner wall into the new location.
 4. Inside the interior, try to break the barrier wall in creative mode:
    - Expected: `The glass boundary of a jar cannot be broken.` and the barrier stays.
-5. Sneak-break a **single-part** jar: normal pickup. (Combined jars: `This feature is not
-   available in this build yet.` and the broken glass block reappears — plan 06 implements it.)
+5. Sneak-break a **single-part** jar: normal pickup. (Combined jars: the part is detached — see
+   Plan 06 below.)
 
 ### 5. Portal Side
 
@@ -392,3 +392,176 @@ Test with an **op (level >= 2)** player:
    - Expected: `SELFTEST DONE ok=<N> fail=0` including `glass_state_resolved`, `face_from_eye`,
      `piston_line_helper`, `interact_dedupe`, `integrity_sweep_idle`, `lore_idle` and
      `drop_stack_creates_item` (its INFO line reports the `drop_stack` time, ~10 ms).
+
+## Plan 06 — Combining Jars and Detaching Parts
+
+### Deliberate Deviations from Java (Plan 06)
+
+- **No block is copied between interior cells.** A combination or detachment creates records in
+  NEW cells and composes the old snapshots into them; the chunk generator builds the new interior
+  the first time somebody enters. Old cells are abandoned (never wiped, never reused); their
+  snapshot files are deleted when the operation completes.
+- **Planning is synchronous** (it is pure and tiny); the "async plan, re-validate on the server
+  thread" hop of Java does not exist. Only the held item is re-checked.
+- **Occupants are teleported.** Java moved entities with the block copy. Here every online player
+  inside an old cell is teleported to the matching position of the new cell when the compose job
+  completes (a second or less), and persisted sessions of offline players are rewritten. Non-player
+  entities in the old cells are **not** moved yet (plan 07).
+- **A failed detach plan restores the glass block** that vanilla already removed (the Java plugin
+  left a hole).
+- **Jar deletion after a failed combination is deferred.** Java deleted at once when it could not
+  find the item; here the jar is only put on a "doomed" list (`jars.json` key `doomed`) for 5
+  minutes and deleted only if nobody sees its item meanwhile (and a last inventory search at the
+  end finds nothing). You will practically never see this; to test it see step 12.
+- The detached jar item drops at the centre of the broken block (Java: at its corner).
+
+### Prerequisites
+
+1. Server running, two op clients (call them A and B) in survival mode on a flat area with all
+   chunks around loaded (stay within a few chunks). `debug` logging on for `WorldInAJar`.
+2. A has several blank jars (`/jar create`, run it repeatedly). One of the jars is *prepared*:
+   place it, enter it (right-click the portal face), build something recognizable (a stone
+   column, a **chest with a few items**, a torch), leave, break the jar and keep the item. Call it
+   `PREPARED`.
+3. Place a **target** jar (blank, `/jar create`) in the middle of the flat area with free space of
+   at least 3×3×3 blocks around it. It faces you (the portal is on the side facing you).
+
+### 1. Attach a blank jar on each of the 6 faces
+
+For each face (north, south, east, west, top, bottom): place a fresh target, then **sneak** +
+right-click that face of the target glass with a blank jar in the main hand.
+- Expected: `Jar attached. Its interior is being prepared in the background.`; the held jar is
+  consumed; a second glass block appears **adjacent to the clicked face** (the new part); the
+  jar is now a 2-cell jar (hover: no change; enter and check: one connected 2-cell interior with
+  no wall between the two cells).
+- Breaking the combined jar (without sneaking) gives the whole jar back as one item; its lore says
+  `Footprint: 2x1x1` / `1x2x1` / `1x1x2`.
+- The bottom face needs one free block below the target; the top face one above.
+
+### 2. Attach a jar that has builds (`PREPARED`) — interiors side by side
+
+1. Place a target jar; sneak + right-click its east face with `PREPARED`.
+   - Expected: success message; the `PREPARED` jar is consumed and its glass now stands east of the
+     target (the contact cell lands on the block next to the clicked block).
+2. Right-click the portal face of the combined jar and enter.
+   - Expected: the target's (empty) interior and the `PREPARED` interior are **side by side with
+     no wall between them**; the stone column, the torch and the **chest with all its items**
+     are intact. The outer shell (barrier) surrounds both.
+3. `/jar list`: the target jar's name and id are unchanged; `PREPARED`'s id is gone from the list.
+4. Restart the server (`stop`, start again) and enter again: everything is still there.
+
+### 3. Every refusal message
+
+Perform each and check the exact message, and that nothing changes (item not consumed):
+1. **Already joined side**: on a combined jar, sneak-click a face that already touches another
+   cell of the same jar with a jar → `That side is already joined to this jar.`
+2. **Portal on that face**: sneak-click the exact portal face (the door cell and face) with a jar →
+   `Remove the portal side before attaching a jar there.`
+3. **Different scale**: set `jar.scale` to a different value in `config.toml`, `/jar reload`, create
+   a new jar with the other scale, and attach it to an old-scale jar →
+   `Jars created with different interior scales cannot be attached.` (a *blank, id-less* item
+   adopts the target's scale instead; `/jar create` always gives a bound item with an id.)
+4. **Size limit**: set `jar.max-combined-size: 2`, `/jar reload`, attach a third cell to a
+   2-cell jar → `The held jar does not fit on that side or exceeds the size limit.`
+5. **No space**: put a block where the new part would stand (or stand next to a wall) →
+   `The held jar does not fit on that side or exceeds the size limit.` (same message; also when the
+   chunk is not loaded).
+6. **Cannot be attached**: hold a jar that is currently *placed* (`/give`-copy in creative: place a
+   jar, then hold a creative copy of its item) or the target's own item → `That jar cannot be
+   attached.`
+7. **Jar being changed**: start a combination of a **big** prepared jar and immediately
+   (within about a second) sneak-click the target again, or try to break/enter it →
+   `That jar world is not ready yet. Please wait.` / `One of those jars is already being
+   changed.` (the exact message depends on which check fires first; none of them may change
+   anything).
+8. Not ready: `The target jar world is not ready yet. Please wait.` and `The held jar world is not
+   ready yet. Please wait before combining it.` appear only while the interior world is not ready
+   (start of the server).
+
+### 4. Both jars have a portal / only the source has one
+
+1. Both target and source have their portal (the default): attach.
+   - Expected: the combined jar keeps the **target's** portal; a **Jar Portal Side** item drops at
+     the clicked block (the source's unused portal).
+2. Remove the target's portal (sneak + empty hand on the portal face), attach a jar that has its
+   portal: the **source's** portal is adopted when its front is free (no portal side item
+   drops, the combined jar can be entered through the source's door); when the front cell of the
+   source's portal is covered by the target, the portal is lost and a Portal Side item drops.
+
+### 5. A friend inside each jar
+
+1. A holds `PREPARED` with B inside it (B was inside when A broke the jar: B stays in the interior).
+   A sneak-clicks the target (with C standing inside the target, `/jar admin enter <id>`).
+2. Expected: within about a second both B and C are teleported to the **matching spot** inside the
+   combined interior (same position relative to their old cell; C in the target part, B in the
+   source part). Neither is dropped out of the jar by the sync. Their lore entries (`Players
+   inside`) on carried items update.
+3. B and C can walk out through the inner wall (`/jar exit`) afterwards.
+4. During the second of the change `/jar exit` gives `That jar world is not ready yet. Please
+   wait.`
+
+### 6. Detach a part
+
+1. Build a 2-cell jar (step 1). **Sneak**-break the glass of the cell **without** the portal.
+   - Expected: `Jar part detached. Its interior is being prepared in the background.`; that glass
+     disappears; a **jar item** drops (its lore: `Footprint: 1x1x1`, `Players inside: None`);
+     the other glass stays.
+2. Enter the remaining jar: a single-cell interior, intact (anything built in that half is still
+   there). Place the dropped item elsewhere and enter it: it contains what was built in the
+   detached half.
+3. Repeat with the cell **with** the portal: the **portal follows the detached part** (the dropped
+   jar has a portal; the remaining jar has none).
+4. Normal (non-sneak) break of a combined jar still picks the whole jar up.
+
+### 7. Detach while somebody stands in the detached part
+
+1. B enters a 2-cell jar and stands in the cell that will be detached. A sneak-breaks that cell.
+   - Expected: B is teleported to the matching spot inside the **detached** jar's interior (the
+     item A picked up); A's item lore lists B. B still can `/jar exit` (a carried jar:
+     follow-carrier spectating or ejection to the carrier, plan 09).
+2. B in the **other** cell: B ends up in the remaining (still placed) jar.
+
+### 8. Failed plan restores the glass
+
+1. Sneak-break the glass of a jar that has **one** part and is a single-cell: normal pickup, not
+   a detach.
+2. Break a part of a combined jar while another operation reserved it (use the two-client race of
+   step 3.7): the broken glass block is **put back** and `That jar is already being changed.`
+   appears.
+
+### 9. Restart in the middle of a combination
+
+1. Combine a large prepared jar into a target, and **kill the server process** (`kill -9`)
+   immediately after the success message.
+2. Start the server again.
+   - Expected: no jar is lost (`/jar list` shows the target; the combined record may be empty of
+     builds because the compose job was interrupted — the old snapshot files in
+     `plugins/data/WorldInAJar/cells/` still exist and nothing was deleted), and **no item is
+     duplicated** (the consumed item stays consumed).
+
+### 10. Performance
+
+1. Combine two 5-cell jars along an axis (limit 9) and watch the console: no
+   `Tick loop EMA … exceeds budget` warning; `jar.max-combined-size: 9` with a 9×9×9 target and
+   attaching a jar must answer `The held jar does not fit on that side or exceeds the size limit.`
+   immediately.
+
+### 11. Entry points that answer "not ready" while a jar is reserved
+
+While a combination is running (first second after attach) each of these must refuse for the
+involved jars: place the item, break the glass, right-click the portal face, right-click the
+inner exit wall, `/jar exit`, `/jar admin enter <id>`, `/jar admin exit` (and a relog of an
+occupant is retried after a moment). Nothing may crash, and the integrity sweep must not repair
+glass of a reserved jar.
+
+### 12. Deferred deletion of a lost source jar (optional, needs two minutes)
+
+Cannot be provoked normally. To see the mechanism: with debug logging, attach a jar and check the
+log for `jar … combined into cell …`; nothing is doomed. (The doomed list is covered by
+`doomed_flow` in the selftest and by unit tests.)
+
+### 13. Selftest
+
+1. Run `/jar selftest` from the console.
+   - Expected: `SELFTEST OK combine_reservation`, `doomed_flow`, `combine_records_flow`,
+     `detach_records_flow`, `combine_completion_flow` and `SELFTEST DONE ok=<N> fail=0`.
