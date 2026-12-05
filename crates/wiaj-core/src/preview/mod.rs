@@ -10,14 +10,21 @@
 //!   respawn everything");
 //! * [`wire`]      - the raw entity-metadata and spawn-packet bytes (golden-byte tested);
 //! * [`ids`]       - the virtual entity id allocator;
+//! * [`interior`]  - the interior view of the outside world: offsets, transforms, the resumable
+//!   sampling job, the occlusion cache (Plan 10);
+//! * [`scene`]     - the interior scene as keyed displays and its incremental diff (Plan 10);
+//! * [`mirror`]    - the mirror registry, source selection, round-robin movement (Plan 10);
 //! * [`outbox`]    - the per-tick packet budget with fairness across viewers;
 //! * [`viewer`]    - viewer geometry (spec04 §7.1).
 
 pub mod diff;
 pub mod ids;
+pub mod interior;
 pub mod layer;
+pub mod mirror;
 pub mod outbox;
 pub mod sample;
+pub mod scene;
 pub mod transform;
 pub mod viewer;
 pub mod wire;

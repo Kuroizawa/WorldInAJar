@@ -1,0 +1,2003 @@
+//! Mirrors: players and mobs of one side of a jar shown on the other side as **real scaled NPC
+//! entities** (Plan 10 C, PARITY D5).
+//!
+//! * `Dir::Out`: occupants (and mobs) inside the jar, shown in the outside world next to the
+//!   jar at scale `1/S` to the jar's exterior viewers;
+//! * `Dir::In`: players (and mobs) near the jar outside, shown inside around the cell at scale
+//!   `S` to the occupants.
+//!
+//! A mirror is a real entity (a `mannequin` for a player, the source's own type for a mob), so
+//! every client in range sees it and the server **saves it with its chunk**. Everything is built
+//! around that fact:
+//!
+//! * it carries the custom-data tag `worldinajar:mirror = <source uuid>` so no other system
+//!   (transfers, mirror collection, the scanner) ever treats it as a real entity;
+//! * a persisted registry (`mirrors.json`) lists every live mirror; after a crash the entries
+//!   are orphans and are removed through deferred `RemoveEntity` actions;
+//! * a mirror exists only while its direction has at least one viewer;
+//! * a slow sweep removes tagged entities that are not in the live table.
+//!
+//! No `Entity` handle is kept across ticks: a mirror (or a mobbed source) is looked up by entity
+//! id through one `get_nearby_entities` query from the nearest player of its world (or one
+//! `get_entities` for the small interior world / when nobody is near).
+//!
+//! The skin of a player mirror is a per-viewer metadata packet (see
+//! `wiaj_core::preview::wire::mannequin_skin_metadata`).
+
+use std::collections::{HashMap, HashSet};
+
+use pumpkin_plugin_api::common::Hand;
+use pumpkin_plugin_api::java_packets::{CSetEntityMetadata, ClientboundPacket};
+use pumpkin_plugin_api::player::JavaPlayer;
+use pumpkin_plugin_api::text::TextComponent;
+use pumpkin_plugin_api::uuid::Uuid;
+use pumpkin_plugin_api::world::EquipmentSlot;
+use pumpkin_plugin_api::{Attribute, Entity, EntityType, PersistentDataHolder, Player, Server};
+use tracing::{debug, error, info, warn};
+use wiaj_core::deferred::Action;
+use wiaj_core::ids::{JarId, PlayerId};
+use wiaj_core::interior_geo::CellGeo;
+use wiaj_core::preview::interior::{
+    clamp_render_scale, occupant_marker_pos, outside_marker_pos,
+};
+use wiaj_core::preview::mirror::{
+    Dir, MAX_MOVES_PER_TICK, PROPS_REFRESH_TICKS, Pose, Registry, SLEEPER_PITCH, SWEEP_TICKS, TAG_KEY,
+    TAG_NAMESPACE, in_box, is_mirrorable_type, round_robin, select_nearest, uuid_from_hex, uuid_hex,
+};
+use wiaj_core::preview::wire::{ProfileSpec, mannequin_skin_metadata};
+use wiaj_core::record::JarRecord;
+
+use crate::interior::world;
+use crate::state::{self, PlayerSnapshot};
+use crate::tick::{self, Budget};
+use crate::transfer::mobs;
+use crate::{deferred, storage};
+
+/// File the live mirrors are listed in.
+pub const REGISTRY_FILE: &str = "mirrors.json";
+/// Ticks between debounced registry saves.
+const SAVE_DEBOUNCE_TICKS: u64 = 20;
+/// Furthest anchor player a handle query may use (blocks).
+const MAX_ANCHOR_DISTANCE: f64 = 280.0;
+/// Margin added to the query box around the targets.
+const QUERY_MARGIN: f64 = 3.0;
+/// A source whose mirror would stand farther than this from every viewer is not mirrored: the
+/// client could not see it (entity tracking range is capped by its view distance) and its chunk
+/// would not even be loaded, which would save the NPC to disk. 160 blocks = 10 chunks.
+const MAX_MIRROR_DISTANCE: f64 = 160.0;
+/// Half extent of the sweep box around every player.
+const SWEEP_HALF: f64 = 64.0;
+/// Players swept per sweep run.
+const SWEEP_MAX_PLAYERS: usize = 16;
+/// Ticks between re-reads of the skin texture of a mirrored player.
+const SKIN_REFRESH_TICKS: u64 = 1200;
+/// Ticks after which a skin packet is re-sent after the previous ones (the safety net: the server
+/// re-sends its default profile whenever the entity enters a client's tracking range).
+const SKIN_PERIOD_TICKS: u64 = 100;
+/// Delays (ticks after a mirror appeared for a viewer) of the first skin packets.
+const SKIN_STAGES: [u64; 4] = [2, 6, 14, 30];
+/// Mirrors whose properties are refreshed per tick (the work is spread by `props_due`).
+const PROPS_PER_TICK: usize = 8;
+
+/// `(world, entity id, UUID)` of a live mirror or sleeper.
+type Located = (String, u32, (u64, u64));
+/// `(key, world, entity id, UUID, last position)` of a mirror about to be removed.
+type RemovalRow = (MirrorKey, String, u32, (u64, u64), [f64; 3]);
+
+/// Identity of one mirror: jar, direction and source (player id bits or entity UUID).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MirrorKey {
+    /// The jar.
+    pub jar: JarId,
+    /// Direction.
+    pub dir: Dir,
+    /// Source UUID halves.
+    pub source: (u64, u64),
+}
+
+/// What is mirrored.
+#[derive(Clone, Debug)]
+enum Kind {
+    Player { id: PlayerId, name: String },
+    Mob { entity_id: u32 },
+}
+
+#[derive(Clone, Debug)]
+struct Skin {
+    value: String,
+    signature: Option<String>,
+}
+
+#[derive(Debug)]
+struct Mirror {
+    kind: Kind,
+    world: String,
+    entity_id: u32,
+    uuid: (u64, u64),
+    last: Option<Pose>,
+    chunk: (i32, i32),
+    props_due: u64,
+    equip_sig: String,
+    flags_sig: u8,
+    skin: Option<Skin>,
+    skin_due: u64,
+    /// Last known position of the source (query boxes).
+    src_pos: [f64; 3],
+}
+
+#[derive(Debug)]
+struct Sleeper {
+    entity_id: u32,
+    uuid: (u64, u64),
+    world: String,
+    pos: [f64; 3],
+    name: String,
+    player: PlayerId,
+    skin: Option<Skin>,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct SkinSchedule {
+    next: u64,
+    stage: u8,
+}
+
+/// Fake jar of the demo mirror.
+const DEMO_JAR: JarId = JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_d3d0);
+/// Ticks the demo mirror lives and moves.
+const DEMO_TICKS: u64 = 30;
+
+fn demo_key() -> MirrorKey {
+    MirrorKey {
+        jar: DEMO_JAR,
+        dir: Dir::Out,
+        source: (0x5e1f_7e57, 0xd3d0),
+    }
+}
+
+/// Mirror runtime state.
+#[derive(Debug, Default)]
+pub struct MirrorState {
+    mirrors: HashMap<MirrorKey, Mirror>,
+    sleepers: HashMap<PlayerId, Sleeper>,
+    registry: Registry,
+    rr_cursor: usize,
+    last_reconcile: u64,
+    last_sweep: u64,
+    last_save: u64,
+    skin_sent: HashMap<(u32, PlayerId), SkinSchedule>,
+    /// Host calls made by the mirror phase since start (selftest: zero while idle).
+    pub host_calls: u64,
+    /// Position updates applied since start.
+    pub moves_total: u64,
+    /// Host calls of the most recent tick that moved something.
+    pub last_tick_calls: u64,
+    /// Mirrors created since start.
+    pub created_total: u64,
+    /// Mirrors removed since start.
+    pub removed_total: u64,
+    /// The demo mirror of `/jar selftest mirror_demo` (bot scenario `mirrors_mobs`): runs until
+    /// this tick, moving 0.1 block per tick along x from `demo_origin` in `demo_world`.
+    demo_until: u64,
+    demo_start: u64,
+    demo_origin: [f64; 3],
+    demo_world: String,
+    /// Entities the last handle query returned.
+    last_query_len: usize,
+    demo_max_move_calls: u64,
+    demo_max_other_calls: u64,
+}
+
+impl MirrorState {
+    /// Number of live mirrors.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.mirrors.len().saturating_add(self.sleepers.len())
+    }
+
+    /// Entries of the persisted registry (selftest).
+    #[must_use]
+    pub fn registry_len(&self) -> usize {
+        self.registry.len()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Identification (used by every other system)
+// ---------------------------------------------------------------------------------------------
+
+/// Whether `entity` is a mirror (or sleeper) of this plugin; transfers, the mirror collection,
+/// the scanner and the integrity code ignore such entities.
+#[must_use]
+pub fn is_mirror(entity: &Entity) -> bool {
+    entity.has_custom_data(TAG_NAMESPACE, TAG_KEY)
+}
+
+fn uuid_pair(u: Uuid) -> (u64, u64) {
+    (u.high, u.low)
+}
+
+fn player_pair(id: PlayerId) -> (u64, u64) {
+    let b = id.as_u128();
+    ((b >> 64) as u64, b as u64)
+}
+
+fn calls(n: u64) {
+    state::with_mirrors(|m| m.host_calls = m.host_calls.saturating_add(n));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------------------------
+
+/// `on_load`: reads the registry; every entry is an orphan of the previous run (a clean shutdown
+/// removes its mirrors and empties the registry) and becomes a deferred `RemoveEntity`.
+pub fn init() {
+    let loaded = match storage::read_text(REGISTRY_FILE) {
+        Ok(None) => Registry::new(),
+        Ok(Some(text)) => match Registry::from_json(&text) {
+            Ok(r) => r,
+            Err(err) => {
+                let moved = storage::quarantine(REGISTRY_FILE)
+                    .unwrap_or_else(|q| format!("{REGISTRY_FILE} (quarantine failed: {q})"));
+                error!("{REGISTRY_FILE} is corrupt and was moved to {moved}: {err}; leftover mirrors are swept instead");
+                Registry::new()
+            }
+        },
+        Err(err) => {
+            error!("Failed to read {REGISTRY_FILE}: {err}");
+            Registry::new()
+        }
+    };
+    let queued = queue_orphans(loaded).len();
+    if queued > 0 {
+        info!("{queued} preview mirror(s) of the previous run are queued for removal");
+        storage::force_save_deferred();
+    }
+    save_registry(true);
+}
+
+/// Queues a deferred `RemoveEntity` per entry of `registry` (which is emptied) and returns the
+/// queue ids.
+fn queue_orphans(mut registry: Registry) -> Vec<u64> {
+    registry
+        .drain()
+        .into_iter()
+        .map(|o| {
+            deferred::push(
+                &o.world,
+                Action::RemoveEntity {
+                    pos: o.pos,
+                    uuid: uuid_hex(o.uuid),
+                },
+            )
+        })
+        .collect()
+}
+
+/// Selftest `orphan_cleanup_flow`: the startup cleanup of a registry holding one fake orphan.
+/// Returns `(registry entries left, queued ids)`; the caller removes the queued actions.
+pub fn simulate_orphan_cleanup(world: &str, pos: [f64; 3], uuid: (u64, u64)) -> (usize, Vec<u64>) {
+    let mut r = Registry::new();
+    r.upsert(uuid, world, pos);
+    // The same function `init` uses, on a registry parsed back from its own JSON.
+    let parsed = r.to_json().ok().and_then(|j| Registry::from_json(&j).ok()).unwrap_or_default();
+    let ids = queue_orphans(parsed);
+    (r.len().saturating_sub(1), ids)
+}
+
+/// Selftest `mirror_registry_roundtrip`: a fake entry goes through the real persistence
+/// (`mirrors.json`) and back; nothing of it is left behind.
+pub fn registry_roundtrip(uuid: (u64, u64)) -> Result<(), String> {
+    state::with_mirrors(|m| m.registry.upsert(uuid, "selftest_world", [1.5, 64.0, -7.25]));
+    save_registry(true);
+    let text = storage::read_text(REGISTRY_FILE)
+        .map_err(|e| format!("read: {e}"))?
+        .ok_or("mirrors.json was not written")?;
+    let parsed = Registry::from_json(&text).map_err(|e| format!("parse: {e}"))?;
+    let found = parsed.iter().find(|e| e.uuid == uuid).cloned();
+    state::with_mirrors(|m| m.registry.remove(uuid));
+    save_registry(true);
+    let after = storage::read_text(REGISTRY_FILE)
+        .map_err(|e| format!("read: {e}"))?
+        .ok_or("mirrors.json vanished")?;
+    let parsed_after = Registry::from_json(&after).map_err(|e| format!("parse after: {e}"))?;
+    match found {
+        Some(e) if e.world == "selftest_world" && e.pos == [1.5, 64.0, -7.25] && !parsed_after.contains(uuid) => Ok(()),
+        other => Err(format!("entry after the roundtrip: {other:?}")),
+    }
+}
+
+/// `(mirror host calls, mirrors alive, moves, creations)` (selftest / diagnostics).
+#[must_use]
+pub fn counters() -> (u64, usize, u64, u64) {
+    state::with_mirrors(|m| (m.host_calls, m.len(), m.moves_total, m.created_total)).unwrap_or_default()
+}
+
+fn save_registry(force: bool) {
+    let now = state::current_tick();
+    let json = state::with_mirrors(|m| {
+        if !force && now.saturating_sub(m.last_save) < SAVE_DEBOUNCE_TICKS {
+            return None;
+        }
+        if !m.registry.take_dirty() && !force {
+            return None;
+        }
+        m.last_save = now;
+        match m.registry.to_json() {
+            Ok(j) => Some(j),
+            Err(err) => {
+                error!("Failed to serialize {REGISTRY_FILE}: {err}");
+                m.registry.mark_dirty();
+                None
+            }
+        }
+    })
+    .flatten();
+    let Some(json) = json else {
+        return;
+    };
+    if let Err(err) = storage::write_atomic(REGISTRY_FILE, &json) {
+        state::with_mirrors(|m| m.registry.mark_dirty());
+        warn!("Failed to save {REGISTRY_FILE}: {err}");
+    }
+}
+
+/// `on_unload`: removes every live mirror whose chunk is loaded; the rest stays in the registry
+/// (the next start removes it).
+pub fn on_unload(server: &Server) {
+    let (all, sleepers): (Vec<Located>, Vec<Located>) =
+        state::with_mirrors(|m| {
+            (
+                m.mirrors.values().map(|x| (x.world.clone(), x.entity_id, x.uuid)).collect(),
+                m.sleepers.values().map(|x| (x.world.clone(), x.entity_id, x.uuid)).collect(),
+            )
+        })
+        .unwrap_or_default();
+    let mut by_world: HashMap<String, Vec<(u32, (u64, u64))>> = HashMap::new(); // world -> (entity id, UUID)
+    for (w, id, uuid) in all.into_iter().chain(sleepers) {
+        by_world.entry(w).or_default().push((id, uuid));
+    }
+    for (world_name, ids) in by_world {
+        let Some(world) = server.get_world_by_name(&world_name) else {
+            continue;
+        };
+        let want: HashSet<u32> = ids.iter().map(|(i, _)| *i).collect();
+        let mut removed: HashSet<u32> = HashSet::new();
+        for e in world.get_entities() {
+            let id = e.get_id();
+            if want.contains(&id) && is_mirror(&e) {
+                e.remove();
+                removed.insert(id);
+            }
+        }
+        state::with_mirrors(|m| {
+            for (id, uuid) in &ids {
+                if removed.contains(id) {
+                    m.registry.remove(*uuid);
+                }
+            }
+        });
+    }
+    state::with_mirrors(|m| {
+        m.mirrors.clear();
+        m.sleepers.clear();
+    });
+    save_registry(true);
+}
+
+/// A viewer's client forgot its entities (world change, respawn, relog): the skin of every
+/// mirror has to be sent again.
+pub fn forget_viewer(player: PlayerId) {
+    state::with_mirrors(|m| m.skin_sent.retain(|(_, v), _| *v != player));
+}
+
+/// `/jar reload`: mirrors follow the new caps and scales at the next reconcile.
+pub fn on_reload() {
+    state::with_mirrors(|m| {
+        for mir in m.mirrors.values_mut() {
+            mir.props_due = 0;
+        }
+        m.last_reconcile = 0;
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Activity: which (jar, direction) pairs have viewers
+// ---------------------------------------------------------------------------------------------
+
+struct Activity {
+    jar: JarId,
+    dir: Dir,
+    rec: JarRecord,
+    cell_min: [i32; 3],
+    viewers: Vec<PlayerId>,
+}
+
+fn activities() -> Vec<Activity> {
+    let cfg = state::config();
+    let layout = world::active_layout();
+    let mut seeds: Vec<(JarId, Dir, Vec<PlayerId>)> = Vec::new();
+    state::with_preview(|p| {
+        if cfg.preview.exterior.enabled
+            && (cfg.preview.exterior.max_player_markers > 0 || cfg.preview.exterior.max_entities > 0)
+        {
+            for (jar, scene) in &p.scenes {
+                if !scene.viewers.is_empty() {
+                    seeds.push((*jar, Dir::Out, scene.viewers.iter().copied().collect()));
+                }
+            }
+        }
+        if cfg.preview.interior.enabled
+            && (cfg.preview.interior.max_player_markers > 0 || cfg.preview.interior.max_entities > 0)
+        {
+            for (jar, scene) in &p.interior.scenes {
+                if !scene.is_sealed() && !scene.viewers.is_empty() {
+                    seeds.push((*jar, Dir::In, scene.viewers.iter().copied().collect()));
+                }
+            }
+        }
+    });
+    let mut out = Vec::with_capacity(seeds.len());
+    for (jar, dir, viewers) in seeds {
+        let Some(rec) = state::with_repo(|r| r.by_id(jar).cloned()).flatten() else {
+            continue;
+        };
+        if !rec.placed() {
+            continue;
+        }
+        let geo = CellGeo::from_record_with_layout(&rec, layout.stride, layout.gap, layout.base_y);
+        out.push(Activity {
+            jar,
+            dir,
+            rec,
+            cell_min: geo.min,
+            viewers,
+        });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sources
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum SrcKind {
+    Player { id: PlayerId, name: String },
+    Mob { entity_id: u32, etype: EntityType },
+}
+
+#[derive(Clone, Debug)]
+struct Src {
+    key: MirrorKey,
+    kind: SrcKind,
+    /// Source pose in its own world.
+    pose: Pose,
+}
+
+fn map_pose(act: &Activity, src: Pose) -> Pose {
+    let pos = match act.dir {
+        Dir::Out => occupant_marker_pos(src.pos, act.cell_min, act.rec.outside_origin(), act.rec.scale()),
+        Dir::In => outside_marker_pos(src.pos, act.rec.outside_origin(), act.cell_min, act.rec.scale()),
+    };
+    Pose {
+        pos,
+        yaw: src.yaw,
+        pitch: src.pitch,
+    }
+}
+
+fn mirror_scale(act: &Activity) -> f64 {
+    let s = f64::from(act.rec.scale().max(1));
+    clamp_render_scale(match act.dir {
+        Dir::Out => 1.0 / s,
+        Dir::In => s,
+    })
+}
+
+fn target_world(act: &Activity) -> String {
+    match act.dir {
+        Dir::Out => act.rec.world().to_owned(),
+        Dir::In => world::world_name(),
+    }
+}
+
+fn dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (0..3).map(|i| (a.get(i).copied().unwrap_or(0.0) - b.get(i).copied().unwrap_or(0.0)).powi(2)).sum()
+}
+
+fn viewer_positions(act: &Activity, by_id: &HashMap<PlayerId, &PlayerSnapshot>) -> Vec<[f64; 3]> {
+    act.viewers.iter().filter_map(|v| by_id.get(v).map(|s| s.pos)).collect()
+}
+
+fn nearest_viewer_dist(at: [f64; 3], viewers: &[[f64; 3]]) -> f64 {
+    viewers.iter().map(|v| dist2(at, *v)).fold(f64::INFINITY, f64::min)
+}
+
+/// Player sources of `act` (state and the shared player cache only).
+fn player_sources(act: &Activity, players: &[PlayerSnapshot], by_id: &HashMap<PlayerId, &PlayerSnapshot>) -> Vec<(f64, Src)> {
+    let cfg = state::config();
+    let interior_world = world::world_name();
+    let viewer_pos = viewer_positions(act, by_id);
+    let mut out: Vec<(f64, Src)> = Vec::new();
+    match act.dir {
+        Dir::Out => {
+            if cfg.preview.exterior.max_player_markers <= 0 {
+                return out;
+            }
+            let occupants: Vec<PlayerId> = state::with_sessions(|s| {
+                s.occupants_of(act.jar)
+                    .filter(|p| s.get(*p).is_some_and(|se| se.pending_until.is_none()))
+                    .collect()
+            })
+            .unwrap_or_default();
+            for pid in occupants {
+                let Some(snap) = by_id.get(&pid) else { continue };
+                if snap.world_name != interior_world {
+                    continue;
+                }
+                let pose = Pose {
+                    pos: snap.pos,
+                    yaw: snap.yaw,
+                    pitch: snap.pitch,
+                };
+                let mapped = map_pose(act, pose);
+                let near = nearest_viewer_dist(mapped.pos, &viewer_pos);
+                if near > MAX_MIRROR_DISTANCE * MAX_MIRROR_DISTANCE {
+                    continue;
+                }
+                out.push((
+                    near,
+                    Src {
+                        key: MirrorKey {
+                            jar: act.jar,
+                            dir: Dir::Out,
+                            source: player_pair(pid),
+                        },
+                        kind: SrcKind::Player {
+                            id: pid,
+                            name: snap.name.clone(),
+                        },
+                        pose,
+                    },
+                ));
+            }
+        }
+        Dir::In => {
+            if !cfg.preview.interior.show_players || cfg.preview.interior.max_player_markers <= 0 {
+                return out;
+            }
+            let center = act.rec.outside_center();
+            let r = f64::from(cfg.preview.interior.outside_radius);
+            for snap in players {
+                if snap.world_name != act.rec.world() || act.viewers.contains(&snap.id) {
+                    continue;
+                }
+                let d2 = dist2(snap.pos, center);
+                let box_ok = (0..3).all(|i| (snap.pos.get(i).copied().unwrap_or(0.0) - center.get(i).copied().unwrap_or(0.0)).abs() <= r);
+                if !box_ok || d2 > r * r {
+                    continue;
+                }
+                let mapped = map_pose(
+                    act,
+                    Pose {
+                        pos: snap.pos,
+                        yaw: snap.yaw,
+                        pitch: snap.pitch,
+                    },
+                );
+                let near = nearest_viewer_dist(mapped.pos, &viewer_pos);
+                if near > MAX_MIRROR_DISTANCE * MAX_MIRROR_DISTANCE {
+                    continue;
+                }
+                out.push((
+                    near,
+                    Src {
+                        key: MirrorKey {
+                            jar: act.jar,
+                            dir: Dir::In,
+                            source: player_pair(snap.id),
+                        },
+                        kind: SrcKind::Player {
+                            id: snap.id,
+                            name: snap.name.clone(),
+                        },
+                        pose: Pose {
+                            pos: snap.pos,
+                            yaw: snap.yaw,
+                            pitch: snap.pitch,
+                        },
+                    },
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// A non-player source found by a world query, with its live handle.
+struct EntSrc {
+    src: Src,
+    entity: Entity,
+}
+
+/// The world a mob source of `act` lives in.
+fn source_world(act: &Activity) -> String {
+    match act.dir {
+        Dir::Out => world::world_name(),
+        Dir::In => act.rec.world().to_owned(),
+    }
+}
+
+/// Entities of the source side of `act`: living, non-player, mirrorable, not mirrors themselves,
+/// inside the interior (Out) / within the radius of the jar (In).
+fn entity_sources(server: &Server, act: &Activity, players: &[PlayerSnapshot], cap_calls: &mut u64) -> Vec<(f64, EntSrc)> {
+    let cfg = state::config();
+    let (cap, anchor_world) = match act.dir {
+        Dir::Out => (cfg.preview.exterior.max_entities, world::world_name()),
+        Dir::In => (cfg.preview.interior.max_entities, act.rec.world().to_owned()),
+    };
+    if cap <= 0 {
+        return Vec::new();
+    }
+    let geo = CellGeo::from_record_with_layout(
+        &act.rec,
+        world::active_layout().stride,
+        world::active_layout().gap,
+        world::active_layout().base_y,
+    );
+    let (bmin, bmax) = geo.block_bounds();
+    let (region_min, region_max) = match act.dir {
+        Dir::Out => (
+            [f64::from(bmin[0]), f64::from(bmin[1]), f64::from(bmin[2])],
+            [f64::from(bmax[0]) + 1.0, f64::from(bmax[1]) + 1.0, f64::from(bmax[2]) + 1.0],
+        ),
+        Dir::In => {
+            let c = act.rec.outside_center();
+            let r = f64::from(cfg.preview.interior.outside_radius);
+            ([c[0] - r, c[1] - r, c[2] - r], [c[0] + r, c[1] + r, c[2] + r])
+        }
+    };
+    let center = [
+        (region_min[0] + region_max[0]) / 2.0,
+        (region_min[1] + region_max[1]) / 2.0,
+        (region_min[2] + region_max[2]) / 2.0,
+    ];
+    let half = [
+        (region_max[0] - region_min[0]) / 2.0 + QUERY_MARGIN,
+        (region_max[1] - region_min[1]) / 2.0 + QUERY_MARGIN,
+        (region_max[2] - region_min[2]) / 2.0 + QUERY_MARGIN,
+    ];
+    let raw = query_entities(server, players, &anchor_world, center, half, matches!(act.dir, Dir::Out), cap_calls);
+    let by_id: HashMap<PlayerId, &PlayerSnapshot> = players.iter().map(|s| (s.id, s)).collect();
+    let viewer_pos = viewer_positions(act, &by_id);
+    let mut out: Vec<(f64, EntSrc)> = Vec::new();
+    for e in raw {
+        let etype = e.get_type();
+        let key = mobs::entity_type_key(etype);
+        *cap_calls = cap_calls.saturating_add(2);
+        if matches!(etype, EntityType::Player) || !is_mirrorable_type(&key) || !e.is_living() {
+            continue;
+        }
+        *cap_calls = cap_calls.saturating_add(1);
+        if is_mirror(&e) {
+            continue;
+        }
+        let p = e.get_position();
+        let pos = [p.0, p.1, p.2];
+        *cap_calls = cap_calls.saturating_add(1);
+        if !in_box(pos, region_min, region_max) {
+            continue;
+        }
+        if act.dir == Dir::Out && !geo.contains(pos[0], pos[1], pos[2]) {
+            continue;
+        }
+        let (id, uuid) = (e.get_id(), uuid_pair(e.get_uuid()));
+        let pose = Pose {
+            pos,
+            yaw: e.get_yaw(),
+            pitch: e.get_pitch(),
+        };
+        *cap_calls = cap_calls.saturating_add(4);
+        let mapped = map_pose(act, pose);
+        let dist = nearest_viewer_dist(mapped.pos, &viewer_pos);
+        if dist > MAX_MIRROR_DISTANCE * MAX_MIRROR_DISTANCE {
+            continue;
+        }
+        out.push((
+            dist,
+            EntSrc {
+                src: Src {
+                    key: MirrorKey {
+                        jar: act.jar,
+                        dir: act.dir,
+                        source: uuid,
+                    },
+                    kind: SrcKind::Mob {
+                        entity_id: id,
+                        etype,
+                    },
+                    pose,
+                },
+                entity: e,
+            },
+        ));
+    }
+    out
+}
+
+/// `get_nearby_entities` from the player of `world_name` nearest to `center`, or (when allowed
+/// and nobody is near) the full entity list of the world filtered by the box.
+fn query_entities(
+    server: &Server,
+    players: &[PlayerSnapshot],
+    world_name: &str,
+    center: [f64; 3],
+    half: [f64; 3],
+    allow_world_scan: bool,
+    cap_calls: &mut u64,
+) -> Vec<Entity> {
+    let anchor = players
+        .iter()
+        .filter(|s| s.world_name == world_name && s.pos.iter().all(|c| c.is_finite()))
+        .map(|s| (dist2(s.pos, center), s))
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((d2, snap)) = anchor
+        && d2.sqrt() <= MAX_ANCHOR_DISTANCE
+    {
+        let reach = |i: usize| -> f64 {
+            (snap.pos.get(i).copied().unwrap_or(0.0) - center.get(i).copied().unwrap_or(0.0)).abs()
+                + half.get(i).copied().unwrap_or(0.0)
+        };
+        *cap_calls = cap_calls.saturating_add(3);
+        let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(snap.id)) else {
+            return Vec::new();
+        };
+        return player
+            .as_entity()
+            .get_nearby_entities(reach(0).min(512.0), reach(1).min(512.0), reach(2).min(512.0));
+    }
+    if !allow_world_scan {
+        return Vec::new();
+    }
+    *cap_calls = cap_calls.saturating_add(2);
+    let Some(world) = server.get_world_by_name(world_name) else {
+        return Vec::new();
+    };
+    let lo = [center[0] - half[0], center[1] - half[1], center[2] - half[2]];
+    let hi = [center[0] + half[0], center[1] + half[1], center[2] + half[2]];
+    world
+        .get_entities()
+        .into_iter()
+        .filter(|e| {
+            let p = e.get_position();
+            in_box([p.0, p.1, p.2], lo, hi)
+        })
+        .collect()
+}
+
+/// Handles of the entities `targets` (`id`, last position) in `world_name`, by id.
+fn fetch_handles(
+    server: &Server,
+    players: &[PlayerSnapshot],
+    world_name: &str,
+    targets: &[(u32, [f64; 3])],
+    cap_calls: &mut u64,
+) -> HashMap<u32, Entity> {
+    let mut found: HashMap<u32, Entity> = HashMap::new();
+    if targets.is_empty() {
+        return found;
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for (_, p) in targets {
+        for i in 0..3 {
+            let v = p.get(i).copied().unwrap_or(0.0);
+            if let Some(l) = lo.get_mut(i) {
+                *l = l.min(v);
+            }
+            if let Some(h) = hi.get_mut(i) {
+                *h = h.max(v);
+            }
+        }
+    }
+    let center = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+    let half = [
+        (hi[0] - lo[0]) / 2.0 + QUERY_MARGIN,
+        (hi[1] - lo[1]) / 2.0 + QUERY_MARGIN,
+        (hi[2] - lo[2]) / 2.0 + QUERY_MARGIN,
+    ];
+    let want: HashSet<u32> = targets.iter().map(|(i, _)| *i).collect();
+    let listed = query_entities(server, players, world_name, center, half, true, cap_calls);
+    let k = listed.len();
+    for e in listed {
+        *cap_calls = cap_calls.saturating_add(1);
+        let id = e.get_id();
+        if want.contains(&id) {
+            found.insert(id, e);
+        }
+    }
+    state::with_mirrors(|m| m.last_query_len = k);
+    found
+}
+
+// ---------------------------------------------------------------------------------------------
+// Creating, configuring and removing mirrors
+// ---------------------------------------------------------------------------------------------
+
+/// Spawns an NPC of `etype` in `world_name`: tagged, no gravity, invulnerable, silent, AI off,
+/// scaled. Returns the handle (valid for this call frame only).
+#[allow(clippy::too_many_arguments)]
+fn spawn_npc(
+    server: &Server,
+    world_name: &str,
+    etype: EntityType,
+    pos: [f64; 3],
+    pose: Pose,
+    scale: f64,
+    tag: &str,
+    cap_calls: &mut u64,
+) -> Option<Entity> {
+    let world = server.get_world_by_name(world_name)?;
+    let entity = world.spawn_entity(etype, (pos[0], pos[1], pos[2]));
+    entity.set_string(TAG_NAMESPACE, TAG_KEY, tag);
+    entity.set_has_gravity(false);
+    entity.set_invulnerable(true);
+    entity.set_silent(true);
+    entity.set_rotation(pose.yaw, pose.pitch);
+    if let Some(living) = entity.as_living() {
+        living.set_attribute_base(Attribute::Scale, scale);
+        if let Some(mob) = living.as_mob() {
+            mob.set_ai_disabled(true);
+        }
+    }
+    entity.set_velocity((0.0, 0.0, 0.0));
+    *cap_calls = cap_calls.saturating_add(14);
+    Some(entity)
+}
+
+fn slot_signature(stack: Option<&pumpkin_plugin_api::ItemStack>) -> String {
+    match stack {
+        Some(s) if !crate::items::is_empty_stack(Some(s)) => format!("{}x{}", s.get_registry_key(), s.get_count()),
+        _ => String::new(),
+    }
+}
+
+/// Copies the visible state of a real player onto its mannequin: name, flags and (when changed)
+/// equipment. Returns the new `(equipment signature, flags)`.
+fn apply_player_props(
+    player: &Player,
+    mirror: &Entity,
+    name: &str,
+    dir: Dir,
+    old_equip: &str,
+    old_flags: u8,
+    cap_calls: &mut u64,
+) -> (String, u8) {
+    mirror.set_custom_name(TextComponent::text(name));
+    mirror.set_custom_name_visible(true);
+    let pe = player.as_entity();
+    let flags = u8::from(pe.is_sneaking())
+        | (u8::from(pe.is_fall_flying()) << 1)
+        | (u8::from(pe.is_swimming()) << 2)
+        | (u8::from(pe.is_invisible()) << 3)
+        | (u8::from(pe.is_glowing()) << 4)
+        | (u8::from(dir == Dir::In && pe.is_sprinting()) << 5);
+    if flags != old_flags || old_equip.is_empty() {
+        mirror.set_sneaking(flags & 1 != 0);
+        mirror.set_fall_flying(flags & 2 != 0);
+        mirror.set_swimming(flags & 4 != 0);
+        mirror.set_invisible(flags & 8 != 0);
+        mirror.set_glowing(flags & 16 != 0);
+        mirror.set_sprinting(flags & 32 != 0);
+        *cap_calls = cap_calls.saturating_add(6);
+    }
+    // Equipment: main hand, off hand, boots, leggings, chestplate, helmet.
+    let reads: [(EquipmentSlot, Option<pumpkin_plugin_api::ItemStack>); 6] = [
+        (EquipmentSlot::MainHand, player.get_item_in_hand(Hand::Right)),
+        (EquipmentSlot::OffHand, player.get_inventory_item(40)),
+        (EquipmentSlot::Feet, player.get_inventory_item(36)),
+        (EquipmentSlot::Legs, player.get_inventory_item(37)),
+        (EquipmentSlot::Chest, player.get_inventory_item(38)),
+        (EquipmentSlot::Head, player.get_inventory_item(39)),
+    ];
+    *cap_calls = cap_calls.saturating_add(8);
+    let sig = reads
+        .iter()
+        .map(|(_, s)| slot_signature(s.as_ref()))
+        .collect::<Vec<_>>()
+        .join("|");
+    if sig != old_equip
+        && let Some(living) = mirror.as_living()
+    {
+        for (slot, stack) in reads {
+            let stack = stack.filter(|s| !crate::items::is_empty_stack(Some(s)));
+            living.set_equipment(slot, stack);
+        }
+        *cap_calls = cap_calls.saturating_add(7);
+    }
+    (sig, flags)
+}
+
+fn read_skin(player: &Player, cap_calls: &mut u64) -> Option<Skin> {
+    *cap_calls = cap_calls.saturating_add(1);
+    player.get_skin().map(|s| Skin {
+        value: s.value,
+        signature: s.signature,
+    })
+}
+
+/// Creates the mirror of `src` for `act`. `handle` is the live source entity for a mob.
+#[allow(clippy::too_many_arguments)]
+fn create_mirror(
+    server: &Server,
+    act: &Activity,
+    src: &Src,
+    handle: Option<&Entity>,
+    now: u64,
+    cap_calls: &mut u64,
+) -> bool {
+    let want = map_pose(act, src.pose);
+    let scale = mirror_scale(act);
+    let world_name = target_world(act);
+    let tag = uuid_hex(src.key.source);
+    let (etype, kind) = match &src.kind {
+        SrcKind::Player { id, name } => (EntityType::Mannequin, Kind::Player { id: *id, name: name.clone() }),
+        SrcKind::Mob { entity_id, etype } => (*etype, Kind::Mob { entity_id: *entity_id }),
+    };
+    let Some(entity) = spawn_npc(server, &world_name, etype, want.pos, want, scale, &tag, cap_calls) else {
+        return false;
+    };
+    let uuid = uuid_pair(entity.get_uuid());
+    let entity_id = entity.get_id();
+    let mut equip_sig = String::new();
+    let mut flags_sig = 0u8;
+    let mut skin = None;
+    match (&src.kind, handle) {
+        (SrcKind::Player { id, name }, _) => {
+            *cap_calls = cap_calls.saturating_add(2);
+            if let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(*id)) {
+                let (sig, flags) = apply_player_props(&player, &entity, name, act.dir, "", 0, cap_calls);
+                equip_sig = sig;
+                flags_sig = flags;
+                if state::config().preview.markers.skins {
+                    skin = read_skin(&player, cap_calls);
+                }
+            } else {
+                entity.set_custom_name(TextComponent::text(name));
+                entity.set_custom_name_visible(true);
+            }
+        }
+        (SrcKind::Mob { .. }, Some(source)) => {
+            if let Some(cap) = mobs::capture(source) {
+                *cap_calls = cap_calls.saturating_add(40);
+                mobs::apply(&entity, &cap.props, cap.equipment, want.yaw, want.pitch);
+                // The mirror is a decoration: keep it inert whatever the source did.
+                entity.set_has_gravity(false);
+                entity.set_invulnerable(true);
+                entity.set_silent(true);
+                entity.set_velocity((0.0, 0.0, 0.0));
+                if let Some(mob) = entity.as_living().and_then(|l| l.as_mob()) {
+                    mob.set_ai_disabled(true);
+                }
+            }
+        }
+        _ => {}
+    }
+    debug!("mirror created: jar {} {:?} source {} -> entity {entity_id} in '{world_name}' at {:?} scale {scale}", act.jar, act.dir, uuid_hex(src.key.source), want.pos);
+    let chunk = ((want.pos[0] / 16.0).floor() as i32, (want.pos[2] / 16.0).floor() as i32);
+    state::with_mirrors(|m| {
+        m.registry.upsert(uuid, &world_name, want.pos);
+        m.created_total = m.created_total.saturating_add(1);
+        m.mirrors.insert(
+            src.key,
+            Mirror {
+                kind,
+                world: world_name.clone(),
+                entity_id,
+                uuid,
+                last: Some(want),
+                chunk,
+                props_due: now.saturating_add(PROPS_REFRESH_TICKS),
+                equip_sig,
+                flags_sig,
+                skin,
+                skin_due: now.saturating_add(SKIN_REFRESH_TICKS),
+                src_pos: src.pose.pos,
+            },
+        );
+    });
+    true
+}
+
+/// Removes the mirrors `keys` (host calls); the mirror table and the registry forget them.
+fn remove_mirrors(server: &Server, players: &[PlayerSnapshot], keys: &[MirrorKey], cap_calls: &mut u64) {
+    if keys.is_empty() {
+        return;
+    }
+    let infos: Vec<RemovalRow> = state::with_mirrors(|m| {
+        keys.iter()
+            .filter_map(|k| m.mirrors.get(k).map(|x| (*k, x.world.clone(), x.entity_id, x.uuid, x.last.map_or(x.src_pos, |p| p.pos))))
+            .collect()
+    })
+    .unwrap_or_default();
+    let mut by_world: HashMap<String, Vec<(u32, [f64; 3])>> = HashMap::new();
+    for (_, w, id, _, pos) in &infos {
+        by_world.entry(w.clone()).or_default().push((*id, *pos));
+    }
+    let mut gone: HashSet<u32> = HashSet::new();
+    for (w, targets) in &by_world {
+        let handles = fetch_handles(server, players, w, targets, cap_calls);
+        for (id, e) in handles {
+            if is_mirror(&e) {
+                e.remove();
+                *cap_calls = cap_calls.saturating_add(2);
+            }
+            gone.insert(id);
+        }
+        // An entity the anchored query did not list (the spatial index lags a tick behind a
+        // fresh spawn) must not stay behind: look for it in the whole world list once.
+        let missing: HashSet<u32> = targets.iter().map(|(i, _)| *i).filter(|i| !gone.contains(i)).collect();
+        if !missing.is_empty()
+            && let Some(world) = server.get_world_by_name(w)
+        {
+            *cap_calls = cap_calls.saturating_add(2);
+            for e in world.get_entities() {
+                *cap_calls = cap_calls.saturating_add(1);
+                let id = e.get_id();
+                if missing.contains(&id) && is_mirror(&e) {
+                    e.remove();
+                    gone.insert(id);
+                }
+            }
+        }
+    }
+    debug!("mirrors removed: {} ({} found and removed in the world)", infos.len(), gone.len());
+    state::with_mirrors(|m| {
+        for (k, _, id, uuid, _) in &infos {
+            m.mirrors.remove(k);
+            // A mirror that could not be found keeps its registry entry: its chunk may be
+            // unloaded and the entity saved; the next start removes it.
+            if gone.contains(id) {
+                m.registry.remove(*uuid);
+            }
+            m.removed_total = m.removed_total.saturating_add(1);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tick phase
+// ---------------------------------------------------------------------------------------------
+
+/// A mirror that has to move to `want`.
+struct MoveJob {
+    key: MirrorKey,
+    world: String,
+    entity_id: u32,
+    want: Pose,
+    from: [f64; 3],
+    /// Rotation last applied (the rotation call is skipped when it did not change).
+    from_rot: Option<(f32, f32)>,
+}
+
+/// Tick phase: creates, moves, refreshes and removes mirrors of the active directions. With no
+/// viewer anywhere (and no mirror alive) it returns before any host call.
+pub fn tick(server: &Server, _budget: &mut Budget) {
+    let now = state::current_tick();
+    let acts = activities();
+    let alive = state::with_mirrors(|m| !m.mirrors.is_empty() || !m.sleepers.is_empty()).unwrap_or(false);
+    if acts.is_empty() && !alive {
+        save_registry(false);
+        return;
+    }
+    let players = tick::cached_players(server);
+    let cfg = state::config();
+    let period = u64::try_from(cfg.preview.update_ticks.max(1)).unwrap_or(5);
+    let reconcile = state::with_mirrors(|m| {
+        let due = now.saturating_sub(m.last_reconcile) >= period;
+        if due {
+            m.last_reconcile = now;
+        }
+        due
+    })
+    .unwrap_or(false);
+    let mut call_count: u64 = 0;
+    let by_id: HashMap<PlayerId, &PlayerSnapshot> = players.iter().map(|s| (s.id, s)).collect();
+
+    // 1. Directions without viewers lose their mirrors at once.
+    let mut active: HashSet<(JarId, Dir)> = acts.iter().map(|a| (a.jar, a.dir)).collect();
+    let demo_on = state::with_mirrors(|m| m.demo_until > now).unwrap_or(false);
+    if demo_on {
+        active.insert((DEMO_JAR, Dir::Out));
+    }
+    let stale: Vec<MirrorKey> = state::with_mirrors(|m| {
+        m.mirrors
+            .keys()
+            .filter(|k| !active.contains(&(k.jar, k.dir)))
+            .copied()
+            .collect()
+    })
+    .unwrap_or_default();
+    remove_mirrors(server, &players, &stale, &mut call_count);
+
+    // 2. Per active direction: reconcile the sources and collect the poses.
+    let mut candidates: Vec<MoveJob> = Vec::new();
+    if demo_on {
+        step_demo(now, &mut candidates);
+    }
+    for act in &acts {
+        step_activity(server, act, &players, &by_id, now, reconcile, &mut call_count, &mut candidates);
+    }
+
+    // 3. Movement: the round-robin window of at most 128 updates.
+    let had_moves = !candidates.is_empty();
+    if !candidates.is_empty() {
+        let start = state::with_mirrors(|m| m.rr_cursor).unwrap_or(0);
+        let (window, next) = round_robin(candidates.len(), start, MAX_MOVES_PER_TICK);
+        state::with_mirrors(|m| m.rr_cursor = next);
+        let mut jobs: Vec<MoveJob> = Vec::with_capacity(window.len());
+        let mut slots: Vec<Option<MoveJob>> = candidates.into_iter().map(Some).collect();
+        for i in window {
+            if let Some(job) = slots.get_mut(i).and_then(Option::take) {
+                jobs.push(job);
+            }
+        }
+        apply_moves(server, &players, jobs, &mut call_count);
+    }
+
+    // 4. Properties, skins, sweep, registry.
+    refresh_props(server, &acts, &players, now, &mut call_count);
+    send_skins(server, &acts, now, &mut call_count);
+    if now.saturating_sub(state::with_mirrors(|m| m.last_sweep).unwrap_or(0)) >= SWEEP_TICKS {
+        state::with_mirrors(|m| m.last_sweep = now);
+        sweep(server, &players, &mut call_count);
+    }
+    let demo_report = state::with_mirrors(|m| {
+        m.host_calls = m.host_calls.saturating_add(call_count);
+        if call_count > 0 {
+            m.last_tick_calls = call_count;
+        }
+        if m.demo_until > 0 {
+            if had_moves {
+                m.demo_max_move_calls = m.demo_max_move_calls.max(call_count);
+            } else {
+                m.demo_max_other_calls = m.demo_max_other_calls.max(call_count);
+            }
+            if now >= m.demo_until && !m.mirrors.contains_key(&demo_key()) {
+                let out = (m.demo_max_move_calls, m.demo_max_other_calls, m.last_query_len);
+                m.demo_until = 0;
+                return Some(out);
+            }
+        }
+        None
+    })
+    .flatten();
+    if let Some((moves, other, k)) = demo_report {
+        info!(
+            "SELFTEST INFO mirror_demo: finished; one moving mirror cost at most {moves} counted host calls per tick (anchored query path, {k} entity(ies) listed by the last query), the removal tick {other}"
+        );
+    }
+    save_registry(false);
+}
+
+/// The demo mirror moves 0.1 block per tick along x.
+fn step_demo(now: u64, out: &mut Vec<MoveJob>) {
+    state::with_mirrors(|m| {
+        let Some(mir) = m.mirrors.get(&demo_key()) else {
+            return;
+        };
+        let steps = now.saturating_sub(m.demo_start) as f64;
+        let pos = [m.demo_origin[0] + 0.1 * steps, m.demo_origin[1], m.demo_origin[2]];
+        let want = Pose {
+            pos,
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        if mir.last.is_none_or(|l| !l.same(&want)) {
+            out.push(MoveJob {
+                key: demo_key(),
+                world: mir.world.clone(),
+                entity_id: mir.entity_id,
+                want,
+                from: mir.last.map_or(mir.src_pos, |l| l.pos),
+                from_rot: mir.last.map(|l| (l.yaw, l.pitch)),
+            });
+        }
+    });
+}
+
+/// `/jar selftest mirror_demo`: spawns a miniature cow 2 blocks east of the first online player,
+/// moves it for [`DEMO_TICKS`] ticks through the real move path (anchored query, teleport) and
+/// removes it through the real stale-removal path. The bot scenario `mirrors_mobs` watches it.
+pub fn start_demo(server: &Server) -> Result<(), String> {
+    let players = tick::cached_players(server);
+    let snap = players.first().ok_or("no player online")?;
+    let origin = [snap.pos[0] + 2.0, snap.pos[1], snap.pos[2]];
+    let now = state::current_tick();
+    let key = demo_key();
+    let mut c = 0u64;
+    let pose = Pose {
+        pos: origin,
+        yaw: 0.0,
+        pitch: 0.0,
+    };
+    let entity = spawn_npc(
+        server,
+        &snap.world_name,
+        EntityType::Cow,
+        origin,
+        pose,
+        clamp_render_scale(1.0 / 32.0),
+        &uuid_hex(key.source),
+        &mut c,
+    )
+    .ok_or("could not spawn the demo mirror")?;
+    entity.set_custom_name(TextComponent::text("Mirror demo"));
+    entity.set_custom_name_visible(true);
+    let uuid = uuid_pair(entity.get_uuid());
+    let entity_id = entity.get_id();
+    state::with_mirrors(|m| {
+        m.registry.upsert(uuid, &snap.world_name, origin);
+        m.demo_until = now.saturating_add(DEMO_TICKS);
+        m.demo_start = now;
+        m.demo_origin = origin;
+        m.demo_world = snap.world_name.clone();
+        m.demo_max_move_calls = 0;
+        m.demo_max_other_calls = 0;
+        m.mirrors.insert(
+            key,
+            Mirror {
+                kind: Kind::Mob { entity_id: 0 },
+                world: snap.world_name.clone(),
+                entity_id,
+                uuid,
+                last: Some(pose),
+                chunk: ((origin[0] / 16.0).floor() as i32, (origin[2] / 16.0).floor() as i32),
+                props_due: u64::MAX,
+                equip_sig: String::new(),
+                flags_sig: 0,
+                skin: None,
+                skin_due: u64::MAX,
+                src_pos: origin,
+            },
+        );
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn step_activity(
+    server: &Server,
+    act: &Activity,
+    players: &[PlayerSnapshot],
+    by_id: &HashMap<PlayerId, &PlayerSnapshot>,
+    now: u64,
+    reconcile: bool,
+    cap_calls: &mut u64,
+    out: &mut Vec<MoveJob>,
+) {
+    let have_entity_mirrors = state::with_mirrors(|m| {
+        m.mirrors
+            .iter()
+            .any(|(k, mir)| k.jar == act.jar && k.dir == act.dir && matches!(mir.kind, Kind::Mob { .. }))
+    })
+    .unwrap_or(false);
+
+    // Player sources: free (the shared player cache).
+    let mut player_srcs = player_sources(act, players, by_id);
+    let cfg = state::config();
+    let (player_cap, entity_cap) = match act.dir {
+        Dir::Out => (cfg.preview.exterior.max_player_markers, cfg.preview.exterior.max_entities),
+        Dir::In => (cfg.preview.interior.max_player_markers, cfg.preview.interior.max_entities),
+    };
+
+    // Mob sources: a world query when reconciling or when mob mirrors have to be followed.
+    let mut ent_srcs: Vec<(f64, EntSrc)> = Vec::new();
+    if (reconcile || have_entity_mirrors) && entity_cap > 0 {
+        ent_srcs = entity_sources(server, act, players, cap_calls);
+    }
+
+    if reconcile {
+        let want_players: Vec<Src> = select_nearest(
+            std::mem::take(&mut player_srcs),
+            usize::try_from(player_cap.max(0)).unwrap_or(0),
+        );
+        let want_mobs: Vec<usize> = {
+            let cands: Vec<(f64, usize)> = ent_srcs.iter().enumerate().map(|(i, (d, _))| (*d, i)).collect();
+            select_nearest(cands, usize::try_from(entity_cap.max(0)).unwrap_or(0))
+        };
+        let mut desired: HashSet<MirrorKey> = HashSet::new();
+        for s in &want_players {
+            desired.insert(s.key);
+        }
+        for &i in &want_mobs {
+            if let Some((_, e)) = ent_srcs.get(i) {
+                desired.insert(e.src.key);
+            }
+        }
+        // Remove what is no longer wanted.
+        let drop_keys: Vec<MirrorKey> = state::with_mirrors(|m| {
+            m.mirrors
+                .keys()
+                .filter(|k| k.jar == act.jar && k.dir == act.dir && !desired.contains(k))
+                .copied()
+                .collect()
+        })
+        .unwrap_or_default();
+        remove_mirrors(server, players, &drop_keys, cap_calls);
+        // Create what is new.
+        let existing: HashSet<MirrorKey> =
+            state::with_mirrors(|m| m.mirrors.keys().copied().collect()).unwrap_or_default();
+        for s in &want_players {
+            if !existing.contains(&s.key) {
+                create_mirror(server, act, s, None, now, cap_calls);
+            }
+        }
+        for &i in &want_mobs {
+            if let Some((_, e)) = ent_srcs.get(i)
+                && !existing.contains(&e.src.key)
+            {
+                create_mirror(server, act, &e.src, Some(&e.entity), now, cap_calls);
+            }
+        }
+        player_srcs = Vec::new();
+        // Re-read the player poses for the movement step below.
+        let again = player_sources(act, players, by_id);
+        player_srcs.extend(again);
+    }
+
+    // Poses of every source of this activity, by key.
+    let mut poses: HashMap<MirrorKey, Pose> = HashMap::new();
+    for (_, s) in &player_srcs {
+        poses.insert(s.key, s.pose);
+    }
+    for (_, e) in &ent_srcs {
+        poses.insert(e.src.key, e.src.pose);
+    }
+
+    // Mirrors of this activity whose source moved (exact comparison, spec04 §12.4) or vanished.
+    let mut vanished: Vec<MirrorKey> = Vec::new();
+    state::with_mirrors(|m| {
+        for (k, mir) in &mut m.mirrors {
+            if k.jar != act.jar || k.dir != act.dir {
+                continue;
+            }
+            match poses.get(k) {
+                Some(&src_pose) => {
+                    mir.src_pos = src_pose.pos;
+                    let want = map_pose(act, src_pose);
+                    let changed = mir.last.is_none_or(|l| !l.same(&want));
+                    if changed {
+                        out.push(MoveJob {
+                            key: *k,
+                            world: mir.world.clone(),
+                            entity_id: mir.entity_id,
+                            want,
+                            from: mir.last.map_or(mir.src_pos, |l| l.pos),
+                            from_rot: mir.last.map(|l| (l.yaw, l.pitch)),
+                        });
+                    }
+                }
+                None => {
+                    // Mob sources are only seen on reconcile ticks and while followed; a player
+                    // source missing from the cache is offline / elsewhere: gone.
+                    let is_player = matches!(mir.kind, Kind::Player { .. });
+                    if is_player || reconcile || have_entity_mirrors {
+                        vanished.push(*k);
+                    }
+                }
+            }
+        }
+    });
+    // A mob source only counts as gone when the query ran this tick (it did: `have_entity_mirrors`
+    // or `reconcile` triggered it) and did not list it.
+    if !vanished.is_empty() {
+        debug!("mirror sources gone for jar {} {:?}: {} (reconcile {reconcile})", act.jar, act.dir, vanished.len());
+        remove_mirrors(server, players, &vanished, cap_calls);
+    }
+}
+
+fn apply_moves(server: &Server, players: &[PlayerSnapshot], jobs: Vec<MoveJob>, cap_calls: &mut u64) {
+    let mut by_world: HashMap<String, Vec<MoveJob>> = HashMap::new();
+    for j in jobs {
+        by_world.entry(j.world.clone()).or_default().push(j);
+    }
+    for (world_name, list) in by_world {
+        let targets: Vec<(u32, [f64; 3])> = list.iter().map(|j| (j.entity_id, j.from)).collect();
+        let handles = fetch_handles(server, players, &world_name, &targets, cap_calls);
+        let mut lost: Vec<MirrorKey> = Vec::new();
+        for job in list {
+            let Some(entity) = handles.get(&job.entity_id) else {
+                lost.push(job.key);
+                continue;
+            };
+            // `teleport` consumes the world handle: fetch a fresh one per mirror.
+            let Some(world) = server.get_world_by_name(&world_name) else {
+                continue;
+            };
+            entity.teleport((job.want.pos[0], job.want.pos[1], job.want.pos[2]), world);
+            *cap_calls = cap_calls.saturating_add(2);
+            let rot = (job.want.yaw, job.want.pitch);
+            if job.from_rot.is_none_or(|r| r.0.to_bits() != rot.0.to_bits() || r.1.to_bits() != rot.1.to_bits()) {
+                entity.set_rotation(rot.0, rot.1);
+                *cap_calls = cap_calls.saturating_add(1);
+            }
+            let chunk = ((job.want.pos[0] / 16.0).floor() as i32, (job.want.pos[2] / 16.0).floor() as i32);
+            state::with_mirrors(|m| {
+                m.moves_total = m.moves_total.saturating_add(1);
+                if let Some(mir) = m.mirrors.get_mut(&job.key) {
+                    mir.last = Some(job.want);
+                    if mir.chunk != chunk {
+                        mir.chunk = chunk;
+                        m.registry.set_pos(mir.uuid, job.want.pos);
+                    }
+                }
+            });
+        }
+        if !lost.is_empty() {
+            // Not found where it should be: forget it (its registry entry stays for the sweep /
+            // the next start); a new mirror is created at the next reconcile.
+            state::with_mirrors(|m| {
+                for k in &lost {
+                    m.mirrors.remove(k);
+                }
+            });
+            debug!("{} mirror(s) could not be found at their last position and were dropped", lost.len());
+        }
+    }
+}
+
+/// Refreshes the properties of up to [`PROPS_PER_TICK`] due mirrors (equipment, flags, name,
+/// skin texture of players; everything `transfer::mobs` can capture for mobs).
+fn refresh_props(server: &Server, acts: &[Activity], players: &[PlayerSnapshot], now: u64, cap_calls: &mut u64) {
+    struct Due {
+        key: MirrorKey,
+        world: String,
+        entity_id: u32,
+        pos: [f64; 3],
+        kind: Kind,
+        equip: String,
+        flags: u8,
+        skin_due: bool,
+    }
+    let due: Vec<Due> = state::with_mirrors(|m| {
+        let mut v: Vec<Due> = m
+            .mirrors
+            .iter()
+            .filter(|(_, mir)| mir.props_due <= now)
+            .map(|(k, mir)| Due {
+                key: *k,
+                world: mir.world.clone(),
+                entity_id: mir.entity_id,
+                pos: mir.last.map_or(mir.src_pos, |l| l.pos),
+                kind: mir.kind.clone(),
+                equip: mir.equip_sig.clone(),
+                flags: mir.flags_sig,
+                skin_due: mir.skin_due <= now,
+            })
+            .collect();
+        v.sort_by_key(|d| (d.entity_id, d.key.source));
+        v.truncate(PROPS_PER_TICK);
+        for d in &v {
+            if let Some(mir) = m.mirrors.get_mut(&d.key) {
+                mir.props_due = now.saturating_add(PROPS_REFRESH_TICKS);
+            }
+        }
+        v
+    })
+    .unwrap_or_default();
+    if due.is_empty() {
+        return;
+    }
+    let skins_on = state::config().preview.markers.skins;
+    let mut by_world: HashMap<String, Vec<&Due>> = HashMap::new();
+    for d in &due {
+        by_world.entry(d.world.clone()).or_default().push(d);
+    }
+    for (world_name, list) in by_world {
+        let targets: Vec<(u32, [f64; 3])> = list.iter().map(|d| (d.entity_id, d.pos)).collect();
+        let handles = fetch_handles(server, players, &world_name, &targets, cap_calls);
+        for d in list {
+            let Some(mirror) = handles.get(&d.entity_id) else {
+                continue;
+            };
+            let dir = d.key.dir;
+            match &d.kind {
+                Kind::Player { id, name } => {
+                    *cap_calls = cap_calls.saturating_add(2);
+                    let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(*id)) else {
+                        continue;
+                    };
+                    let (sig, flags) = apply_player_props(&player, mirror, name, dir, &d.equip, d.flags, cap_calls);
+                    let skin = (skins_on && d.skin_due).then(|| read_skin(&player, cap_calls)).flatten();
+                    state::with_mirrors(|m| {
+                        if let Some(mir) = m.mirrors.get_mut(&d.key) {
+                            mir.equip_sig = sig;
+                            mir.flags_sig = flags;
+                            if d.skin_due {
+                                mir.skin_due = now.saturating_add(SKIN_REFRESH_TICKS);
+                            }
+                            if skin.is_some() {
+                                mir.skin = skin;
+                            }
+                        }
+                    });
+                }
+                Kind::Mob { entity_id } => {
+                    // The source mob is looked up by its entity id, like a mirror.
+                    let src_world = match acts.iter().find(|a| a.jar == d.key.jar && a.dir == dir) {
+                        Some(a) => source_world(a),
+                        None => continue,
+                    };
+                    let src_targets = [(*entity_id, d.pos)];
+                    let src = fetch_handles(server, players, &src_world, &src_targets, cap_calls);
+                    if let Some(source) = src.get(entity_id)
+                        && let Some(cap) = mobs::capture(source)
+                    {
+                        *cap_calls = cap_calls.saturating_add(40);
+                        let (yaw, pitch) = (mirror.get_yaw(), mirror.get_pitch());
+                        mobs::apply(mirror, &cap.props, cap.equipment, yaw, pitch);
+                        mirror.set_has_gravity(false);
+                        mirror.set_invulnerable(true);
+                        mirror.set_silent(true);
+                        mirror.set_velocity((0.0, 0.0, 0.0));
+                        if let Some(mob) = mirror.as_living().and_then(|l| l.as_mob()) {
+                            mob.set_ai_disabled(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Skins (per-viewer metadata packets)
+// ---------------------------------------------------------------------------------------------
+
+fn send_profile(java: &JavaPlayer, entity_id: u32, name: &str, player: PlayerId, skin: &Skin) -> bool {
+    let Ok(id) = i32::try_from(entity_id) else {
+        return false;
+    };
+    let Some(spec) = ProfileSpec::new(name, player_pair(player), &skin.value, skin.signature.as_deref()) else {
+        return false;
+    };
+    java.send_packet(&ClientboundPacket::CSetEntityMetadata(CSetEntityMetadata {
+        entity_id: id,
+        metadata: mannequin_skin_metadata(&spec),
+    }));
+    true
+}
+
+fn send_skins(server: &Server, acts: &[Activity], now: u64, cap_calls: &mut u64) {
+    if !state::config().preview.markers.skins {
+        return;
+    }
+    struct Item {
+        entity_id: u32,
+        player: PlayerId,
+        name: String,
+        skin: Skin,
+        viewers: Vec<PlayerId>,
+    }
+    let items: Vec<Item> = state::with_mirrors(|m| {
+        let mut v = Vec::new();
+        for (k, mir) in &m.mirrors {
+            let (Kind::Player { id, name }, Some(skin)) = (&mir.kind, &mir.skin) else {
+                continue;
+            };
+            let Some(act) = acts.iter().find(|a| a.jar == k.jar && a.dir == k.dir) else {
+                continue;
+            };
+            v.push(Item {
+                entity_id: mir.entity_id,
+                player: *id,
+                name: name.clone(),
+                skin: skin.clone(),
+                viewers: act.viewers.clone(),
+            });
+        }
+        for s in m.sleepers.values() {
+            if let Some(skin) = &s.skin {
+                v.push(Item {
+                    entity_id: s.entity_id,
+                    player: s.player,
+                    name: s.name.clone(),
+                    skin: skin.clone(),
+                    viewers: Vec::new(),
+                });
+            }
+        }
+        v
+    })
+    .unwrap_or_default();
+    let mut handles: HashMap<PlayerId, Option<JavaPlayer>> = HashMap::new();
+    for item in items {
+        for viewer in &item.viewers {
+            let due = state::with_mirrors(|m| {
+                let e = m
+                    .skin_sent
+                    .entry((item.entity_id, *viewer))
+                    .or_insert(SkinSchedule {
+                        next: now.saturating_add(SKIN_STAGES.first().copied().unwrap_or(2)),
+                        stage: 0,
+                    });
+                if now >= e.next {
+                    e.stage = e.stage.saturating_add(1);
+                    let step = SKIN_STAGES
+                        .get(usize::from(e.stage))
+                        .copied()
+                        .map_or(SKIN_PERIOD_TICKS, |next| {
+                            next.saturating_sub(SKIN_STAGES.get(usize::from(e.stage).saturating_sub(1)).copied().unwrap_or(0))
+                        });
+                    e.next = now.saturating_add(step.max(1));
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if !due {
+                continue;
+            }
+            let java = handles.entry(*viewer).or_insert_with(|| {
+                *cap_calls = cap_calls.saturating_add(2);
+                server
+                    .get_player_by_uuid(state::uuid_from_player_id(*viewer))
+                    .and_then(|p| p.as_java())
+            });
+            if let Some(java) = java {
+                *cap_calls = cap_calls.saturating_add(1);
+                send_profile(java, item.entity_id, &item.name, item.player, &item.skin);
+            }
+        }
+    }
+    // Forget schedules of mirrors that no longer exist.
+    state::with_mirrors(|m| {
+        let live: HashSet<u32> = m
+            .mirrors
+            .values()
+            .map(|x| x.entity_id)
+            .chain(m.sleepers.values().map(|x| x.entity_id))
+            .collect();
+        m.skin_sent.retain(|(id, _), _| live.contains(id));
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sweep
+// ---------------------------------------------------------------------------------------------
+
+/// Removes tagged entities around players that are not in the live table (orphans a crash left
+/// that the registry could not name, mirrors lost track of).
+fn sweep(server: &Server, players: &[PlayerSnapshot], cap_calls: &mut u64) {
+    let live: HashSet<u32> = state::with_mirrors(|m| {
+        m.mirrors
+            .values()
+            .map(|x| x.entity_id)
+            .chain(m.sleepers.values().map(|x| x.entity_id))
+            .collect()
+    })
+    .unwrap_or_default();
+    let mut seen_worlds: HashSet<(String, i32, i32)> = HashSet::new();
+    let mut removed = 0usize;
+    for snap in players.iter().take(SWEEP_MAX_PLAYERS) {
+        // One query per ~64-block cell of players: neighbours share the result.
+        let key = (snap.world_name.clone(), (snap.pos[0] / SWEEP_HALF).floor() as i32, (snap.pos[2] / SWEEP_HALF).floor() as i32);
+        if !seen_worlds.insert(key) {
+            continue;
+        }
+        *cap_calls = cap_calls.saturating_add(3);
+        let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(snap.id)) else {
+            continue;
+        };
+        for e in player.as_entity().get_nearby_entities(SWEEP_HALF, SWEEP_HALF, SWEEP_HALF) {
+            *cap_calls = cap_calls.saturating_add(2);
+            if !is_mirror(&e) || live.contains(&e.get_id()) {
+                continue;
+            }
+            let uuid = uuid_pair(e.get_uuid());
+            e.remove();
+            removed += 1;
+            state::with_mirrors(|m| m.registry.remove(uuid));
+        }
+    }
+    if removed > 0 {
+        info!("swept {removed} stray preview mirror(s)");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deferred RemoveEntity (D12)
+// ---------------------------------------------------------------------------------------------
+
+/// Applies a deferred `RemoveEntity`: removes the entity with UUID `uuid_hex` carrying the mirror
+/// tag around `pos` in `world`. Returns whether it was found (and removed).
+pub fn remove_entity_near(server: &Server, world_name: &str, pos: [f64; 3], uuid: &str) -> bool {
+    let Some(target) = uuid_from_hex(uuid) else {
+        return false;
+    };
+    let players = tick::cached_players(server);
+    let mut calls = 0u64;
+    let half = [24.0, 384.0, 24.0];
+    let found = query_entities(server, &players, world_name, pos, half, true, &mut calls);
+    let mut removed = false;
+    for e in found {
+        if uuid_pair(e.get_uuid()) == target && is_mirror(&e) {
+            e.remove();
+            removed = true;
+        }
+    }
+    calls_note(calls);
+    removed
+}
+
+fn calls_note(n: u64) {
+    calls(n);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sleepers (spec04 §12.5; used by plan 11)
+// ---------------------------------------------------------------------------------------------
+
+/// Spawns a sleeping body of `player` at `pos` in `world_name`: a mannequin at scale 1 with pitch
+/// 90 that is never updated afterwards. Returns whether it was created.
+fn spawn_sleeper(server: &Server, player: PlayerId, name: &str, world_name: &str, pos: [f64; 3], yaw: f32) -> bool {
+    wake(server, player);
+    let pose = Pose {
+        pos,
+        yaw,
+        pitch: SLEEPER_PITCH,
+    };
+    let tag = uuid_hex(player_pair(player));
+    let mut c = 0u64;
+    let Some(entity) = spawn_npc(server, world_name, EntityType::Mannequin, pos, pose, 1.0, &tag, &mut c) else {
+        return false;
+    };
+    let uuid = uuid_pair(entity.get_uuid());
+    let entity_id = entity.get_id();
+    let mut skin = None;
+    if let Some(p) = server.get_player_by_uuid(state::uuid_from_player_id(player)) {
+        // The body keeps what the player looked like when it lay down.
+        let _ = apply_player_props(&p, &entity, name, Dir::Out, "", 0, &mut c);
+        if state::config().preview.markers.skins {
+            skin = read_skin(&p, &mut c);
+        }
+    } else {
+        entity.set_custom_name(TextComponent::text(name));
+        entity.set_custom_name_visible(true);
+    }
+    // Keep the rotation the plan asks for: head level with the bed, body at pitch 90.
+    entity.set_rotation(yaw, SLEEPER_PITCH);
+    state::with_mirrors(|m| {
+        m.registry.upsert(uuid, world_name, pos);
+        m.sleepers.insert(
+            player,
+            Sleeper {
+                entity_id,
+                uuid,
+                world: world_name.to_owned(),
+                pos,
+                name: name.to_owned(),
+                player,
+                skin,
+            },
+        );
+        m.host_calls = m.host_calls.saturating_add(c);
+    });
+    true
+}
+
+/// `sleepInside`: the sleeping body of `player` inside jar `jar` at `pos` (interior world).
+pub fn sleep_inside(server: &Server, player: PlayerId, name: &str, _jar: JarId, pos: [f64; 3], yaw: f32) -> bool {
+    spawn_sleeper(server, player, name, &world::world_name(), pos, yaw)
+}
+
+/// `sleepOutside`: the sleeping body of `player` in the outside world `world_name` at `pos`.
+pub fn sleep_outside(server: &Server, player: PlayerId, name: &str, world_name: &str, pos: [f64; 3], yaw: f32) -> bool {
+    spawn_sleeper(server, player, name, world_name, pos, yaw)
+}
+
+/// `moveSleeper`: re-creates the body of `player` at the new place (a body is never teleported:
+/// it may change world).
+pub fn move_sleeper(server: &Server, player: PlayerId, name: &str, world_name: &str, pos: [f64; 3], yaw: f32) -> bool {
+    spawn_sleeper(server, player, name, world_name, pos, yaw)
+}
+
+/// `wake`: removes the sleeping body of `player` (if any).
+pub fn wake(server: &Server, player: PlayerId) {
+    let Some(s) = state::with_mirrors(|m| m.sleepers.remove(&player)).flatten() else {
+        return;
+    };
+    let players = tick::cached_players(server);
+    let mut c = 0u64;
+    let handles = fetch_handles(server, &players, &s.world, &[(s.entity_id, s.pos)], &mut c);
+    let found = handles.get(&s.entity_id).is_some_and(|e| {
+        if is_mirror(e) {
+            e.remove();
+        }
+        true
+    });
+    state::with_mirrors(|m| {
+        if found {
+            m.registry.remove(s.uuid);
+        }
+        m.host_calls = m.host_calls.saturating_add(c);
+    });
+}
+
+/// Number of live sleeping bodies.
+#[must_use]
+pub fn sleeper_count() -> usize {
+    state::with_mirrors(|m| m.sleepers.len()).unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Selftest: the whole host-facing life of a mobile mirror, with no viewer and no player
+// ---------------------------------------------------------------------------------------------
+
+/// Selftest `mirror_cycle`: a cow standing in a fake interior is mirrored as a miniature next to a
+/// fake jar through the real create / move / remove code (no viewer or player involved), and the
+/// result is read back: tag, scale attribute `1/S`, no gravity, invulnerable, silent, AI off,
+/// copied name, mapped position, registry entry, `is_mirror`; then moved, then removed.
+/// Returns the number of host calls the move and the removal were counted with.
+pub fn selftest_cycle(server: &Server) -> Result<(u64, u64), String> {
+    use wiaj_core::assembly::JarAssembly;
+    use wiaj_core::face::Face;
+    use wiaj_core::record::JarRecord;
+
+    let world = server.get_world_by_name("world").ok_or("no overworld")?;
+    let jar = JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_00c1);
+    let assembly = JarAssembly::single();
+    let rec = JarRecord::new(
+        jar,
+        None,
+        "world",
+        6000,
+        200,
+        6000,
+        Some(Face::South),
+        0,
+        0,
+        0,
+        -70,
+        32,
+        assembly.parts().to_vec(),
+        true,
+    )
+    .map_err(|e| format!("record: {e}"))?;
+    let act = Activity {
+        jar,
+        dir: Dir::Out,
+        rec,
+        cell_min: [7000, 100, 7000],
+        viewers: Vec::new(),
+    };
+    let source = world.spawn_entity(EntityType::Cow, (7016.0, 101.0, 7016.0));
+    source.set_custom_name(TextComponent::text("Selftest cow"));
+    source.set_custom_name_visible(true);
+    let source_id = source.get_id();
+    let key = MirrorKey {
+        jar,
+        dir: Dir::Out,
+        source: uuid_pair(source.get_uuid()),
+    };
+    let src = Src {
+        key,
+        kind: SrcKind::Mob {
+            entity_id: source_id,
+            etype: EntityType::Cow,
+        },
+        pose: Pose {
+            pos: [7016.0, 101.0, 7016.0],
+            yaw: 30.0,
+            pitch: 5.0,
+        },
+    };
+    let result = (|| -> Result<(u64, u64), String> {
+        let mut c = 0u64;
+        if is_mirror(&source) {
+            return Err("the source cow already carries the mirror tag".into());
+        }
+        if !create_mirror(server, &act, &src, Some(&source), state::current_tick(), &mut c) {
+            return Err("create_mirror failed".into());
+        }
+        let (mid, muuid) = state::with_mirrors(|m| m.mirrors.get(&key).map(|x| (x.entity_id, x.uuid)))
+            .flatten()
+            .ok_or("the mirror is not in the table")?;
+        if mid == source_id {
+            return Err("the mirror is the source".into());
+        }
+        let find = |id: u32| world.get_entities().into_iter().find(|e| e.get_id() == id);
+        let m = find(mid).ok_or("the mirror entity does not exist")?;
+        let want = map_pose(&act, src.pose);
+        let p = m.get_position();
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        if !(near(p.0, want.pos[0]) && near(p.1, want.pos[1]) && near(p.2, want.pos[2])) {
+            return Err(format!("mirror at {p:?}, wanted {:?}", want.pos));
+        }
+        if !is_mirror(&m) || !crate::transfer::mobs::is_plugin_entity(&m) {
+            return Err("the mirror is not recognized as a plugin entity".into());
+        }
+        if m.get_string(TAG_NAMESPACE, TAG_KEY) != Some(uuid_hex(key.source)) {
+            return Err(format!("tag {:?}", m.get_string(TAG_NAMESPACE, TAG_KEY)));
+        }
+        if m.has_gravity() || !m.is_invulnerable() || !m.is_silent() {
+            return Err(format!(
+                "flags: gravity {} invulnerable {} silent {}",
+                m.has_gravity(),
+                m.is_invulnerable(),
+                m.is_silent()
+            ));
+        }
+        let living = m.as_living().ok_or("the mirror is not living")?;
+        let scale = living.get_attribute_base(Attribute::Scale);
+        if (scale - 0.0625).abs() > 1e-9 {
+            return Err(format!("scale attribute {scale}, wanted 1/16 (= clamp(1/32))"));
+        }
+        if !living.as_mob().is_some_and(|mob| mob.is_ai_disabled()) {
+            return Err("the mirror has AI".into());
+        }
+        if m.get_custom_name().map(|t| t.get_text()) != Some("Selftest cow".to_owned()) {
+            return Err("the name was not copied".into());
+        }
+        if state::with_mirrors(|s| s.registry.contains(muuid)) != Some(true) {
+            return Err("the mirror is not in the registry".into());
+        }
+        drop(m);
+        // Move: the source walked 8 interior blocks along x = 0.25 outside blocks.
+        let moved = Pose {
+            pos: [7024.0, 101.0, 7016.0],
+            yaw: 90.0,
+            pitch: 0.0,
+        };
+        let job = MoveJob {
+            key,
+            world: "world".to_owned(),
+            entity_id: mid,
+            want: map_pose(&act, moved),
+            from: want.pos,
+            from_rot: Some((want.yaw, want.pitch)),
+        };
+        let mut move_calls = 0u64;
+        apply_moves(server, &[], vec![job], &mut move_calls);
+        let m = find(mid).ok_or("the mirror vanished while moving")?;
+        let p = m.get_position();
+        let want2 = map_pose(&act, moved);
+        if !(near(p.0, want2.pos[0]) && near(p.1, want2.pos[1]) && near(p.2, want2.pos[2])) {
+            return Err(format!("after the move the mirror is at {p:?}, wanted {:?}", want2.pos));
+        }
+        if (m.get_yaw() - 90.0).abs() > 1e-4 {
+            return Err(format!("yaw {}", m.get_yaw()));
+        }
+        drop(m);
+        let mut rm_calls = 0u64;
+        remove_mirrors(server, &[], &[key], &mut rm_calls);
+        if find(mid).is_some() {
+            return Err("the mirror survived its removal".into());
+        }
+        if state::with_mirrors(|s| s.mirrors.contains_key(&key) || s.registry.contains(muuid)) != Some(false) {
+            return Err("the table or the registry still knows the mirror".into());
+        }
+        if find(source_id).is_none() {
+            return Err("the source was removed together with its mirror".into());
+        }
+        Ok((move_calls, rm_calls))
+    })();
+    // Clean up whatever is left, whatever happened.
+    for e in world.get_entities() {
+        if e.get_id() == source_id || (is_mirror(&e) && e.get_string(TAG_NAMESPACE, TAG_KEY) == Some(uuid_hex(key.source))) {
+            e.remove();
+        }
+    }
+    state::with_mirrors(|m| {
+        m.mirrors.remove(&key);
+        let stale: Vec<(u64, u64)> = m.registry.iter().filter(|e| e.world == "world" && e.pos[0] > 5900.0 && e.pos[0] < 6100.0).map(|e| e.uuid).collect();
+        for u in stale {
+            m.registry.remove(u);
+        }
+    });
+    result
+}

@@ -18,17 +18,29 @@ pub mod preview {
     ///
     /// Handlers on the hot place/break paths only resolve the world name for
     /// [`transport_block`] when this is `true`, so unrelated blocks cost no host call. The
-    /// exterior preview is driven by the interior scanner (`section_changed`) instead, so this
-    /// stays `false` (the interior view of plan 10 turns it on).
+    /// exterior preview is driven by the interior scanner (`section_changed`) instead; the
+    /// interior view of plan 10 (the outside world seen from inside) wants notifications while
+    /// any of its scenes exists.
     #[inline]
     #[must_use]
-    pub const fn active() -> bool {
-        false
+    pub fn active() -> bool {
+        crate::preview::interior_active()
     }
 
-    /// Java: `PreviewService.transportBlock` (outside-world edits only matter to the interior view, Plan 10).
+    /// Java: `PreviewService.transportBlock`: an outside-world edit marks every interior scene
+    /// whose sampling box contains it dirty (Plan 10 B4).
     #[inline]
-    pub fn transport_block(_world: &str, _pos: [i32; 3]) {}
+    pub fn transport_block(world: &str, pos: [i32; 3]) {
+        crate::preview::transport_block(world, pos);
+    }
+
+    /// Somebody is about to enter the placed jar `jar` (called right after its session is
+    /// inserted and before the teleport): the outside blocks are read now, while the chunks the
+    /// player leaves are still loaded (Plan 10 B2).
+    #[inline]
+    pub fn entering(server: &pumpkin_plugin_api::Server, jar: &wiaj_core::record::JarRecord) {
+        crate::preview::interior::prepare_entry(server, jar);
+    }
 
     /// Java: `PreviewService.invalidate`.
     #[inline]

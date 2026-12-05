@@ -187,6 +187,9 @@ fn query_state_facts_host(state_id: u16) -> (bool, bool) {
 /// the `is-air` flag). The host's `block-state.block-name` is the bare registry name (`glass`),
 /// not `minecraft:glass`; both spellings are accepted.
 const UNDRAWN_BLOCKS: [&str; 3] = ["glass", "barrier", "structure_void"];
+/// Blocks that are never drawn in the interior view of the outside world (`includeGlass = true`:
+/// glass **is** drawn).
+const UNDRAWN_INTERIOR_BLOCKS: [&str; 2] = ["barrier", "structure_void"];
 
 /// Records the exterior-preview facts of every state in `states` that is not known yet, one host
 /// lookup per distinct state (Plan 09 A1). Returns the number of host calls made.
@@ -210,17 +213,22 @@ pub fn ensure_preview_facts(states: &[u16]) -> u32 {
             continue;
         }
         // Host lookup strictly outside any lock.
-        let (occluding, renderable) = match world::get_block_state_by_id(state_id) {
-            Some(bs) => (
-                bs.is_full_cube && bs.opacity >= 15,
-                !bs.is_air
-                    && !UNDRAWN_BLOCKS
-                        .contains(&bs.block_name.strip_prefix("minecraft:").unwrap_or(&bs.block_name)),
-            ),
-            None => (false, false),
+        let (occluding, renderable, renderable_interior) = match world::get_block_state_by_id(state_id) {
+            Some(bs) => {
+                let name = bs.block_name.strip_prefix("minecraft:").unwrap_or(&bs.block_name);
+                (
+                    bs.is_full_cube && bs.opacity >= 15,
+                    !bs.is_air && !UNDRAWN_BLOCKS.contains(&name),
+                    !bs.is_air && !UNDRAWN_INTERIOR_BLOCKS.contains(&name),
+                )
+            }
+            None => (false, false, false),
         };
         calls = calls.saturating_add(1);
-        state::with_palette(|p| p.facts.record_preview(state_id, occluding, renderable));
+        state::with_palette(|p| {
+            p.facts.record_preview(state_id, occluding, renderable);
+            p.facts.record_renderable_interior(state_id, renderable_interior);
+        });
     }
     calls
 }

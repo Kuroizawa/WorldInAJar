@@ -147,6 +147,9 @@ pub struct StateFacts {
     /// spec04 §8.6 `renderable(.., includeGlass = false)`: not air, not `minecraft:glass`, not
     /// `minecraft:barrier`, not `minecraft:structure_void` (Plan 09 A1).
     pub renderable_exterior: BitVec,
+    /// spec04 §8.6 `renderable(.., includeGlass = true)`: not air, not `minecraft:barrier`, not
+    /// `minecraft:structure_void` (glass **is** drawn; Plan 10 A1).
+    pub renderable_interior: BitVec,
 }
 
 impl StateFacts {
@@ -205,6 +208,21 @@ impl StateFacts {
     #[must_use]
     pub fn is_renderable_exterior(&self, state_id: u16) -> bool {
         self.renderable_exterior.get(usize::from(state_id))
+    }
+
+    /// Returns whether `state_id` is drawn in the interior view of the outside world (glass
+    /// included).
+    #[inline]
+    #[must_use]
+    pub fn is_renderable_interior(&self, state_id: u16) -> bool {
+        self.renderable_interior.get(usize::from(state_id))
+    }
+
+    /// Records the interior-view `renderable(includeGlass = true)` fact of `state_id`
+    /// (Plan 10 A1; stored next to [`StateFacts::record_preview`]).
+    #[inline]
+    pub fn record_renderable_interior(&mut self, state_id: u16, renderable: bool) {
+        self.renderable_interior.set(usize::from(state_id), renderable);
     }
 
     /// Records the preview facts for `state_id` (Plan 09 A1).
@@ -1415,6 +1433,16 @@ impl ComposeJob {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn interior_renderable_fact_is_separate_from_the_exterior_one() {
+        let mut f = StateFacts::new();
+        // glass: drawn in the interior view (includeGlass = true), not in the miniature
+        f.record_preview(7, false, false);
+        f.record_renderable_interior(7, true);
+        assert!(f.is_renderable_interior(7) && !f.is_renderable_exterior(7));
+        assert!(!f.is_renderable_interior(8));
+    }
+
     use super::*;
     use crate::assembly::{JarAssembly, JarPart};
 

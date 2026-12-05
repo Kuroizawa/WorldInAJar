@@ -175,12 +175,16 @@ const PHASES: &[Phase] = &[
     ("sync_sessions", interior::sync_sessions_tick),
     ("items", transfer::items::tick),
     ("mobs", transfer::mobs::tick),
+    // Mirrors follow their sources every tick (smooth movement); idle without viewers.
+    ("mirrors", preview::mirrors::tick),
     ("jobs", phase_delayed_jobs),
     // Bulk background work, in the order of how soon its result is needed. It only gets what is
     // left of the shared budget.
     ("scanner", interior::scanner::tick_scan),
     ("preview_viewers", preview::tick_viewers),
     ("preview_sample", preview::tick_sample),
+    ("interior_viewers", preview::interior::tick_viewers),
+    ("interior_sample", preview::interior::tick_sample),
     ("preview_send", preview::tick_send),
     ("integrity", listener::protect::tick_integrity_sweep),
     ("carrier", carrier::tick_scan),

@@ -414,6 +414,15 @@ pub enum Action {
         /// Item stack to drop.
         item: ItemBlob,
     },
+    /// Removes the preview mirror NPC with entity UUID `uuid` that carries the plugin's mirror
+    /// tag, standing at/near `pos` (Plan 10 C5: the orphan of a crashed run). Entities without
+    /// the tag are never touched.
+    RemoveEntity {
+        /// Last known world coordinates `[x, y, z]` of the mirror.
+        pos: [f64; 3],
+        /// Entity UUID as 32 lowercase hex digits.
+        uuid: String,
+    },
 }
 
 impl Action {
@@ -428,7 +437,9 @@ impl Action {
                 Some(p) => (p[0] >> 4, p[2] >> 4),
                 None => (0, 0),
             },
-            Self::SpawnEntity { pos, .. } | Self::DropItem { pos, .. } => {
+            Self::SpawnEntity { pos, .. }
+            | Self::DropItem { pos, .. }
+            | Self::RemoveEntity { pos, .. } => {
                 (floor_div_16(pos[0]), floor_div_16(pos[2]))
             }
         }
@@ -855,6 +866,10 @@ enum WireAction {
         pos: [f64; 3],
         item: WireItemBlob,
     },
+    RemoveEntity {
+        pos: [f64; 3],
+        uuid: String,
+    },
 }
 
 impl WireAction {
@@ -912,6 +927,10 @@ impl WireAction {
                         .collect(),
                 },
             },
+            Action::RemoveEntity { pos, uuid } => Self::RemoveEntity {
+                pos: *pos,
+                uuid: uuid.clone(),
+            },
         }
     }
 
@@ -955,6 +974,7 @@ impl WireAction {
                     fallback,
                 })
             }
+            Self::RemoveEntity { pos, uuid } => Ok(Action::RemoveEntity { pos, uuid }),
             Self::DropItem { pos, item } => {
                 let mut components = Vec::with_capacity(item.components.len());
                 for (k, v_b64) in item.components {
@@ -1178,6 +1198,14 @@ mod tests {
                 },
             },
         );
+        let id_remove = q.push_at(
+            "overworld",
+            16,
+            Action::RemoveEntity {
+                pos: [-3.5, 64.0, 130.25],
+                uuid: "00112233445566778899aabbccddeeff".to_owned(),
+            },
+        );
         q.mark_stuck(
             "overworld",
             Entry {
@@ -1197,9 +1225,11 @@ mod tests {
             "container full",
         );
 
-        assert_eq!(q.len(), 6);
+        assert_eq!(q.len(), 7);
         assert!(q.has_pending("world_in_a_jar", -2, 2));
         assert!(q.has_pending("overworld", 6, -2));
+        // RemoveEntity is indexed by the chunk of its position (floor division, negative x).
+        assert!(q.has_pending("overworld", -1, 8));
         assert!(!q.has_pending("overworld", 0, 0));
         assert!(q.take_dirty());
         assert!(!q.take_dirty());
@@ -1215,7 +1245,7 @@ mod tests {
         let ids: Vec<u64> = taken.iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![id1, id2, id3]);
         assert!(!restored.has_pending("world_in_a_jar", -2, 2));
-        assert_eq!(restored.len(), 3);
+        assert_eq!(restored.len(), 4);
 
         // Push a new entry while chunk is taken, then requeue: requeued entries must come first (E4)
         let id6 = restored.push(
@@ -1236,6 +1266,7 @@ mod tests {
         assert!(restored.remove_by_id(id5));
         assert!(restored.remove_by_id(id_drop));
         assert!(!restored.has_pending("overworld", 6, -2));
+        assert!(restored.remove_by_id(id_remove));
         assert!(restored.is_empty());
     }
 }

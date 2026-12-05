@@ -540,11 +540,11 @@ pub fn apply_blob(entity: &Entity, yaw: f32, pitch: f32, blob: &EntityBlob) {
     apply(entity, &props, equipment, yaw, pitch);
 }
 
-/// Hook for entities of this plugin (preview NPCs, markers) that must never transfer. Later plans
-/// tag them with entity custom data; until then nothing is a plugin entity.
+/// Entities of this plugin (preview mirrors and sleeping bodies, tagged with the entity custom
+/// data `worldinajar:mirror`) must never transfer, never be mirrored and never be scanned.
 #[must_use]
-pub fn is_plugin_entity(_entity: &Entity) -> bool {
-    false
+pub fn is_plugin_entity(entity: &Entity) -> bool {
+    crate::preview::mirrors::is_mirror(entity)
 }
 
 // ---------------------------------------------------------------------------------------------

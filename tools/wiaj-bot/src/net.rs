@@ -25,7 +25,7 @@ use pumpkin_protocol::java::client::play::{
     CPlayDisconnect, CPlayPing, CPlayerPosition, CRemoveEntities, CRespawn, CSetContainerContent,
     CSetContainerSlot, CSetHealth, CSetPlayerInventory, CSetSelectedSlot, CSpawnEntity,
     CStartConfiguration, CSystemChatMessage, CTakeItemEntity, CActionBar, CTitleText,
-    CEntityPositionSync, CUpdateEntityPos, CUpdateEntityPosRot,
+    CEntityPositionSync, CUpdateAttributes, CUpdateEntityPos, CUpdateEntityPosRot,
 };
 use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
 use pumpkin_protocol::java::packet_encoder::TCPNetworkEncoder;
@@ -180,6 +180,9 @@ pub struct State {
     pub entities: HashMap<i32, TrackedEntity>,
     /// Every entity spawn packet in arrival order: `(entity id, protocol type id)`.
     pub spawn_log: Vec<(i32, i32)>,
+    /// Every `minecraft:scale` base value of an Update Attributes packet in arrival order:
+    /// `(entity id, value)` (entities that were removed again included).
+    pub scale_log: Vec<(i32, f64)>,
     /// Number of remove-entities packets and removed ids in arrival order.
     pub remove_log: Vec<i32>,
     /// Spawns of an id the client already had live (a duplicate).
@@ -747,6 +750,8 @@ async fn reader_loop(
     let id_entity_pos = id_of::<CUpdateEntityPos>();
     let id_entity_pos_rot = id_of::<CUpdateEntityPosRot>();
     let id_entity_sync = id_of::<CEntityPositionSync>();
+    let id_attributes = id_of::<CUpdateAttributes>();
+    let mannequin_type = i32::from(EntityType::MANNEQUIN.id);
 
     loop {
         let pkt = match reader.get_raw_packet().await {
@@ -910,6 +915,9 @@ async fn reader_loop(
                     tr.log(&format!("<< item entity {eid} spawned at {x:.2} {y:.2} {z:.2}"));
                     lock(&state).item_entities.push(ItemEntity { id: eid, pos: Vector3::new(x, y, z), removed: false });
                 }
+                if ty != block_display_type && ty != item_type {
+                    tr.log(&format!("<< entity {eid} (type {ty}) spawned at {x:.1} {y:.1} {z:.1}"));
+                }
                 {
                     let mut st = lock(&state);
                     st.spawn_log.push((eid, ty));
@@ -944,6 +952,14 @@ async fn reader_loop(
                         e.pos.z + f64::from(d.z) / 4096.0,
                     );
                 }
+                if let Some(e) = st.entities.get_mut(&eid) {
+                    e.pos = Vector3::new(
+                        e.pos.x + f64::from(d.x) / 4096.0,
+                        e.pos.y + f64::from(d.y) / 4096.0,
+                        e.pos.z + f64::from(d.z) / 4096.0,
+                    );
+                    e.moves += 1;
+                }
             } else if id == id_entity_sync {
                 let eid = s.get_var_int().map_err(|e| e.to_string())?.0;
                 let _path = s.get_var_int().map_err(|e| e.to_string())?;
@@ -953,6 +969,32 @@ async fn reader_loop(
                 let mut st = lock(&state);
                 for e in st.item_entities.iter_mut().filter(|e| e.id == eid) {
                     e.pos = Vector3::new(x, y, z);
+                }
+                if let Some(e) = st.entities.get_mut(&eid) {
+                    e.pos = Vector3::new(x, y, z);
+                    e.moves += 1;
+                }
+            } else if id == id_attributes {
+                // Update Attributes: entity id, then (attribute id, base value, modifiers)*.
+                let eid = s.get_var_int().map_err(|e| e.to_string())?.0;
+                let n = s.get_var_int().map_err(|e| e.to_string())?.0;
+                let scale_id = i32::try_from(pumpkin_data::attributes::Attributes::SCALE.id).unwrap_or(-1);
+                for _ in 0..n.clamp(0, 64) {
+                    let attr = s.get_var_int().map_err(|e| e.to_string())?.0;
+                    let base = s.get_f64_be().map_err(|e| e.to_string())?;
+                    let mods = s.get_var_int().map_err(|e| e.to_string())?.0;
+                    for _ in 0..mods.clamp(0, 64) {
+                        let _id = s.get_str().map_err(|e| e.to_string())?;
+                        let _amount = s.get_f64_be().map_err(|e| e.to_string())?;
+                        let _op = s.get_i8().map_err(|e| e.to_string())?;
+                    }
+                    if attr == scale_id {
+                        let mut st = lock(&state);
+                        st.scale_log.push((eid, base));
+                        if let Some(e) = st.entities.get_mut(&eid) {
+                            e.scale_attr = Some(base);
+                        }
+                    }
                 }
             } else if id == id_remove_entities {
                 let n = s.get_var_int().map_err(|e| e.to_string())?.0;
@@ -964,11 +1006,31 @@ async fn reader_loop(
                         tr.log(&format!("<< item entity {eid} removed"));
                     }
                     st.remove_log.push(eid);
-                    st.entities.remove(&eid);
+                    if let Some(e) = st.entities.remove(&eid)
+                        && e.ty != block_display_type
+                        && e.ty != item_type
+                    {
+                        tr.log(&format!("<< entity {eid} (type {}) removed at {:.1} {:.1} {:.1}", e.ty, e.pos.x, e.pos.y, e.pos.z));
+                    }
                 }
             } else if id == id_entity_metadata {
                 let eid = s.get_var_int().map_err(|e| e.to_string())?.0;
                 let mut st = lock(&state);
+                // Mannequins: remember whether (and with which bytes) the profile arrived.
+                if st.entities.get(&eid).is_some_and(|e| e.ty == mannequin_type) {
+                    match entities::scan_mannequin_profile(s) {
+                        entities::ProfileScan::Found(bytes) => {
+                            if let Some(e) = st.entities.get_mut(&eid) {
+                                e.profile = Some(bytes);
+                                e.meta_updates += 1;
+                            }
+                        }
+                        entities::ProfileScan::Absent => {}
+                        entities::ProfileScan::Unknown(why) => {
+                            tr.log(&format!("<< mannequin {eid}: metadata not fully understood by the bot ({why})"));
+                        }
+                    }
+                }
                 // Only block displays are decoded (strictly); everything else is the server's own.
                 if st.entities.get(&eid).is_some_and(|e| e.ty == block_display_type) {
                     match entities::decode_block_display(s) {

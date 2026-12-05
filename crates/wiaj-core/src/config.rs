@@ -114,8 +114,13 @@ max-eye-points = 128
 
 # Pumpkin-specific player marker options.
 [preview.markers]
-# Show a scaled item-display player head alongside the name-tag text display.
+# Accepted for compatibility and ignored: player markers are real scaled mannequins whose custom
+# name is the player's name, no extra head display is drawn.
 heads = true
+# Send each viewer the real skin of a marked player (a per-viewer entity-metadata packet with the
+# player's profile for the mannequin). Turn it off to show the default skin if a client ever
+# rejects the packet.
+skins = true
 
 # Pumpkin WASM tick-budget controls (port-only).
 [performance]
@@ -385,13 +390,19 @@ impl Default for OcclusionConfig {
 /// `[preview.markers]` configuration section (port-only).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkerPreviewConfig {
-    /// Show an item-display player head alongside the name-tag text display (`heads`, default `true`).
+    /// Accepted and ignored (`heads`, default `true`): player markers are real mannequins.
     pub heads: bool,
+    /// Send each viewer the marked player's skin as a per-viewer metadata packet (`skins`,
+    /// default `true`, Plan 10 C3).
+    pub skins: bool,
 }
 
 impl Default for MarkerPreviewConfig {
     fn default() -> Self {
-        Self { heads: true }
+        Self {
+            heads: true,
+            skins: true,
+        }
     }
 }
 
@@ -912,6 +923,9 @@ fn parse_preview_markers(tbl: &Table, out: &mut MarkerPreviewConfig, warnings: &
             "heads" => {
                 out.heads = parse_bool(v, "preview.markers.heads", def.heads, warnings);
             }
+            "skins" => {
+                out.skins = parse_bool(v, "preview.markers.skins", def.skins, warnings);
+            }
             other => warnings.push(format!(
                 "Unknown config key 'preview.markers.{other}'; ignoring."
             )),
@@ -1064,6 +1078,16 @@ entity-preview = "protocol"
             w4,
             vec!["entity-preview 'protocol' is not available on Pumpkin; using the built-in backend."]
         );
+    }
+
+    #[test]
+    fn marker_skins_default_to_on_and_can_be_switched_off() {
+        assert!(Config::default().preview.markers.skins);
+        let (cfg, w) = Config::from_toml("[preview.markers]\nskins = false\n").unwrap();
+        assert!(w.is_empty());
+        assert!(!cfg.preview.markers.skins && cfg.preview.markers.heads);
+        let (cfg, _) = Config::from_toml(DEFAULT_CONFIG_TOML).unwrap();
+        assert_eq!(cfg, Config::default());
     }
 
     #[test]

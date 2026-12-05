@@ -26,7 +26,7 @@ use crate::interior::{content, palette, scanner};
 use crate::permissions::{self, perm};
 use crate::text::{self, msg};
 use crate::tick::{self, Budget, Job};
-use crate::{combine, deferred, doomed, hooks, interior, items, recipes, selftest_entities, selftest_preview, selftest_transfer, state, storage};
+use crate::{combine, deferred, doomed, hooks, interior, items, recipes, selftest_entities, selftest_mirrors, selftest_preview, selftest_transfer, state, storage};
 
 const STEP_TICK_ADVANCES: u32 = 1;
 const STEP_WAIT_ASYNC: u32 = 2;
@@ -391,6 +391,17 @@ pub fn run(server: &Server) {
     record_check(&mut ok, &mut fail, "sample_job_budget", selftest_preview::check_sample_job_budget());
     record_check(&mut ok, &mut fail, "viewer_index", selftest_preview::check_viewer_index());
     record_check(&mut ok, &mut fail, "preview_incremental", selftest_preview::check_incremental());
+    // Plan 10 checks.
+    record_check(&mut ok, &mut fail, "pane_states_resolved", selftest_mirrors::check_pane_states());
+    record_check(&mut ok, &mut fail, "interior_idle", selftest_mirrors::check_interior_idle(server));
+    record_check(&mut ok, &mut fail, "interior_incremental", selftest_mirrors::check_interior_incremental());
+    record_check(&mut ok, &mut fail, "mirrors_idle", selftest_mirrors::check_mirrors_idle(server));
+    record_check(&mut ok, &mut fail, "mirror_registry_roundtrip", selftest_mirrors::check_registry_roundtrip());
+    record_check(&mut ok, &mut fail, "orphan_cleanup_flow", selftest_mirrors::check_orphan_cleanup());
+    record_check(&mut ok, &mut fail, "mannequin_profile_golden", selftest_mirrors::check_mannequin_golden());
+    record_check(&mut ok, &mut fail, "mirror_cycle", selftest_mirrors::check_mirror_cycle(server));
+    record_check(&mut ok, &mut fail, "sleeper_flow", selftest_mirrors::check_sleeper_flow(server));
+    record_check(&mut ok, &mut fail, "interior_scan_cost", selftest_mirrors::check_scan_cost(server));
     let (recovery_op, recovery_done) = match selftest_transfer::start_pending_op_recovery(server) {
         Ok(op_id) => (Some(op_id), false),
         Err(reason) => {

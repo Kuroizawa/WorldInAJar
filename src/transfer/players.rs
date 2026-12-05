@@ -351,6 +351,8 @@ fn transfer_inside(
             },
         );
     });
+    // Plan 10 B2: the outside view is read before the player leaves the outside chunks.
+    crate::hooks::preview::entering(server, &rec);
     let interior_world = world::world_name();
     // `policy::teleport`: get_world_by_name + get_id + teleport.
     stats.host_calls = stats.host_calls.saturating_add(TELEPORT_CALLS);

@@ -1110,3 +1110,92 @@ spawn, no malformed metadata, nothing sent while the jar is static.
 Not reachable with one bot: a block changing while the same player watches from outside (every trip
 through the interior is a world change, after which the client has to be sent everything again);
 the incremental update is covered by the `preview_incremental` selftest and the diff unit tests.
+
+## Plan 10 — Interior preview (the outside world seen from inside) and entity / player mirrors
+
+What it is: inside a jar the surroundings of the jar are drawn as giant block displays beyond glass
+walls; players and mobs on one side are shown on the other side as **real scaled NPC entities**
+(`mannequin` for players, the source's own type for mobs). Two players are needed for most of it
+(a friend outside while you are inside, and the other way round). Defaults: radius 12, jar scale 32.
+
+### Manual test script (two players, A inside, B outside)
+
+1. **Terrain around the jar.** Put a jar on flat ground with a few distinct blocks around it (gold,
+   a stone wall, a tree), enter it (A). Within about a second the surroundings appear as giant
+   blocks behind glass walls: glass floor and ceiling, glass panes on three walls and the nether
+   portal on the door wall. Expected: the blocks line up with the walls (no gap, no overlap), the
+   ground you stood on is under the glass floor, and there is **no z-fighting flicker** on the floor.
+2. **Hidden blocks.** A block that is completely behind a wall of other blocks is not drawn
+   (turn `preview.interior.occlusion.enabled` off + `/jar reload`: more blocks appear; on again).
+3. **Live changes.** While B stands outside near the jar, B breaks / places a block: within about
+   a second (`preview.block-update-ticks`) A sees the change, nothing around it flickers. When
+   **nobody** is outside near the jar the outside chunks are unloaded: A keeps seeing the last
+   scene (this is expected; the log says `outside chunks ... are not loaded; keeping the last
+   scene` at `debug`).
+4. **Giant friend.** A sees B standing outside (within 12 blocks of the jar) as a giant player
+   (scale up to 16) with B's **skin**, name above the head, held item, armour. B walks: the giant
+   moves smoothly every tick; B sneaks, swims, glides, turns invisible: the giant does the same.
+   Far-away giants (more than about 10 chunks from A) are not shown.
+5. **Miniature friend.** B sees A as a tiny player (1/16) inside the glass with A's skin, name
+   tag, following A's moves. A sneaks, holds an item: visible on the miniature.
+6. **Mobs both ways.** A cow inside the jar is a tiny cow in the glass for B (a second real
+   cow entity at 1/16 size); a mob outside within 12 blocks is a giant for A. `/kill` the source:
+   the copy disappears. The copies never transfer through the portal, never get hurt, never make
+   sounds, and are not touched by other plugin features.
+7. **Carried jar.** B picks the jar up (sneak-break or break) while A is inside: A is shown the
+   **sealed room**: black walls and the portal slab, no outside blocks. B puts it down again: the
+   normal scene comes back.
+8. **Leaving.** A leaves the jar: B's miniature of A is gone at once (no stray NPC). B walks away
+   from the jar (more than `preview.exterior.viewer-distance`): nothing stays behind.
+9. **Restart.** Stop the server (and once: `kill -9` it) while A and B are watching each other.
+   After the start no mannequin or mirror mob is left anywhere near the jar (`mirrors.json` is
+   empty; the log says `N preview mirror(s) of the previous run are queued for removal` after a
+   crash and the NPCs disappear when their chunks load).
+10. **Switches.** `preview.interior.enabled = false` + `/jar reload`: no outside view (a carried
+    jar still shows the sealed room); `preview.interior.show-players = false`: no giants of
+    players; `preview.markers.skins = false`: the default skin on every mannequin;
+    `max-player-markers` / `max-entities` cap the number of copies (nearest first).
+11. **Performance feel** at radius 12 (and `outside-radius = 24`): entering a jar does not stall
+    the server (see "Cost"); `/jar selftest phases` shows `interior_sample` and `mirrors` well
+    below the 2 ms budget.
+
+### Cost (numbers measured on this server, `/jar selftest` log lines)
+
+* Nobody inside any jar and nobody near a jar: the interior and mirror phases make **zero host
+  calls** (`interior_idle`, `mirrors_idle`).
+* Initial scene, radius 12, jar 1x1x1: the sampling list has 7153 offsets (+1 floor cell); reading
+  them costs 7154 `get_block_state_id` calls, **0.8-1.6 ms in total** (117-236 ns per read, see
+  `interior_scan_cost`). The first read is done **synchronously when the player walks into the
+  portal** (`entering` hook: the outside chunks are unloaded a tick after the player left, so they
+  have to be read before), a designed exception to the 2 ms budget (excluded from the overrun
+  accounting like the snapshot final pass). Grid, occlusion tracing and block selection then run
+  in slices under the shared budget: **2-7 ticks** to the finished scene at the default 2 ms budget
+  (bot log: `7154 reads, 640 blocks, 5 ticks`), and about 4096 + 212 displays are sent
+  at `performance.packets-per-tick` (512: nearest first).
+* Static surroundings, one occupant: **0 packets per tick**; a rescan every
+  `preview.block-refresh-ticks` (100) that reads 7154 states and stops there
+  (`unchanged true`; no grid, no occlusion, no diff, no packets).
+* One walking friend mirrored (anchored query path): **7-9 counted host calls per tick** for the
+  mirror (anchor player handle, entity handle, nearby query, one id read per listed entity,
+  world handle, teleport, rotation only when it changed); measured by `/jar selftest mirror_demo`
+  (`one moving mirror cost at most N counted host calls per tick`).
+* One changed outside block: remove + metadata + spawn = 4 packets (`interior_incremental`).
+
+### Selftest lines added by this plan
+
+`pane_states_resolved`, `interior_idle`, `interior_incremental`, `mirrors_idle`,
+`mirror_registry_roundtrip`, `orphan_cleanup_flow`, `mannequin_profile_golden`, `mirror_cycle`
+(a real mob mirror is created, read back - tag, scale 1/16, no gravity, invulnerable, silent, AI
+off, copied name, mapped position, registry entry - moved and removed), `sleeper_flow`,
+`interior_scan_cost`. `/jar selftest mirror_demo` spawns a moving miniature cow next to the first
+player for the bot scenario.
+
+### What the bot covers and what it cannot
+
+`scenarios/preview_interior.scn` (36 assertions) and `scenarios/mirrors_mobs.scn` (26): see
+`docs/BOT_TESTING.md`. **Not reachable with one bot:** everything that needs a second client
+(giant / miniature players, their skins, a mob mirrored in either direction, the sealed room of
+a carried jar): while the only player is inside a jar the outside chunks are unloaded, so there
+is nothing outside to mirror or to resample. This was checked with two bots run by hand
+(`InnerBot` inside, `OuterBot` outside): the miniature (scale 1/16, profile entry, 21 position
+updates) and the giant (scale 16, moving with the friend) appeared as described above.

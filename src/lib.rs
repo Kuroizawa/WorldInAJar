@@ -25,6 +25,7 @@ mod preview;
 mod recipes;
 mod selftest;
 mod selftest_entities;
+mod selftest_mirrors;
 mod selftest_preview;
 mod selftest_transfer;
 mod state;
@@ -64,6 +65,7 @@ impl Plugin for WorldInAJar {
 
     fn on_unload(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
         tick::stop();
+        preview::mirrors::on_unload(&context.get_server());
         preview::flush_all(&context.get_server());
         storage::force_save();
         info!("WorldInAJar {} unloaded", env!("CARGO_PKG_VERSION"));
@@ -86,6 +88,8 @@ fn load_inner(context: &Context) -> Result<(), String> {
     }
     storage::load_deferred();
     storage::load_pending_ops();
+    // Plan 10 C5: mirrors of a crashed run are orphans (needs the deferred queue).
+    preview::mirrors::init();
     let server = context.get_server();
     interior::init(&server);
     // Sessions loaded from disk are held for offline players until their join is handled

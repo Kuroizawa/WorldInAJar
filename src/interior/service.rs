@@ -106,6 +106,9 @@ fn enter_inner(server: &Server, player: &Player, jar: &JarRecord) -> bool {
         );
     });
 
+    // Plan 10 B2: the outside view is read before the player leaves the outside chunks.
+    crate::hooks::preview::entering(server, jar);
+
     let interior_world = world::world_name();
     if !policy::teleport(
         server,

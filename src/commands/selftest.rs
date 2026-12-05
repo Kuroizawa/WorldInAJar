@@ -47,3 +47,25 @@ impl CommandHandler for PhasesHandler {
         Ok(1)
     }
 }
+
+/// `/jar selftest mirror_demo`: a miniature cow for the bot scenario `mirrors_mobs`.
+pub struct MirrorDemoHandler;
+
+impl CommandHandler for MirrorDemoHandler {
+    fn handle(
+        &self,
+        sender: CommandSender,
+        server: Server,
+        _args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+            text::send_sender(&sender, msg::NO_PERMISSION);
+            return Ok(1);
+        }
+        match crate::preview::mirrors::start_demo(&server) {
+            Ok(()) => tracing::info!("SELFTEST INFO mirror_demo: started"),
+            Err(why) => tracing::error!("SELFTEST FAIL mirror_demo: {why}"),
+        }
+        Ok(1)
+    }
+}

@@ -1,0 +1,110 @@
+# Plan 10 B: the outside world seen from inside a jar.
+#
+#   a jar on flat ground next to a known block pattern; enter: the outside blocks become giant
+#   block displays (scale 32 = the jar scale) centred on the cell, the six faces of the cell are
+#   glass (floor and ceiling) and glass panes (walls, the door wall is the nether portal); a block
+#   behind a wall is culled by the occlusion test; an outside block that changes while the
+#   outside chunks are loaded updates the scene in place (no full respawn).
+#
+# jar scale 32, outside radius 12, door facing south. J = the jar block = anchor + (0, 0, -2).
+# Pattern (offsets from J): gold (-2,0,0), emerald (0,0,-4), iron (2,0,2) in front of a stone wall
+# plane at x = +4 (y -2..2, z -3..3), diamond (6,0,0) hidden behind the wall.
+# Sealed scene of a carried jar: manual (docs/TESTING.md): the bot cannot carry a jar and look.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd setblock ~-2 ~ ~-2 minecraft:gold_block
+wait 3t
+cmd setblock ~ ~ ~-6 minecraft:emerald_block
+wait 3t
+cmd setblock ~2 ~ ~ minecraft:iron_block
+wait 3t
+cmd fill ~4 ~-2 ~-5 ~4 ~2 ~1 minecraft:stone
+wait 3t
+cmd setblock ~6 ~ ~-2 minecraft:diamond_block
+wait 10t
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 10t
+
+# --- in: the interior world has no outside displays until the scene is sent
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+
+# the six faces of the single cell: glass floor + ceiling, three panes, the portal on the door wall
+expect_display_block glass == 2 5s
+expect_display_block glass_pane == 3
+expect_display_block nether_portal == 1
+
+# the outside blocks: gold, emerald, iron in front of the wall, nothing of the diamond behind it
+expect_display_block gold_block == 1 5s
+expect_display_block emerald_block == 1
+expect_display_block iron_block == 1
+expect_display_block diamond_block == 0
+expect_display_block stone >= 40
+# giant blocks: edge = the jar scale
+expect_display_scale ≈ 32 tol=0.001
+# positions: min corner = cell + offset * 32. The portal slab (south wall) starts at
+# (cx - 0.005, cy - 0.005, cz + 31): gold is (-2, 0, 0) blocks from the jar origin.
+expect_display_offset nether_portal gold_block -63.995 0.005 -31 tol=0.01
+expect_display_offset gold_block emerald_block 64 0 -128 tol=0.01
+expect_display_offset emerald_block iron_block 64 0 192 tol=0.01
+
+# --- an unchanged scene costs nothing (the scene is streamed nearest first: let it finish)
+wait 2s
+mark still_a
+wait 3s
+mark still_b
+expect_entity_spawns_between still_a still_b block_display == 0
+
+# --- nobody is outside: the outside chunks are unloaded, so the periodic rescan (every
+# preview.block-refresh-ticks = 100 ticks) keeps the last scene instead of reading air
+expect_log "are not loaded" 10s
+expect_display_block gold_block == 1
+expect_display_block iron_block == 1
+
+# --- out and in again with nothing changed: the rescan reads the same states and stops there
+# (no occlusion, no diff, no packets); the scene is shown again, once
+cmd jar exit
+expect_world_change
+wait 15t
+mark again_a
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+expect_log "unchanged true" 5s
+expect_display_block gold_block == 1 5s
+expect_display_block iron_block == 1
+expect_display_block glass_pane == 3
+wait 2s
+mark again_b
+expect_entity_spawns_between again_a again_b block_display >= 100
+
+# --- out, change a block outside, in again: the kept scene is corrected by a diff
+cmd jar exit
+expect_world_change
+wait 15t
+cmd setblock ~2 ~ ~ minecraft:redstone_block
+wait 5t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+expect_log "unchanged false" 5s
+expect_display_block redstone_block == 1 5s
+expect_display_block iron_block == 0
+expect_display_block gold_block == 1
+expect_display_block emerald_block == 1
+expect_display_block glass_pane == 3
+expect_display_block nether_portal == 1

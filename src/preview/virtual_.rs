@@ -15,7 +15,7 @@ use pumpkin_plugin_api::java_packets::{CRemoveEntities, CSetEntityMetadata, CSpa
 use pumpkin_plugin_api::player::JavaPlayer;
 use pumpkin_plugin_api::uuid::Uuid;
 use tracing::debug;
-use wiaj_core::ids::PlayerId;
+use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::preview::Out;
 use wiaj_core::preview::wire::{
     self, BlockDisplaySpec, block_display_metadata, block_display_spawn, block_state_metadata,
@@ -27,6 +27,16 @@ use crate::tick::{self, Budget};
 
 /// Units one viewer may use per round-robin turn of the send phase (16 spawns).
 const SEND_QUANTUM: u32 = 32;
+
+/// Which scene of a jar a virtual entity belongs to (a player can be an exterior viewer of one
+/// jar and an interior viewer of another at the same time: a jar inside a jar).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SceneId {
+    /// The miniature of the jar's interior (plan 09).
+    Exterior(JarId),
+    /// The outside world seen from inside the jar (plan 10).
+    Interior(JarId),
+}
 
 /// What a virtual entity is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -145,7 +155,10 @@ pub fn tick_send(server: &Server, _budget: &mut Budget) {
 /// `on_unload`: removes every scene and delivers the removes at once, so viewers are not left
 /// with orphaned displays.
 pub fn flush_all(server: &Server) {
-    state::with_preview(super::exterior::drop_all_scenes);
+    state::with_preview(|p| {
+        super::exterior::drop_all_scenes(p);
+        super::interior::drop_all(p);
+    });
     send_pass(server, u32::MAX);
 }
 

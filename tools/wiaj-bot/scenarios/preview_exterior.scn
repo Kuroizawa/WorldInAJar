@@ -44,7 +44,8 @@ expect_display_pos nether_portal $outside:-0.5,0,-2.199
 use_on ~0 ~ ~-2 south
 expect_world_change
 wait 15t
-expect_entities block_display == 0 1s
+# inside, the miniature is not drawn (plan 10 draws the outside world there, at scale 32)
+expect_display_scale ≈ 0.03025 tol=0.0002 count=0
 cmd setblock ~-4 ~ ~ minecraft:gold_block
 wait 5t
 cmd setblock ~-2 ~ ~ minecraft:emerald_block

@@ -26,7 +26,7 @@ use wiaj_core::record::JarRecord;
 use wiaj_core::snapshot::Snapshot;
 
 use crate::interior::{content, palette};
-use crate::preview::virtual_::{EntityData, EntityKind, note_host_calls};
+use crate::preview::virtual_::{EntityData, EntityKind, SceneId, note_host_calls};
 use crate::state::{self, PlayerSnapshot, PreviewState};
 use crate::tick::{self, Budget};
 
@@ -154,7 +154,7 @@ pub fn drop_scene(p: &mut PreviewState, jar: JarId) {
         return;
     };
     for v in &scene.viewers {
-        p.layer.hide_scene(*v, jar);
+        p.layer.hide_scene(*v, SceneId::Exterior(jar));
     }
     for id in scene.blocks.values().copied().chain(scene.portal) {
         p.layer.retire(id);
@@ -208,7 +208,7 @@ pub fn apply_samples(p: &mut PreviewState, jar: JarId, new: Vec<Sample>) {
     }
     if !removed.is_empty() {
         for v in &viewers {
-            layer.hide(*v, jar, &removed);
+            layer.hide(*v, SceneId::Exterior(jar), &removed);
         }
         for id in removed {
             layer.retire(id);
@@ -224,7 +224,7 @@ pub fn apply_samples(p: &mut PreviewState, jar: JarId, new: Vec<Sample>) {
             data.state = s.state;
         }
         for v in &viewers {
-            layer.meta(*v, jar, id, 0);
+            layer.meta(*v, SceneId::Exterior(jar), id, 0);
         }
     }
 
@@ -262,7 +262,7 @@ pub fn apply_samples(p: &mut PreviewState, jar: JarId, new: Vec<Sample>) {
                 })
                 .collect();
             order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            layer.show(*v, &scene.world, jar, order.into_iter().map(|(_, id)| (id, 0u8)));
+            layer.show(*v, &scene.world, SceneId::Exterior(jar), order.into_iter().map(|(_, id)| (id, 0u8)));
         }
     }
     scene.samples = new;
@@ -300,7 +300,7 @@ pub fn enter_viewer(p: &mut PreviewState, jar: JarId, viewer: PlayerId, pos: [f6
     }
     order.extend(list.into_iter().map(|(_, id)| (id, 0)));
     let world = scene.world.clone();
-    layer.show(viewer, &world, jar, order);
+    layer.show(viewer, &world, SceneId::Exterior(jar), order);
 }
 
 /// Removes `player` from every scene (no packets): the client forgot its virtual entities.
@@ -532,7 +532,7 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64, radius
                     scene.viewer_pos.remove(&v);
                 }
                 if same_world {
-                    p.layer.hide_scene(v, *jid);
+                    p.layer.hide_scene(v, SceneId::Exterior(*jid));
                 } else {
                     // The client forgot the entities (world change, relog): no removes.
                     p.layer.forget(v);
@@ -566,7 +566,7 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64, radius
                 } else {
                     scene.inset.remove(&pid);
                 }
-                layer.meta(pid, jid, portal, u8::from(now_inset));
+                layer.meta(pid, SceneId::Exterior(jid), portal, u8::from(now_inset));
             }
         }
 

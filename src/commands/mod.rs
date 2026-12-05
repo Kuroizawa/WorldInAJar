@@ -81,7 +81,8 @@ pub fn register_all(context: &Context) -> Result<(), String> {
     .then(
         CommandNode::literal("selftest")
             .execute(selftest::SelftestHandler)
-            .then(CommandNode::literal("phases").execute(selftest::PhasesHandler)),
+            .then(CommandNode::literal("phases").execute(selftest::PhasesHandler))
+            .then(CommandNode::literal("mirror_demo").execute(selftest::MirrorDemoHandler)),
     )
     .then(
         CommandNode::argument("unknown", &ArgumentType::String(StringType::Greedy))

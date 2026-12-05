@@ -1,0 +1,88 @@
+# Plan 10 C: mirrors are real scaled NPC entities that exist only while their direction has a
+# viewer.
+#
+#   * a cow pushed through the portal and a bot that goes in and out: no mirror entity of anything
+#     is left behind in either world (the bot is the only player, so no direction has a viewer
+#     while the interior is loaded: mirrors can only appear for the moment the interior chunks are
+#     still loaded after the bot left, and must be gone again afterwards);
+#   * `jar selftest mirror_demo` creates a miniature cow next to the bot through the real code:
+#     the server sends a real cow entity whose `minecraft:scale` attribute is clamp(1/32) = 1/16,
+#     it moves every tick (position updates the bot receives), and it is removed again by the same
+#     code that removes the mirrors of a direction without viewers;
+#   * picking the jar up and relogging leave no mirror behind.
+#
+# What needs two clients (a friend inside / outside seen as a scaled mannequin with its skin, a
+# giant mirror of an outside mob) is in docs/TESTING.md ("Plan 10"): with a single player the
+# outside chunks are unloaded while he is inside, so there is nothing to mirror (see
+# docs/BOT_TESTING.md).
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 10t
+
+# --- the demo mirror: a real cow, scale 1/16, moving, then gone
+mark demo_a
+console jar selftest mirror_demo
+expect_log "mirror_demo: started" 5s
+expect_scale_seen cow 0.0625 tol=0.0001 5s
+expect_entities cow == 1 within 3 of $outside:2,0,0 5s
+expect_entity_scale cow 0.0625 tol=0.0001 count=1
+expect_entity_moves cow >= 10 5s
+expect_log "one moving mirror cost at most" 10s
+expect_entities cow == 0 5s
+mark demo_b
+expect_entity_spawns_between demo_a demo_b cow == 1
+
+# --- a cow goes through the portal (plan 08); inside the interior it is a plain cow: no mirror
+# of it appears anywhere
+cmd summon cow ~0.5 ~ ~-0.9 {NoAI:1b,CustomName:'"Bessie"',CustomNameVisible:1b}
+wait 5t
+cmd execute as @e[type=cow,limit=1] at @s run tp @s ~ ~ ~-0.05
+wait 3t
+cmd execute as @e[type=cow,limit=1] at @s run tp @s ~ ~ ~-0.05
+wait 3t
+cmd execute as @e[type=cow,limit=1] at @s run tp @s ~ ~ ~-0.05
+expect_log "went through a portal" 5s
+wait 5t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 20t
+expect_entities mannequin == 0
+# (the cow is spawned from the persisted queue once the interior chunks are loaded)
+expect_entities cow <= 1 8s
+
+# --- out again: whatever mirror may have appeared during the unload window is gone, and no
+# mannequin (nobody is mirrored: the bot itself has no viewer)
+cmd jar exit
+expect_world_change
+wait 3s
+expect_entities mannequin == 0
+expect_entities cow == 0 6s
+
+# --- pick the jar up: still nothing
+break ~0 ~ ~-2 south 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_inv "World in a Jar"
+wait 2s
+expect_entities cow == 0
+expect_entities mannequin == 0
+
+# --- relog: no duplicates
+reconnect 1s
+wait 3s
+expect_entities cow == 0
+expect_entities mannequin == 0

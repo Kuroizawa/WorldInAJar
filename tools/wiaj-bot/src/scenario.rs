@@ -877,6 +877,140 @@ impl Ctx {
                     )),
                 })
             }
+            "expect_entity_scale" => {
+                // expect_entity_scale <type> <v> [tol=0.001] [count=<n>] [within <radius> of <pos>] [timeout]:
+                // live entities of <type> whose `minecraft:scale` attribute (Update Attributes the
+                // server sent) is <v>: exactly n of them with count=, else at least one.
+                let usage = "expect_entity_scale <type> <v> [tol=0.001] [count=<n>] [within <radius> of <pos>] [timeout]";
+                let ty_name = a.first().ok_or(usage)?.clone();
+                let ty = entities::type_id(&ty_name).ok_or(format!("unknown entity type '{ty_name}'"))?;
+                let v: f64 = a.get(1).ok_or(usage)?.parse().map_err(|_| "bad scale")?;
+                let mut i = 2;
+                let mut tol = 0.001f64;
+                let mut want: Option<usize> = None;
+                while let Some(t) = a.get(i) {
+                    if let Some(x) = t.strip_prefix("tol=") {
+                        tol = x.parse().map_err(|_| "bad tol")?;
+                    } else if let Some(x) = t.strip_prefix("count=") {
+                        want = Some(x.parse().map_err(|_| "bad count")?);
+                    } else {
+                        break;
+                    }
+                    i += 1;
+                }
+                let mut area: Option<(f64, Vector3<f64>)> = None;
+                if a.get(i).map(String::as_str) == Some("within") {
+                    let r: f64 = a.get(i + 1).ok_or(usage)?.parse().map_err(|_| "bad radius")?;
+                    if a.get(i + 2).map(String::as_str) != Some("of") {
+                        return Err(usage.into());
+                    }
+                    let (p, used) = self.pos_arg(&a, i + 3)?;
+                    area = Some((r, p));
+                    i += 3 + used;
+                }
+                let t = Self::timeout_arg(&a, i, 5.0)?;
+                let count_of = |s: &State| live_entities(s, ty, area).iter().filter(|e| e.scale_attr.is_some_and(|x| (x - v).abs() <= tol)).count();
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        let n = count_of(&s);
+                        (want.map_or(n >= 1, |w| n == w) && health(&s).is_none()).then_some(n)
+                    })
+                    .await;
+                let s = lock(&self.bot.state);
+                Ok(match (found, health(&s)) {
+                    (Some(n), _) => Outcome::Pass(format!("{n} {ty_name} with scale {v}")),
+                    (None, Some(problem)) => Outcome::Fail(problem),
+                    (None, None) => {
+                        let all: Vec<String> = live_entities(&s, ty, area).iter().take(6).map(|e| format!("#{}:{:?}@{:.1},{:.1},{:.1}", e.id, e.scale_attr, e.pos.x, e.pos.y, e.pos.z)).collect();
+                        Outcome::Fail(format!(
+                            "{} {ty_name} with scale {v} (tol {tol}), wanted {}; live: {}",
+                            count_of(&s),
+                            want.map_or("at least 1".into(), |w| w.to_string()),
+                            all.join(" ")
+                        ))
+                    }
+                })
+            }
+            "expect_scale_seen" => {
+                // expect_scale_seen <type> <v> [tol=0.001] [timeout]: the server has sent a
+                // `minecraft:scale` attribute of <v> for some entity of <type> (even one that was
+                // removed again since).
+                let usage = "expect_scale_seen <type> <v> [tol=0.001] [timeout]";
+                let ty_name = a.first().ok_or(usage)?.clone();
+                let ty = entities::type_id(&ty_name).ok_or(format!("unknown entity type '{ty_name}'"))?;
+                let v: f64 = a.get(1).ok_or(usage)?.parse().map_err(|_| "bad scale")?;
+                let mut i = 2;
+                let mut tol = 0.001f64;
+                if let Some(x) = a.get(i).and_then(|t| t.strip_prefix("tol=")) {
+                    tol = x.parse().map_err(|_| "bad tol")?;
+                    i += 1;
+                }
+                let t = Self::timeout_arg(&a, i, 5.0)?;
+                let seen = |s: &State| -> Vec<i32> {
+                    s.scale_log
+                        .iter()
+                        .filter(|(id, x)| (x - v).abs() <= tol && s.spawn_log.iter().any(|(sid, sty)| sid == id && *sty == ty))
+                        .map(|(id, _)| *id)
+                        .collect()
+                };
+                let found = self.poll(t, |c| {
+                    let s = lock(&c.bot.state);
+                    let n = seen(&s);
+                    (!n.is_empty()).then_some(n.len())
+                }).await;
+                let s = lock(&self.bot.state);
+                Ok(match found {
+                    Some(n) => Outcome::Pass(format!("scale {v} sent for {n} {ty_name}(s)")),
+                    None => Outcome::Fail(format!("no scale {v} (tol {tol}) was sent for a {ty_name}; scales seen: {:?}", s.scale_log)),
+                })
+            }
+            "expect_entity_moves" => {
+                // expect_entity_moves <type> <cmp> <n> [timeout]: the live entity of <type> with the
+                // most position updates after its spawn has `n` (compared) of them.
+                let usage = "expect_entity_moves <type> <cmp> <n> [timeout]";
+                let ty_name = a.first().ok_or(usage)?.clone();
+                let ty = entities::type_id(&ty_name).ok_or(format!("unknown entity type '{ty_name}'"))?;
+                let cmp = Cmp::parse(a.get(1).ok_or(usage)?)?;
+                let n: u32 = a.get(2).ok_or(usage)?.parse().map_err(|_| "bad count")?;
+                let t = Self::timeout_arg(&a, 3, 5.0)?;
+                let most = |s: &State| live_entities(s, ty, None).iter().map(|e| e.moves).max().unwrap_or(0);
+                let found = self.poll(t, |c| {
+                    let m = most(&lock(&c.bot.state));
+                    cmp.holds(m as usize, n as usize).then_some(m)
+                }).await;
+                Ok(match found {
+                    Some(m) => Outcome::Pass(format!("{m} position update(s) of a {ty_name}")),
+                    None => Outcome::Fail(format!("{} position update(s) of the most moving {ty_name}, wanted {} {n}", most(&lock(&self.bot.state)), cmp.name())),
+                })
+            }
+            "expect_entity_profile" => {
+                // expect_entity_profile <type> [count=<n>] [timeout]: mannequins whose last metadata
+                // packet carried a resolvable profile (index 17, serializer 41).
+                let usage = "expect_entity_profile <type> [count=<n>] [timeout]";
+                let ty_name = a.first().ok_or(usage)?.clone();
+                let ty = entities::type_id(&ty_name).ok_or(format!("unknown entity type '{ty_name}'"))?;
+                let mut i = 1;
+                let mut want: Option<usize> = None;
+                if let Some(x) = a.get(i).and_then(|t| t.strip_prefix("count=")) {
+                    want = Some(x.parse().map_err(|_| "bad count")?);
+                    i += 1;
+                }
+                let t = Self::timeout_arg(&a, i, 5.0)?;
+                let count_of = |s: &State| live_entities(s, ty, None).iter().filter(|e| e.profile.is_some()).count();
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        let n = count_of(&s);
+                        want.map_or(n >= 1, |w| n == w).then_some(n)
+                    })
+                    .await;
+                let s = lock(&self.bot.state);
+                Ok(match found {
+                    Some(n) => Outcome::Pass(format!("{n} {ty_name} with a profile")),
+                    None => Outcome::Fail(format!("{} {ty_name} with a profile, wanted {}", count_of(&s), want.map_or("at least 1".into(), |w| w.to_string()))),
+                })
+            }
             "expect_entity_spawns_between" => {
                 // expect_entity_spawns_between <label_a> <label_b> <type> <cmp> <n>
                 let usage = "expect_entity_spawns_between <label_a> <label_b> <type> <cmp> <n>";

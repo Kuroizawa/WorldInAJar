@@ -64,6 +64,7 @@ The upstream tool is a test runner, not a reusable client: it starts an **in-pro
 | Use item on block face (aims at the face first), use item, break block (survival dig), drop (Q / Ctrl-Q), swap hands, click container slots, respawn | no | yes |
 | Own position, world changes, health, deaths, inventory (with item name, lore, custom data), item entities (spawn, movement, removal), pickups, block updates | no | yes |
 | Every entity the server spawns for it, by type (spawn / remove log, duplicate-spawn detection), and the **strict** decoding of `block_display` metadata (index, serializer id, value: block state, translation, scale, ...) | no | yes (plan 09) |
+| Every non-display entity the server spawns, removes, moves (relative moves, position syncs) and its `minecraft:scale` attribute (Update Attributes); the profile entry (index 17, serializer 41) of a mannequin's metadata | no | yes (plan 10) |
 | Disconnect / reconnect as the same player (offline UUID) | no | yes |
 
 Nothing of `pumpkin-headless-client-bot` itself is used; wiaj-bot reuses its approach and the
@@ -132,6 +133,10 @@ Assertions (all poll until they hold or the timeout, default in brackets, runs o
 | `expect_display_block <block> <cmp> <n> [timeout]` | the number of block displays whose decoded block state is `<block>` (`stone`, `minecraft:gold_block`) |
 | `expect_display_pos <block> <pos> [tol=0.002]` | the single display of `<block>` has its box minimum corner (spawn position + decoded translation) at `<pos>` |
 | `expect_display_offset <blockA> <blockB> <dx> <dy> <dz> [tol=0.001]` | the minimum corner of the single display of B minus that of A |
+| `expect_entity_scale <type> <v> [tol=0.001] [count=<n>] [within <radius> of <pos>] [timeout]` | live entities of `<type>` whose `minecraft:scale` attribute (Update Attributes) is `<v>`: exactly n with `count=`, else at least one |
+| `expect_scale_seen <type> <v> [tol=0.001] [timeout]` | the server has sent scale `<v>` for some entity of `<type>` (also one that was removed again) |
+| `expect_entity_moves <type> <cmp> <n> [timeout]` | the live entity of `<type>` with the most position updates after its spawn has `n` of them |
+| `expect_entity_profile <type> [count=<n>] [timeout]` | mannequins whose metadata carried a resolvable profile (the server's own default profile counts: the bot cannot tell it from the plugin's skin packet) |
 
 Example (from `tools/wiaj-bot/scenarios/jar_lifecycle.scn`):
 
@@ -179,7 +184,29 @@ get a jar id (`cmd jar admin info` then `capture_chat jar_id "Id: "`).
 | `jar_lifecycle` | create, place, right-click enter, `/jar admin info`, `/jar exit`, break, item drop + pickup with lore, inventory clicks, Q-drop and pickup |
 | `jar_portal` | per-phase tick timings (`jar selftest phases`), non-portal face ignored, walk-through enter and exit, right-click enter and inner-wall exit, teleport guard (`/tp` inside the interior world, `execute in … tp` out of it), death inside a jar → respawn inside, relog inside a jar, portal side remove / pick up / install on another face |
 | `jar_combine` | two jars, sneak-attach on a face, enter the 2x1x1 jar, break → one combined item, re-place, sneak-break the part without the portal → detached jar item |
+| `preview_interior` | the outside world seen from inside (plan 10): glass floor/ceiling, three panes and the portal, giant blocks (scale 32) at the exact offsets from the cell, a block behind a wall is culled, an unchanged scene sends nothing, the periodic rescan keeps the last scene while the outside chunks are unloaded, re-entering with nothing changed stops after the reads (`unchanged true`), re-entering after an outside block changed corrects the scene by a diff |
+| `mirrors_mobs` | mirrors (plan 10): `jar selftest mirror_demo` spawns a real cow whose scale attribute is 1/16, which moves 10+ times and is removed again; a cow through the portal, going in and out, picking the jar up and relogging leave no mirror entity behind |
 | `preview_exterior` | the exterior miniature (plan 09): blank jar = portal face only; build inside (gold, emerald, glass, barrier, a 3x3x3 stone cube with an enclosed centre) → exit → exactly the visible blocks as scaled block displays with decoded block state, scale and translation; one spawn per display; static jar = no packets; portal face flips with metadata only; walk away → removed, back → shown once; break one block → 28; pick up → removed; re-place; relog → shown again without duplicates |
+
+### Plan 10: what one bot can and cannot see
+
+* **The outside chunks are unloaded as soon as the only player is inside a jar** ("That position is
+  not loaded" for `execute in minecraft:overworld run setblock`): the interior view is therefore
+  read **before** the player leaves (`hooks::preview::entering`), and `preview_interior` checks the
+  periodic rescan's "keeping the last scene" and changes made **while the bot stands outside**
+  (leave, change a block, enter again). A block changing while the bot watches from inside, and
+  every mirror of a real player or mob (the miniature of an occupant needs an outside viewer, the
+  giant of an outside player or mob needs a player outside), need two clients.
+* Two bots **can** be run by hand against one server (two `wiaj-bot` processes with different
+  `--name` and scenarios that wait for each other; `scripts/bot-test.sh` starts only one). That
+  was done for plan 10 with `InnerBot` (inside) and `OuterBot` (outside): the outside bot saw one
+  mannequin of scale 0.0625 with a profile entry inside the glass and 21 position updates; the
+  inside bot saw one mannequin of scale 16 that followed the other bot. The harness extensions
+  (position updates of every entity, scale attribute, profile scan, the steps above) are what
+  made that possible.
+* A giant (scale up to 16, positions multiplied by the jar scale) is only sent to a client within
+  `min(client tracking range, client view distance)` of it: the bot reports view distance 4
+  (64 blocks), so it loses a giant that stands more than 64 blocks away; real clients have more.
 
 ## Timing guidance
 

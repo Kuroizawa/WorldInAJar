@@ -392,6 +392,18 @@ fn apply_entry(
             fallback: _,
         } => apply_insert_item(world, *pos, item),
         Action::DropItem { pos, item } => apply_drop_item(server, world_name, *pos, item),
+        Action::RemoveEntity { pos, uuid } => {
+            // Plan 10 C5: the orphan of a previous run. The chunk is loaded, so the entity is
+            // there; it is looked for a few times (the chunk's entities may arrive a tick later)
+            // and the action is dropped when it is not found (already gone).
+            if crate::preview::mirrors::remove_entity_near(server, world_name, *pos, uuid) {
+                ApplyOutcome::Applied
+            } else if entry.attempts < 3 {
+                ApplyOutcome::Retry
+            } else {
+                ApplyOutcome::Drop(format!("mirror {uuid} near {pos:?} was not found (already gone)"))
+            }
+        }
     }
 }
 

@@ -7,7 +7,7 @@
 //!
 //! `repo` -> `sessions` -> `interior` -> `snapshots` -> `scanner` -> `deferred` -> `palette` -> `storage` -> `tick`
 //! -> `combine` (the combine table is only ever locked on its own)
-//! -> `preview` (Plan 09; only ever locked on its own: closures never lock another state)
+//! -> `preview` / `mirrors` (Plan 09 / 10; each only ever locked on its own: closures never lock another state)
 //! -> `transfer` / `entity_transfer` / `carrier` / `isolation` (Plan 07/08; each is only ever locked on its own)
 //!
 //! `config` is independent and must only be locked long enough to clone or swap the `Arc<Config>`.
@@ -42,7 +42,7 @@ use wiaj_core::item_track::{Pending, Table};
 use wiaj_core::transfer::Cooldowns;
 
 use crate::combine::PendingOp;
-use crate::preview::{EntityData, Scene};
+use crate::preview::{EntityData, InteriorPreview, MirrorState, SceneId, Scene};
 use crate::tick::ScheduledJob;
 
 /// Snapshot of an online player's world and pose, refreshed at most once per server tick.
@@ -406,7 +406,7 @@ pub struct IsolationState {
 #[derive(Debug, Default)]
 pub struct PreviewState {
     /// Virtual entities, per-viewer shown state and the packet outbox.
-    pub layer: Layer<PlayerId, JarId, EntityData>,
+    pub layer: Layer<PlayerId, SceneId, EntityData>,
     /// One scene per placed jar that currently has an exterior viewer.
     pub scenes: HashMap<JarId, Scene>,
     /// Players that are candidate viewers: `player -> first tick seen` (a viewer is shown the
@@ -426,6 +426,8 @@ pub struct PreviewState {
     pub packets_sent: u64,
     /// Packets sent by the most recent send pass.
     pub last_send_packets: u32,
+    /// Interior scenes (the outside world seen from inside, plan 10).
+    pub interior: InteriorPreview,
 }
 
 impl PreviewState {
@@ -433,6 +435,7 @@ impl PreviewState {
     #[must_use]
     pub fn is_idle(&self) -> bool {
         self.scenes.is_empty()
+            && self.interior.is_idle()
             && self.layer.is_idle()
             && self.candidates.is_empty()
             && self.quiet_until.is_empty()
@@ -461,6 +464,7 @@ struct State {
     carrier: Mutex<CarrierState>,
     isolation: Mutex<IsolationState>,
     preview: Mutex<PreviewState>,
+    mirrors: Mutex<MirrorState>,
     current_tick: AtomicU64,
 }
 
@@ -490,6 +494,7 @@ pub fn init(data_folder: String) -> Result<(), String> {
         carrier: Mutex::new(CarrierState::default()),
         isolation: Mutex::new(IsolationState::default()),
         preview: Mutex::new(PreviewState::default()),
+        mirrors: Mutex::new(MirrorState::default()),
         current_tick: AtomicU64::new(0),
     };
     STATE
@@ -705,6 +710,15 @@ pub fn with_isolation<R>(f: impl FnOnce(&mut IsolationState) -> R) -> Option<R> 
 pub fn with_preview<R>(f: impl FnOnce(&mut PreviewState) -> R) -> Option<R> {
     let s = STATE.get()?;
     let mut guard = s.preview.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`MirrorState`] (Plan 10).
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function or lock another state.
+pub fn with_mirrors<R>(f: impl FnOnce(&mut MirrorState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.mirrors.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(&mut guard))
 }
 

@@ -31,6 +31,13 @@ pub struct TrackedEntity {
     pub view_range: Option<f32>,
     /// Number of metadata packets applied.
     pub meta_updates: u32,
+    /// `minecraft:scale` attribute base value the server sent for this entity (Update Attributes).
+    pub scale_attr: Option<f64>,
+    /// Mannequin: the last metadata packet carried the resolvable profile (index 17, serializer
+    /// 41); its raw value bytes.
+    pub profile: Option<Vec<u8>>,
+    /// Number of position updates (relative moves, position syncs) applied after the spawn.
+    pub moves: u32,
 }
 
 impl TrackedEntity {
@@ -46,6 +53,9 @@ impl TrackedEntity {
             no_gravity: None,
             view_range: None,
             meta_updates: 0,
+            scale_attr: None,
+            profile: None,
+            moves: 0,
         }
     }
 
@@ -117,6 +127,85 @@ impl Reader<'_> {
             *slot = self.u8()?;
         }
         Ok(f32::from_be_bytes(a))
+    }
+
+    fn take(&mut self, n: usize) -> Result<(), String> {
+        if self.b.len() < n {
+            return Err("truncated metadata".into());
+        }
+        self.b = self.b.get(n..).unwrap_or_default();
+        Ok(())
+    }
+
+    fn be_u16(&mut self) -> Result<usize, String> {
+        let hi = self.u8()?;
+        let lo = self.u8()?;
+        Ok(usize::from(u16::from_be_bytes([hi, lo])))
+    }
+
+    fn be_i32(&mut self) -> Result<i32, String> {
+        let mut a = [0u8; 4];
+        for slot in &mut a {
+            *slot = self.u8()?;
+        }
+        Ok(i32::from_be_bytes(a))
+    }
+
+    /// Skips the payload of one NBT tag of type `ty` (network NBT: names of compound children
+    /// are present, the root has none).
+    fn skip_nbt(&mut self, ty: u8, depth: u32) -> Result<(), String> {
+        if depth > 32 {
+            return Err("NBT nested too deep".into());
+        }
+        match ty {
+            0 => {}
+            1 => self.take(1)?,
+            2 => self.take(2)?,
+            3 | 5 => self.take(4)?,
+            4 | 6 => self.take(8)?,
+            7 => {
+                let n = usize::try_from(self.be_i32()?).map_err(|_| "negative array")?;
+                self.take(n)?;
+            }
+            8 => {
+                let n = self.be_u16()?;
+                self.take(n)?;
+            }
+            9 => {
+                let t = self.u8()?;
+                let n = self.be_i32()?;
+                for _ in 0..n.max(0) {
+                    self.skip_nbt(t, depth + 1)?;
+                }
+            }
+            10 => loop {
+                let t = self.u8()?;
+                if t == 0 {
+                    break;
+                }
+                let n = self.be_u16()?;
+                self.take(n)?;
+                self.skip_nbt(t, depth + 1)?;
+            },
+            11 => {
+                let n = usize::try_from(self.be_i32()?).map_err(|_| "negative array")?;
+                self.take(n.saturating_mul(4))?;
+            }
+            12 => {
+                let n = usize::try_from(self.be_i32()?).map_err(|_| "negative array")?;
+                self.take(n.saturating_mul(8))?;
+            }
+            other => return Err(format!("NBT tag type {other}")),
+        }
+        Ok(())
+    }
+
+    fn string(&mut self) -> Result<(), String> {
+        let n = usize::try_from(self.varint()?).map_err(|_| "negative string length".to_string())?;
+        for _ in 0..n {
+            self.u8()?;
+        }
+        Ok(())
     }
 }
 
@@ -203,6 +292,117 @@ pub fn decode_block_display(bytes: &[u8]) -> Result<BTreeMap<u8, Value>, String>
     }
 }
 
+/// Result of scanning the metadata of a mannequin for its profile entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProfileScan {
+    /// The packet has a profile entry (index 17, serializer 41); its value bytes.
+    Found(Vec<u8>),
+    /// A well-formed packet without a profile entry.
+    Absent,
+    /// The walk met a serializer it does not know before it could tell.
+    Unknown(String),
+}
+
+/// Walks the metadata of a **mannequin** (the serializer ids of its tracked data: byte, int,
+/// optional component, boolean, pose, particles, optional block position, humanoid arm, profile)
+/// and returns the raw bytes of the profile entry (index 17). The profile's end is found by
+/// parsing its layout (`ProfileImpl::serialize`: partial profile with optional name / UUID, the
+/// properties and four optional patch fields), so a wrong byte shows up as an error here.
+pub fn scan_mannequin_profile(bytes: &[u8]) -> ProfileScan {
+    use pumpkin_data::tracked_data::mannequin as m;
+    let mut r = Reader { b: bytes };
+    let profile_index = m::DATA_PROFILE.id.0;
+    loop {
+        let Ok(index) = r.u8() else {
+            return ProfileScan::Unknown("missing 0xFF terminator".into());
+        };
+        if index == 0xFF {
+            return ProfileScan::Absent;
+        }
+        let Ok(ty) = r.varint() else {
+            return ProfileScan::Unknown("bad serializer id".into());
+        };
+        let before = r.b;
+        let res: Result<(), String> = (|| {
+            match ty {
+                0 | 8 => {
+                    r.u8()?;
+                }
+                1 | 12 | 14 | 20 | 42 => {
+                    r.varint()?;
+                }
+                3 => {
+                    r.f32()?;
+                }
+                5 | 6 => {
+                    if ty == 5 || r.u8()? == 1 {
+                        let t = r.u8()?;
+                        r.skip_nbt(t, 0)?;
+                    }
+                }
+                17 => {
+                    if r.varint()? != 0 {
+                        return Err("effect particles present".into());
+                    }
+                }
+                11 => {
+                    if r.u8()? == 1 {
+                        for _ in 0..8 {
+                            r.u8()?;
+                        }
+                    }
+                }
+                41 => {
+                    // partial profile: false, opt name, opt uuid, properties, 4 optional patches
+                    let full = r.u8()?;
+                    if full == 1 {
+                        for _ in 0..16 {
+                            r.u8()?;
+                        }
+                        r.string()?;
+                    } else {
+                        if r.u8()? == 1 {
+                            r.string()?;
+                        }
+                        if r.u8()? == 1 {
+                            for _ in 0..16 {
+                                r.u8()?;
+                            }
+                        }
+                    }
+                    for _ in 0..r.varint()? {
+                        r.string()?;
+                        r.string()?;
+                        if r.u8()? == 1 {
+                            r.string()?;
+                        }
+                    }
+                    for _ in 0..3 {
+                        if r.u8()? == 1 {
+                            r.string()?;
+                        }
+                    }
+                    if r.u8()? == 1 {
+                        r.varint()?;
+                    }
+                }
+                other => return Err(format!("serializer {other}")),
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            return ProfileScan::Unknown(format!("index {index}: {e}"));
+        }
+        if index == profile_index {
+            if ty != 41 {
+                return ProfileScan::Unknown(format!("index {index} has serializer {ty}"));
+            }
+            let used = before.len().saturating_sub(r.b.len());
+            return ProfileScan::Found(before.get(..used).unwrap_or_default().to_vec());
+        }
+    }
+}
+
 /// Applies decoded metadata to a tracked block display.
 pub fn apply(entity: &mut TrackedEntity, meta: &BTreeMap<u8, Value>) {
     for (index, value) in meta {
@@ -235,6 +435,28 @@ mod tests {
         assert_eq!(m.get(&12), Some(&Value::Vec3([0.5, 0.5, 0.5])));
         assert_eq!(m.get(&17), Some(&Value::Float(128.0)));
         assert_eq!(m.get(&23), Some(&Value::BlockState(1)));
+    }
+
+    #[test]
+    fn finds_the_profile_entry_of_the_plugins_skin_packet() {
+        let mut bytes: Vec<u8> = vec![0x11, 0x29, 0x00, 0x01, 0x05];
+        bytes.extend_from_slice(b"Notch");
+        bytes.push(0x01);
+        bytes.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3]);
+        bytes.extend_from_slice(&[0x01, 0x08]);
+        bytes.extend_from_slice(b"textures");
+        bytes.push(0x14);
+        bytes.extend_from_slice(b"eyJ0ZXh0dXJlcyI6e319");
+        bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x06, 0x00, 0xFF]);
+        match scan_mannequin_profile(&bytes) {
+            ProfileScan::Found(v) => assert_eq!(v.len(), 61), // 1 + 7 + 17 + 1 + 9 + 21 + 1 + 4
+            other => panic!("{other:?}"),
+        }
+        // the server's own default mannequin metadata (empty profile) is found too
+        let empty = [0x11, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF];
+        assert!(matches!(scan_mannequin_profile(&empty), ProfileScan::Found(_)));
+        assert_eq!(scan_mannequin_profile(&[0x00, 0x00, 0x00, 0xFF]), ProfileScan::Absent);
+        assert!(matches!(scan_mannequin_profile(&[0x11, 0x29, 0x00]), ProfileScan::Unknown(_)));
     }
 
     #[test]

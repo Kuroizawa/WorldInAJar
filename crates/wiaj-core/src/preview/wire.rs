@@ -29,8 +29,31 @@
 /// `CSpawnEntity.r_type` of a `block_display` (protocol id, **not** the WIT enum index).
 pub const R_BLOCK_DISPLAY: i32 = 15;
 
+/// Plan 10 C3: the skin of a mannequin mirror is sent per viewer as a *Set Entity Data* packet for
+/// the mirror's **real** entity id. Every constant and layout below is the one the running server
+/// writes for any mannequin that carries a profile (`.reference/pumpkin-master`, protocol 777):
+///
+/// | Fact | Value | Source |
+/// |---|---|---|
+/// | profile index | 17 (`mannequin::DATA_PROFILE`) | `pumpkin-data/src/generated/tracked_data.rs:11553-11556` |
+/// | profile serializer | 41 (`RESOLVABLE_PROFILE`) | `pumpkin-data/src/generated/meta_data_type.rs:41` |
+/// | description index | 19 (`mannequin::DATA_DESCRIPTION`, optional component = 6) | `tracked_data.rs:11513-11516`, `meta_data_type.rs:30` |
+/// | entry framing | `u8 index`, `VarInt type`, value | `pumpkin-protocol/.../play/entity_metadata.rs:119-135` |
+/// | value codec | `ProfileImpl::serialize` (`MetadataSerializer for ProfileImpl`) | `entity_metadata.rs:517-526`, `pumpkin-protocol/src/codec/data_component.rs:2915-2970` |
+/// | partial-profile golden (test "the wire form vanilla expects") | `0, 1 len name, 0, 1, 8 "textures", len value, 0, 0,0,0,0` | `data_component.rs:3649-3680` |
+/// | no description | `Option<TextComponent>::None` = one `0x00` byte | `entity_metadata.rs:377-391` |
+/// | the server never re-sends index 17 on its own | set once in `init_data_tracker` | `entity/decoration/mannequin.rs:154-171` |
+///
+/// Indices and type ids do not depend on the protocol version
+/// (`TrackedId::get` / `MetaDataType::id` ignore it).
+pub const R_MANNEQUIN: i32 = 84;
+
 /// Serializer type ids (`meta_data_type.rs`).
 pub mod ty {
+    /// Optional text component: one `0x00` byte when absent.
+    pub const OPTIONAL_COMPONENT: i32 = 6;
+    /// `ResolvableProfile` (`meta_data_type.rs:41`).
+    pub const RESOLVABLE_PROFILE: i32 = 41;
     /// 1 byte.
     pub const BYTE: i32 = 0;
     /// `f32` big-endian.
@@ -55,6 +78,14 @@ pub mod index {
     pub const VIEW_RANGE: u8 = 17;
     /// Block display: block state (block_state).
     pub const BLOCK_STATE: u8 = 23;
+}
+
+/// Metadata indices of a `mannequin` (`tracked_data.rs`, module `mannequin`).
+pub mod mannequin {
+    /// Description label under the name (optional component, default "Mannequin").
+    pub const DESCRIPTION: u8 = 19;
+    /// Skin profile (`resolvable_profile`).
+    pub const PROFILE: u8 = 17;
 }
 
 /// View range of every display (`NVF:132`): render distance is `128 * 64` blocks scaled by the
@@ -127,12 +158,113 @@ impl MetaWriter {
         self
     }
 
+    /// Appends an absent optional-component entry (a single `0x00` value byte).
+    #[must_use]
+    pub fn no_component(mut self, index: u8) -> Self {
+        self.head(index, ty::OPTIONAL_COMPONENT);
+        self.0.push(0);
+        self
+    }
+
+    /// Appends a resolvable-profile entry built from `profile` (see [`ProfileSpec`]).
+    #[must_use]
+    pub fn profile(mut self, index: u8, profile: &ProfileSpec<'_>) -> Self {
+        self.head(index, ty::RESOLVABLE_PROFILE);
+        profile.write(&mut self);
+        self
+    }
+
+    fn string(&mut self, s: &str) {
+        // Lengths are bounded by the caller (`ProfileSpec::new`), so the cast cannot truncate.
+        self.varint(i32::try_from(s.len()).unwrap_or(0));
+        self.0.extend_from_slice(s.as_bytes());
+    }
+
+    fn flag(&mut self, v: bool) {
+        self.0.push(u8::from(v));
+    }
+
     /// Terminates the buffer with `0xFF` and returns the bytes.
     #[must_use]
     pub fn finish(mut self) -> Vec<u8> {
         self.0.push(0xFF);
         self.0
     }
+}
+
+/// Longest profile name vanilla accepts (`stringUtf8(16)`); a longer name is omitted.
+pub const MAX_PROFILE_NAME: usize = 16;
+/// Longest texture value / signature the plugin forwards (`stringUtf8(32767)` bound).
+pub const MAX_PROFILE_STRING: usize = 32_000;
+
+/// The profile of a mirrored player: name, UUID and the single `textures` property (value and
+/// optional signature as returned by `Player::get_skin`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ProfileSpec<'a> {
+    name: Option<&'a str>,
+    uuid: (u64, u64),
+    value: &'a str,
+    signature: Option<&'a str>,
+}
+
+impl<'a> ProfileSpec<'a> {
+    /// Builds a profile; `None` when the texture is empty or too long for the wire (the caller
+    /// then sends no skin, never a malformed packet). A name longer than [`MAX_PROFILE_NAME`]
+    /// bytes is left out (the profile stays valid: the textures carry the skin).
+    #[must_use]
+    pub fn new(name: &'a str, uuid: (u64, u64), value: &'a str, signature: Option<&'a str>) -> Option<Self> {
+        if value.is_empty() || value.len() > MAX_PROFILE_STRING {
+            return None;
+        }
+        let signature = signature.filter(|s| !s.is_empty() && s.len() <= MAX_PROFILE_STRING);
+        let name = (!name.is_empty() && name.len() <= MAX_PROFILE_NAME).then_some(name);
+        Some(Self {
+            name,
+            uuid,
+            value,
+            signature,
+        })
+    }
+
+    /// Wire form: the partial profile of `ProfileImpl::serialize` (`data_component.rs:2915`):
+    /// `false`, optional name, optional UUID (16 bytes big-endian), property count, the properties
+    /// (`name`, `value`, optional signature), then the four absent skin-patch options.
+    fn write(&self, w: &mut MetaWriter) {
+        w.flag(false);
+        match self.name {
+            Some(n) => {
+                w.flag(true);
+                w.string(n);
+            }
+            None => w.flag(false),
+        }
+        w.flag(true);
+        w.0.extend_from_slice(&self.uuid.0.to_be_bytes());
+        w.0.extend_from_slice(&self.uuid.1.to_be_bytes());
+        w.varint(1);
+        w.string("textures");
+        w.string(self.value);
+        match self.signature {
+            Some(sig) => {
+                w.flag(true);
+                w.string(sig);
+            }
+            None => w.flag(false),
+        }
+        for _ in 0..4 {
+            w.flag(false); // texture, cape, elytra, model
+        }
+    }
+}
+
+/// Metadata of the per-viewer skin packet of a mannequin mirror: the profile (index 17) and "no
+/// description label" (index 19, the default "Mannequin" caption would hang under the name).
+#[must_use]
+pub fn mannequin_skin_metadata(profile: &ProfileSpec<'_>) -> Vec<u8> {
+    MetaWriter::new()
+        .profile(mannequin::PROFILE, profile)
+        .no_component(mannequin::DESCRIPTION)
+        .finish()
 }
 
 /// One miniature (or portal) block display.
@@ -289,6 +421,50 @@ mod tests {
         let parsed: [f64; 3] = serde_json::from_str(a.velocity).unwrap();
         assert_eq!(parsed, [0.0; 3]);
         assert_ne!(entity_uuid(1), entity_uuid(2));
+    }
+
+    /// Hand-computed bytes of the skin packet of player `Notch` with the (unsigned) texture
+    /// `eyJ0ZXh0dXJlcyI6e319` and UUID `00000001-0000-0002-0000-000000000003`.
+    ///
+    /// `11 29` index 17, serializer 41; `00` partial profile; `01 05 "Notch"` name; `01` + 16 UUID
+    /// bytes; `01` one property; `08 "textures"`; `14 "eyJ0ZXh0dXJlcyI6e319"` (20 bytes); `00` no
+    /// signature; `00 00 00 00` no texture/cape/elytra/model patch; `13 06 00` index 19, optional
+    /// component, absent; `FF`. The profile part equals the pumpkin test
+    /// `textured_profile_bytes` (`data_component.rs:3660-3675`) plus the UUID.
+    #[test]
+    fn golden_mannequin_skin_metadata() {
+        let spec = ProfileSpec::new("Notch", (0x0000_0001_0000_0002, 0x0000_0000_0000_0003), "eyJ0ZXh0dXJlcyI6e319", None)
+            .unwrap();
+        let mut want: Vec<u8> = vec![0x11, 0x29, 0x00, 0x01, 0x05];
+        want.extend_from_slice(b"Notch");
+        want.push(0x01);
+        want.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3]);
+        want.extend_from_slice(&[0x01, 0x08]);
+        want.extend_from_slice(b"textures");
+        want.push(0x14);
+        want.extend_from_slice(b"eyJ0ZXh0dXJlcyI6e319");
+        want.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00]);
+        want.extend_from_slice(&[0x13, 0x06, 0x00, 0xFF]);
+        assert_eq!(mannequin_skin_metadata(&spec), want);
+    }
+
+    #[test]
+    fn profile_is_signed_and_bounded() {
+        let spec = ProfileSpec::new("Alex", (1, 2), "VAL", Some("SIG")).unwrap();
+        let bytes = mannequin_skin_metadata(&spec);
+        // ... property: name "textures", value "VAL", signature present "SIG".
+        let tail: Vec<u8> = vec![0x01, 0x03, b'S', b'I', b'G', 0, 0, 0, 0, 0x13, 0x06, 0x00, 0xFF];
+        assert!(bytes.ends_with(&tail), "{bytes:02x?}");
+        // A name over 16 bytes is omitted (option byte 0), an empty or oversized texture is refused.
+        let long = ProfileSpec::new("ABCDEFGHIJKLMNOPQ", (1, 2), "V", None).unwrap();
+        assert_eq!(&mannequin_skin_metadata(&long)[..4], &[0x11, 0x29, 0x00, 0x00]);
+        assert!(ProfileSpec::new("A", (1, 2), "", None).is_none());
+        let huge = "x".repeat(MAX_PROFILE_STRING + 1);
+        assert!(ProfileSpec::new("A", (1, 2), &huge, None).is_none());
+        // A texture over 127 bytes needs a two-byte length.
+        let v = "y".repeat(200);
+        let bytes = mannequin_skin_metadata(&ProfileSpec::new("A", (1, 2), &v, None).unwrap());
+        assert!(bytes.windows(2).any(|w| w == [0xC8, 0x01]));
     }
 
     #[test]
