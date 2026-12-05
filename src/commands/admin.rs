@@ -2,9 +2,10 @@
 
 use pumpkin_plugin_api::Server;
 use pumpkin_plugin_api::command::{
-    Arg, CommandError, CommandSender, ConsumedArgs,
+    Arg, CommandError, CommandSender, CommandSuggestion, CommandSuggestions, ConsumedArgs,
+    SuggestionRequest,
 };
-use pumpkin_plugin_api::commands::CommandHandler;
+use pumpkin_plugin_api::commands::{CommandHandler, CommandSuggestionHandler};
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::record::JarRecord;
 
@@ -14,6 +15,7 @@ use crate::state;
 use crate::text::{self, msg};
 
 /// Maximum number of tab-completion suggestions returned for `/jar admin enter <jar>`.
+const MAX_ENTER_SUGGESTIONS: usize = 50;
 
 pub struct AdminUsageHandler;
 
@@ -220,6 +222,49 @@ impl CommandHandler for AdminExitHandler {
         }
         text::send_player(&player, msg::FORCED_OUT);
         Ok(1)
+    }
+}
+
+pub struct JarTargetSuggester;
+
+impl CommandSuggestionHandler for JarTargetSuggester {
+    fn suggest(
+        &self,
+        sender: CommandSender,
+        server: Server,
+        request: SuggestionRequest,
+    ) -> CommandSuggestions {
+        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+            return CommandSuggestions {
+                start: request.start,
+                length: request.remaining.len() as u32,
+                values: Vec::new(),
+            };
+        }
+
+        let prefix = request.remaining.to_ascii_lowercase();
+        let candidates = state::with_repo(|repo| {
+            let mut out: Vec<String> = repo.names().into_iter().map(str::to_owned).collect();
+            out.extend(repo.all().map(|record| record.id().to_string()));
+            out
+        })
+        .unwrap_or_default();
+
+        let values = candidates
+            .into_iter()
+            .filter(|candidate| candidate.to_ascii_lowercase().starts_with(&prefix))
+            .take(MAX_ENTER_SUGGESTIONS)
+            .map(|value| CommandSuggestion {
+                value,
+                tooltip: None,
+            })
+            .collect();
+
+        CommandSuggestions {
+            start: request.start,
+            length: request.remaining.len() as u32,
+            values,
+        }
     }
 }
 

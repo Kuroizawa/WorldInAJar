@@ -51,6 +51,7 @@ pub fn register_all(context: &Context) -> Result<(), String> {
             .execute(give::GiveUsageHandler)
             .then(
                 CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
+                    .suggest(give::PlayerNameSuggester)
                     .execute(give::GiveHandler),
             ),
     )
@@ -67,6 +68,7 @@ pub fn register_all(context: &Context) -> Result<(), String> {
                     .execute(admin::AdminEnterUsageHandler)
                     .then(
                         CommandNode::argument("jar", &ArgumentType::String(StringType::Greedy))
+                            .suggest(admin::JarTargetSuggester)
                             .execute(admin::AdminEnterHandler),
                     ),
             )
