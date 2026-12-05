@@ -10,8 +10,12 @@
 
 mod commands;
 mod deferred;
+mod drop;
+mod hooks;
 mod interior;
 mod items;
+mod listener;
+mod lore;
 mod permissions;
 mod recipes;
 mod selftest;
@@ -61,7 +65,7 @@ fn load_inner(context: &Context) -> Result<(), String> {
     // Lifecycle order (Plan 02 K + Plan 03 B1 + Plan 04 C1/E5):
     // 1 init STATE (data folder) -> 2 config -> 3 repository, sessions, cells dir, deferred queue
     // -> 4 interior world & generator (before events/commands) -> 5 permissions -> 6 recipes
-    // -> 7 events -> 8 commands -> 9 tick task -> log summary.
+    // -> 7 events (recipes, interior, listener) -> 8 commands -> 9 tick task -> log summary.
     state::init(context.get_data_folder())?;
     storage::load_config();
     storage::load_repo();
@@ -76,6 +80,7 @@ fn load_inner(context: &Context) -> Result<(), String> {
     recipes::register_recipes(&server)?;
     recipes::register_events(context)?;
     interior::register_events(context)?;
+    listener::register_events(context)?;
     commands::register_all(context)?;
     tick::start(context);
 

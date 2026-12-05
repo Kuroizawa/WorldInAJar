@@ -119,6 +119,7 @@ fn enter_inner(server: &Server, player: &Player, jar: &JarRecord) -> bool {
         return false;
     }
 
+    crate::lore::request_refresh(jar.id());
     true
 }
 
@@ -240,6 +241,7 @@ pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
         if let Some(old_jar) = removed_jar {
             clear_env_throttle(player_id);
             reset_environment(player);
+            crate::lore::request_refresh(old_jar);
             if let Some(cell) = cell_of_jar(old_jar) {
                 maybe_finalize_if_empty(server, old_jar, cell);
             }
@@ -272,6 +274,9 @@ pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
             .flatten();
             policy::mark_arrived(player_id);
             scanner::mark_occupied(jar.id(), jar.cell());
+            if prev_jar != Some(jar.id()) {
+                crate::lore::request_refresh_many(&[prev_jar, Some(jar.id())]);
+            }
             if let Some(old_jar) = prev_jar
                 && old_jar != jar.id()
                 && let Some(old_cell) = cell_of_jar(old_jar)
@@ -289,6 +294,7 @@ pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
             if let Some(old_jar) = removed_jar {
                 clear_env_throttle(player_id);
                 reset_environment(player);
+                crate::lore::request_refresh(old_jar);
                 if let Some(cell) = cell_of_jar(old_jar) {
                     maybe_finalize_if_empty(server, old_jar, cell);
                 }
@@ -320,6 +326,7 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
     let interior_world = world::world_name();
     let mut env_refresh: Vec<(PlayerId, String)> = Vec::new();
     let mut env_reset: Vec<PlayerId> = Vec::new();
+    let mut lore_dirty: Vec<Option<JarId>> = Vec::new();
     let mut currently_occupied: HashMap<JarId, i32> = HashMap::new();
     let mut completed_all_players = true;
 
@@ -335,7 +342,8 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                     let jar_id = jar.id();
                     let cell = jar.cell();
                     let outside_world = jar.world().to_owned();
-                    state::with_sessions(|sessions| {
+                    let prev_jar = state::with_sessions(|sessions| {
+                        let prev = sessions.get(snap.id).map(|s| s.jar);
                         sessions.insert(
                             snap.id,
                             Session {
@@ -346,7 +354,13 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                                 pending_until: None,
                             },
                         );
-                    });
+                        prev
+                    })
+                    .flatten();
+                    if prev_jar != Some(jar_id) {
+                        lore_dirty.push(prev_jar);
+                        lore_dirty.push(Some(jar_id));
+                    }
                     policy::mark_arrived(snap.id);
                     currently_occupied.insert(jar_id, cell);
                     if env_refresh_due(snap.id, now) {
@@ -355,33 +369,38 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                 }
                 None => {
                     // Player is in the interior world outside every jar cell: keep no session.
-                    let removed =
-                        state::with_sessions(|sessions| sessions.remove(snap.id).is_some())
-                            .unwrap_or(false);
-                    if removed {
+                    let removed = state::with_sessions(|sessions| {
+                        sessions.remove(snap.id).map(|s| s.jar)
+                    })
+                    .flatten();
+                    if let Some(old_jar) = removed {
                         clear_env_throttle(snap.id);
                         env_reset.push(snap.id);
+                        lore_dirty.push(Some(old_jar));
                     }
                 }
             }
         } else {
             // Player is online outside the interior world: keep only if within pending window.
             let removed = state::with_sessions(|sessions| {
-                let Some(existing) = sessions.get(snap.id) else {
-                    return false;
-                };
+                let existing = sessions.get(snap.id)?;
                 if existing.pending_until.is_some_and(|until| until > now) {
-                    false
+                    None
                 } else {
-                    sessions.remove(snap.id).is_some()
+                    sessions.remove(snap.id).map(|s| s.jar)
                 }
             })
-            .unwrap_or(false);
-            if removed {
+            .flatten();
+            if let Some(old_jar) = removed {
                 clear_env_throttle(snap.id);
                 env_reset.push(snap.id);
+                lore_dirty.push(Some(old_jar));
             }
         }
+    }
+
+    if !lore_dirty.is_empty() {
+        crate::lore::request_refresh_many(&lore_dirty);
     }
 
     if completed_all_players {
@@ -432,11 +451,12 @@ pub fn reset_environment(player: &Player) {
 /// Removes `player`'s session and resets their per-player environment (spec02 §3.9.6 `forget`).
 pub fn forget(player: &Player) {
     let player_id = state::player_id_from_uuid(player.get_id());
-    let removed =
-        state::with_sessions(|sessions| sessions.remove(player_id).is_some()).unwrap_or(false);
+    let removed_jar =
+        state::with_sessions(|sessions| sessions.remove(player_id).map(|s| s.jar)).flatten();
     clear_env_throttle(player_id);
-    if removed {
+    if let Some(jar_id) = removed_jar {
         reset_environment(player);
+        crate::lore::request_refresh(jar_id);
     }
 }
 
@@ -466,13 +486,15 @@ struct InteriorJoinHandler;
 impl EventHandler<PlayerJoinEvent> for InteriorJoinHandler {
     fn handle(
         &self,
-        _server: Server,
+        server: Server,
         event: pumpkin_plugin_api::events::EventData<PlayerJoinEvent>,
     ) -> pumpkin_plugin_api::events::EventData<PlayerJoinEvent> {
+        crate::lore::refresh_player(&server, &event.player);
         let player_id = state::player_id_from_uuid(event.player.get_id());
-        let has_session =
-            state::with_sessions(|sessions| sessions.get(player_id).is_some()).unwrap_or(false);
-        if has_session {
+        let session_jar =
+            state::with_sessions(|sessions| sessions.get(player_id).map(|s| s.jar)).flatten();
+        if let Some(jar_id) = session_jar {
+            crate::lore::request_refresh(jar_id);
             tick::run_later(
                 REJOIN_RESTORE_DELAY_TICKS,
                 Job::RestoreSession {
@@ -510,10 +532,14 @@ impl EventHandler<PlayerLeaveEvent> for InteriorLeaveHandler {
         }
         clear_env_throttle(player_id);
         policy::mark_arrived(player_id);
+        state::with_listener(|l| {
+            l.interact_dedupe.remove(&player_id);
+        });
 
         // If this was the last online occupant of the jar, run the D5 final snapshot pass while
         // the interior chunks are still loaded.
         if let Some(jar_id) = leaving_jar {
+            crate::lore::request_refresh(jar_id);
             let others_inside = occupants(&server, jar_id)
                 .into_iter()
                 .any(|(pid, _)| pid != player_id);

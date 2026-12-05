@@ -1,0 +1,281 @@
+//! Jar breaking handler (`BlockBreakEvent`, Plan 05 D, spec03 §A.4 / §A.5).
+//!
+//! `BlockBreakEvent` carries no world (`.reference/pumpkin/.../block_break.rs`): the world comes
+//! from the breaking player. Non-player breaks (`player == None`: fluids, pistons, `/setblock`,
+//! `/fill destroy`) of a placed jar's glass are cancelled and the jar gets an integrity check.
+
+use pumpkin_plugin_api::events::{BlockBreakEvent, EventData, EventHandler, EventPriority};
+use pumpkin_plugin_api::world::BlockPos;
+use pumpkin_plugin_api::{Context, Player, Server, World};
+use tracing::{debug, warn};
+use wiaj_core::deferred::Action;
+use wiaj_core::ids::{JarId, PlayerId};
+use wiaj_core::interaction::footprint_cells;
+use wiaj_core::record::JarRecord;
+
+use crate::interior::palette;
+use crate::listener::{boundary_jar_at, detach, no_physics_flags};
+use crate::text::{self, msg};
+use crate::tick::{self, Job};
+use crate::{deferred, drop, hooks, interior, items, lore, state};
+
+/// Registers the blocking `BlockBreakEvent` handler.
+pub fn register_events(context: &Context) -> Result<(), String> {
+    context
+        .register_event_handler::<BlockBreakEvent, _>(
+            JarBreakHandler,
+            EventPriority::Lowest,
+            true,
+        )
+        .map(|_| ())
+        .map_err(|err| format!("Failed to register JarBreakHandler: {err}"))
+}
+
+struct JarBreakHandler;
+
+impl EventHandler<BlockBreakEvent> for JarBreakHandler {
+    fn handle(
+        &self,
+        _server: Server,
+        mut event: EventData<BlockBreakEvent>,
+    ) -> EventData<BlockBreakEvent> {
+        // Step 1.
+        if event.cancelled {
+            return event;
+        }
+        let pos = [event.block_pos.x, event.block_pos.y, event.block_pos.z];
+
+        // Hot path: O(1) footprint index in every world, then the O(1) barrier-shell test. Both
+        // are pure; no host call unless the block can possibly belong to a jar.
+        let candidates: Vec<(JarId, String)> = state::with_repo(|r| {
+            r.placed_at_any_world(pos[0], pos[1], pos[2])
+                .iter()
+                .map(|j| (j.id(), j.world().to_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+        let boundary = if candidates.is_empty() {
+            boundary_jar_at(pos)
+        } else {
+            None
+        };
+        if candidates.is_empty() && boundary.is_none() {
+            // Not a jar block: only the preview notification (spec03 §A.5).
+            if hooks::preview::active()
+                && let Some(player) = event.player.as_ref()
+            {
+                hooks::preview::transport_block(&player.get_world().get_name(), pos);
+            }
+            return event;
+        }
+
+        let Some(player) = event.player.as_ref() else {
+            // Non-player break. A jar can only be picked up by a player: cancel and verify.
+            if let Some((jar_id, _)) = candidates.first() {
+                event.cancelled = true;
+                tick::run_later(1, Job::IntegrityJar(*jar_id));
+                debug!("non-player break of jar block {pos:?} cancelled");
+            }
+            // A barrier shell block cannot be broken by fluids/pistons/explosions.
+            return event;
+        };
+
+        let world_name = player.get_world().get_name();
+
+        // Step 2: not a placed-jar block of this world -> boundary protection.
+        let jar_here = candidates
+            .iter()
+            .find(|(_, world)| *world == world_name)
+            .map(|(id, _)| *id);
+        let Some(jar_id) = jar_here else {
+            let boundary = boundary.or_else(|| boundary_jar_at(pos));
+            if boundary.is_some() && world_name == interior::world_name() {
+                event.cancelled = true;
+                text::send_player(player, msg::BOUNDARY_CANNOT_BE_BROKEN);
+            } else if hooks::preview::active() {
+                hooks::preview::transport_block(&world_name, pos);
+            }
+            return event;
+        };
+
+        // Step 3: reserved by a combination / detachment.
+        if hooks::is_reserved(jar_id) {
+            event.cancelled = true;
+            text::send_player(player, msg::JAR_NOT_READY);
+            return event;
+        }
+
+        // Step 4: sneaking selects detaching one part. Step 5 (`ensureBuilt`) is always true.
+        let detach_requested = player.as_entity().is_sneaking();
+
+        // Step 6: the host removes the one clicked block; the jar item is dropped by us.
+        event.should_drop = false;
+
+        // Step 7: next-tick part. The sweep must not restore the glass meanwhile.
+        let now = state::current_tick();
+        state::with_listener(|l| {
+            l.pending_breaks.insert(jar_id, now);
+        });
+        let player_id = state::player_id_from_uuid(player.get_id());
+        tick::run_later(
+            1,
+            Job::AfterBreak {
+                jar: jar_id,
+                pos,
+                player: Some(player_id),
+                detach: detach_requested,
+            },
+        );
+        hooks::preview::transport_block(&world_name, pos);
+        event
+    }
+}
+
+/// `Job::AfterBreak` (spec03 §A.4 step 7): detach a part or pick the whole jar up.
+pub fn after_break(
+    server: &Server,
+    jar_id: JarId,
+    pos: [i32; 3],
+    player: Option<PlayerId>,
+    detach_requested: bool,
+) {
+    state::with_listener(|l| {
+        l.pending_breaks.remove(&jar_id);
+    });
+
+    // 7.2: the record must still be a placed jar that occupies the broken block.
+    let Some(current) = state::with_repo(|r| r.by_id(jar_id).cloned()).flatten() else {
+        return;
+    };
+    if !current.placed() || !current.is_at(current.world(), pos[0], pos[1], pos[2]) {
+        return;
+    }
+    let Some(world) = server.get_world_by_name(current.world()) else {
+        return;
+    };
+    // 7.1 adaptation: if a later handler cancelled the break the glass is still there.
+    let chunk_loaded = world.get_chunk(pos[0] >> 4, pos[2] >> 4).is_some();
+    if !chunk_loaded {
+        return;
+    }
+    let glass = palette::glass_state_id();
+    let state_now = world.get_block_state_id(BlockPos {
+        x: pos[0],
+        y: pos[1],
+        z: pos[2],
+    });
+    if glass == Some(state_now) {
+        debug!("jar break at {pos:?} was cancelled by another handler; nothing to do");
+        return;
+    }
+
+    let player_handle = player.and_then(|id| server.get_player_by_uuid(state::uuid_from_player_id(id)));
+
+    // 7.3: detach granularity is a part (plan 06 fills detach_part in).
+    if detach_requested && current.parts().len() > 1 {
+        detach::detach_part(server, player_handle.as_ref(), &current, pos);
+        return;
+    }
+
+    pick_up(server, &world, &current, pos, player_handle.as_ref());
+}
+
+/// Whole pickup (spec03 §A.4 step 7.4): record, hooks, footprint -> air, item drop.
+fn pick_up(
+    server: &Server,
+    world: &World,
+    current: &JarRecord,
+    broken: [i32; 3],
+    player: Option<&Player>,
+) {
+    let Ok(carried) = current.picked_up() else {
+        warn!("jar {} could not be marked picked up; restoring glass", current.id());
+        restore_glass(world, broken);
+        return;
+    };
+    // R9: persist the new state first; refuse (and restore the block) when storage is poisoned.
+    let stored = state::with_repo(|r| {
+        if r.is_poisoned() {
+            false
+        } else {
+            r.put(carried.clone());
+            true
+        }
+    })
+    .unwrap_or(false);
+    if !stored {
+        restore_glass(world, broken);
+        if let Some(p) = player {
+            text::send_player(p, msg::STORAGE_UNAVAILABLE);
+        }
+        return;
+    }
+    hooks::preview::seal(carried.id());
+
+    clear_footprint(world, current);
+
+    // Item: id, shape, scale, occupant lore and the persisted name.
+    let names = lore::visible_occupant_names(server, current.id());
+    let name = state::with_repo(|r| r.name(current.id()).map(str::to_owned)).flatten();
+    let assembly = current.assembly().clone();
+    let scale = current.scale();
+    let id = current.id();
+    let drop_pos = [
+        f64::from(broken[0]) + 0.5,
+        f64::from(broken[1]) + 0.5,
+        f64::from(broken[2]) + 0.5,
+    ];
+    drop::drop_or_fallback(server, player, current.world(), drop_pos, true, move || {
+        items::make_jar(Some(id), &assembly, scale, &names, name.as_deref())
+    });
+    lore::request_refresh(id);
+}
+
+/// Sets every footprint block that is still glass to air (spec03 §A.28 `placeFootprint(AIR)`).
+/// Blocks in unloaded chunks are cleared later through the deferred queue (D12, R3).
+fn clear_footprint(world: &World, jar: &JarRecord) {
+    let glass = palette::glass_state_id();
+    let mut deferred_by_chunk: std::collections::BTreeMap<(i32, i32), Vec<[i32; 3]>> =
+        std::collections::BTreeMap::new();
+    for pos in footprint_cells(jar.outside_origin(), jar.assembly()) {
+        let chunk = (pos[0] >> 4, pos[2] >> 4);
+        if world.get_chunk(chunk.0, chunk.1).is_some() {
+            let bp = BlockPos {
+                x: pos[0],
+                y: pos[1],
+                z: pos[2],
+            };
+            if glass == Some(world.get_block_state_id(bp)) {
+                world.set_block_state(bp, 0, no_physics_flags());
+            }
+        } else {
+            deferred_by_chunk.entry(chunk).or_default().push(pos);
+        }
+        hooks::preview::transport_block(jar.world(), pos);
+    }
+    for (_, positions) in deferred_by_chunk {
+        deferred::push(
+            jar.world(),
+            Action::ClearBlocksIf {
+                positions,
+                only_if: "minecraft:glass".to_owned(),
+            },
+        );
+    }
+}
+
+fn restore_glass(world: &World, pos: [i32; 3]) {
+    if let Some(id) = palette::glass_state_id()
+        && world.get_chunk(pos[0] >> 4, pos[2] >> 4).is_some()
+    {
+        world.set_block_state(
+            BlockPos {
+                x: pos[0],
+                y: pos[1],
+                z: pos[2],
+            },
+            id,
+            no_physics_flags(),
+        );
+    }
+}

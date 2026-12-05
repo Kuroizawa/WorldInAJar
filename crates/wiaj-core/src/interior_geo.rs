@@ -132,6 +132,45 @@ impl CellGeo {
         self.assembly.contains(ax, ay, az)
     }
 
+    /// Returns whether interior block `(bx, by, bz)` lies on the one-block-thick barrier shell of
+    /// this jar assembly (O(1) arithmetic + assembly lookup).
+    ///
+    /// Java: `InteriorService.isBoundary` + `InteriorBoundary.isBarrier`.
+    #[must_use]
+    pub fn is_boundary_block(&self, bx: i32, by: i32, bz: i32) -> bool {
+        if self.scale <= 0 {
+            return false;
+        }
+        let rel_x = i64::from(bx) - i64::from(self.min[0]);
+        let rel_y = i64::from(by) - i64::from(self.min[1]);
+        let rel_z = i64::from(bz) - i64::from(self.min[2]);
+        if rel_x < 0 || rel_y < 0 || rel_z < 0 {
+            return false;
+        }
+        let s = i64::from(self.scale);
+        let (Ok(ax), Ok(ay), Ok(az)) = (
+            i32::try_from(rel_x / s),
+            i32::try_from(rel_y / s),
+            i32::try_from(rel_z / s),
+        ) else {
+            return false;
+        };
+        if !self.assembly.contains(ax, ay, az) {
+            return false;
+        }
+        let lx = (rel_x % s) as i32;
+        let ly = (rel_y % s) as i32;
+        let lz = (rel_z % s) as i32;
+        crate::boundary::InteriorBoundary::is_barrier(
+            &self.assembly,
+            crate::assembly::Cell::new(ax, ay, az),
+            self.scale,
+            lx,
+            ly,
+            lz,
+        )
+    }
+
     /// Returns whether exact interior-world position `(x, y, z)` lies inside the jar assembly's
     /// axis-aligned bounding box (`min <= coord < max` on all three axes).
     ///
@@ -465,5 +504,29 @@ mod tests {
         // Non-finite inputs return false
         assert!(!geo.contains(f64::NAN, 70.0, 20.0));
         assert!(!geo.contains_assembly_bounds(f64::INFINITY, 70.0, 20.0));
+    }
+
+    #[test]
+    fn boundary_block_is_the_one_block_shell_of_the_assembly() {
+        // Single cell, scale 16, cell min (0, 64, 0): shell = outermost layer on all six sides.
+        let rec = make_record(0, 16, vec![JarPart::new(0, 0, 0, 1, 1, 1).unwrap()], Some(Face::North), 0, 0, 0);
+        let geo = CellGeo::from_record_with_layout(&rec, 320, 24, 64);
+        assert!(geo.is_boundary_block(0, 70, 5), "x == min");
+        assert!(geo.is_boundary_block(15, 70, 5), "x == max");
+        assert!(geo.is_boundary_block(5, 64, 5), "floor");
+        assert!(geo.is_boundary_block(5, 79, 5), "ceiling");
+        assert!(geo.is_boundary_block(5, 70, 0), "z == min");
+        assert!(!geo.is_boundary_block(5, 70, 5), "interior block");
+        assert!(!geo.is_boundary_block(-1, 70, 5), "outside the cell");
+        assert!(!geo.is_boundary_block(16, 70, 5), "outside the assembly");
+        assert!(!geo.is_boundary_block(5, 80, 5), "above the cell");
+
+        // 2x1x1 jar: the shared face between both cells is NOT a boundary.
+        let two = make_record(0, 16, vec![JarPart::new(0, 0, 0, 2, 1, 1).unwrap()], Some(Face::North), 0, 0, 0);
+        let geo2 = CellGeo::from_record_with_layout(&two, 320, 24, 64);
+        assert!(!geo2.is_boundary_block(15, 70, 5));
+        assert!(!geo2.is_boundary_block(16, 70, 5));
+        assert!(geo2.is_boundary_block(31, 70, 5));
+        assert!(geo2.is_boundary_block(20, 70, 0));
     }
 }

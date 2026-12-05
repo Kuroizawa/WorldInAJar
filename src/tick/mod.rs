@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 use pumpkin_plugin_api::scheduler::{self, SchedulerExt};
 use pumpkin_plugin_api::{Context, Server};
 use tracing::warn;
-use wiaj_core::ids::PlayerId;
+use wiaj_core::ids::{JarId, PlayerId};
 
 use crate::state::PlayerSnapshot;
-use crate::{deferred, interior, recipes, selftest, state, storage};
+use crate::{deferred, interior, listener, lore, recipes, selftest, state, storage};
 
 /// Hard cap on delayed jobs executed in a single server tick (Plan C4).
 const MAX_JOBS_PER_TICK: usize = 256;
@@ -32,6 +32,19 @@ pub enum Job {
     ComposeDone { target_cell: i32, token: u64 },
     /// Advance a multi-tick selftest step.
     SelftestStep(u32),
+    /// Next-tick part of a jar break: pickup (or detach) once vanilla removed the glass block
+    /// (Plan 05 D2, spec03 §A.4 step 7).
+    AfterBreak {
+        jar: JarId,
+        pos: [i32; 3],
+        player: Option<PlayerId>,
+        detach: bool,
+    },
+    /// Verifies and repairs the glass footprint of one placed jar (Plan 05 C1 / D1 / F3).
+    IntegrityJar(JarId),
+    /// Verifies and repairs the glass footprint of every jar with a block near `pos` after an
+    /// explosion (Plan 05 F3).
+    IntegrityNear { pos: [i32; 3] },
 }
 
 /// Queue entry ordered as a min-heap on `(due_tick, seq)` inside `BinaryHeap`.
@@ -112,6 +125,9 @@ const PHASES: &[fn(&Server, &mut Budget)] = &[
     interior::sync_sessions_tick,
     interior::scanner::tick_scan,
     deferred::tick_probe,
+    listener::protect::tick_integrity_sweep,
+    listener::protect::tick_rename_poll,
+    lore::tick_lore,
     interior::content::tick_flush,
     storage::tick_flush,
 ];
@@ -274,6 +290,20 @@ fn phase_delayed_jobs(server: &Server, budget: &mut Budget) {
             }
             Job::SelftestStep(step) => {
                 selftest::on_step(server, step);
+            }
+            Job::AfterBreak {
+                jar,
+                pos,
+                player,
+                detach,
+            } => {
+                listener::break_::after_break(server, jar, pos, player, detach);
+            }
+            Job::IntegrityJar(jar) => {
+                listener::protect::integrity_jar(server, jar);
+            }
+            Job::IntegrityNear { pos } => {
+                listener::protect::integrity_near(server, pos);
             }
         }
     }

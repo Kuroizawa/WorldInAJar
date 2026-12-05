@@ -555,6 +555,100 @@ impl JarRepository {
         self.placed_at(world, x, y, z)
     }
 
+    /// O(1) check whether any placed jar exists in any world.
+    #[must_use]
+    pub fn has_placed_jars(&self) -> bool {
+        !self.footprint.is_empty()
+    }
+
+    /// Looks up all placed jars occupying `(x, y, z)` in any world (O(number of worlds)).
+    ///
+    /// Used by Pumpkin events that carry a block position without a world reference (non-player
+    /// block breaks, piston extend/retract).
+    #[must_use]
+    pub fn placed_at_any_world(&self, x: i32, y: i32, z: i32) -> Vec<&JarRecord> {
+        if self.footprint.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for &world_id in self.world_ids.values() {
+            if let Some(entry) = self.footprint.get(&(world_id, x, y, z)) {
+                match entry {
+                    FootprintEntry::One(id) => {
+                        if let Some(record) = self.records.get(id) {
+                            out.push(record);
+                        }
+                    }
+                    FootprintEntry::Many(ids) => {
+                        for id in ids {
+                            if let Some(record) = self.records.get(id) {
+                                out.push(record);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns all currently placed jar ids in deterministic UUID order.
+    #[must_use]
+    pub fn placed_jar_ids(&self) -> Vec<JarId> {
+        if self.footprint.is_empty() {
+            return Vec::new();
+        }
+        self.records
+            .values()
+            .filter(|r| r.placed())
+            .map(JarRecord::id)
+            .collect()
+    }
+
+    /// Returns placed jar ids in any world that has at most `max_placed_per_world` placed jars
+    /// and where at least one footprint block lies within Chebyshev distance `radius` of `pos`.
+    ///
+    /// Worlds with more than `max_placed_per_world` placed jars are skipped (the periodic integrity
+    /// sweep handles them instead).
+    #[must_use]
+    pub fn placed_near_any_world(
+        &self,
+        pos: [i32; 3],
+        radius: i32,
+        max_placed_per_world: usize,
+    ) -> Vec<JarId> {
+        if self.footprint.is_empty() || radius < 0 {
+            return Vec::new();
+        }
+        let mut by_world: HashMap<&str, Vec<&JarRecord>> = HashMap::new();
+        for record in self.records.values() {
+            if record.placed() {
+                by_world.entry(record.world()).or_default().push(record);
+            }
+        }
+        let mut hits = Vec::new();
+        for records in by_world.values() {
+            if records.len() > max_placed_per_world {
+                continue;
+            }
+            for &record in records {
+                let near = record.assembly().cells().iter().any(|cell| {
+                    let bx = record.x().wrapping_add(cell.x);
+                    let by = record.y().wrapping_add(cell.y);
+                    let bz = record.z().wrapping_add(cell.z);
+                    i64::from(bx).abs_diff(i64::from(pos[0])) <= radius as u64
+                        && i64::from(by).abs_diff(i64::from(pos[1])) <= radius as u64
+                        && i64::from(bz).abs_diff(i64::from(pos[2])) <= radius as u64
+                });
+                if near {
+                    hits.push(record.id());
+                }
+            }
+        }
+        hits.sort();
+        hits
+    }
+
     /// Iterates over all jar records whose outside world equals `world`.
     pub fn jars_in_world<'a>(&'a self, world: &'a str) -> impl Iterator<Item = &'a JarRecord> + 'a {
         self.records.values().filter(move |r| r.world() == world)
@@ -1751,5 +1845,52 @@ mod tests {
         // Invalid layout fails parse.
         let bad = r#"{"version":1,"next_cell":0,"layout":{"stride":"nope","gap":24,"base_y":64},"jars":[]}"#;
         assert!(JarRepository::from_json(bad).is_err());
+    }
+
+    // Plan 05: any-world lookups used by events that carry no world (piston, non-player break).
+    #[test]
+    fn any_world_lookups_and_placed_ids() {
+        let mut repo = JarRepository::empty();
+        assert!(!repo.has_placed_jars());
+        assert!(repo.placed_at_any_world(0, 0, 0).is_empty());
+        assert!(repo.placed_jar_ids().is_empty());
+
+        let a = JarId::from_u128(1);
+        let b = JarId::from_u128(2);
+        let two = JarAssembly::rectangle(2, 1).unwrap();
+        repo.create(a, None, "world", 10, 64, 10, Face::North, 32, &two).unwrap();
+        repo.create(b, None, "nether", 10, 64, 10, Face::South, 32, &JarAssembly::single()).unwrap();
+        assert!(repo.has_placed_jars());
+
+        // Same coordinates in two worlds -> both records are returned.
+        let hits: Vec<JarId> = repo.placed_at_any_world(10, 64, 10).iter().map(|r| r.id()).collect();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.contains(&a) && hits.contains(&b));
+        // Second cell of the 2x1 jar exists only in "world".
+        let hits = repo.placed_at_any_world(11, 64, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id(), a);
+        assert!(repo.placed_at_any_world(12, 64, 10).is_empty());
+        assert!(repo.placed_at_any_world(10, 64, 11).is_empty());
+        assert_eq!(repo.placed_jar_ids().len(), 2);
+
+        // Picked-up jars leave the footprint and the placed list.
+        let picked = repo.by_id(a).unwrap().picked_up().unwrap();
+        repo.put(picked);
+        assert!(repo.placed_at_any_world(11, 64, 10).is_empty());
+        assert_eq!(repo.placed_jar_ids(), vec![b]);
+    }
+
+    #[test]
+    fn placed_near_any_world_radius_and_per_world_cap() {
+        let mut repo = JarRepository::empty();
+        let near = JarId::from_u128(1);
+        let far = JarId::from_u128(2);
+        repo.create(near, None, "world", 100, 64, 100, Face::North, 32, &JarAssembly::single()).unwrap();
+        repo.create(far, None, "world", 400, 64, 400, Face::North, 32, &JarAssembly::single()).unwrap();
+        assert_eq!(repo.placed_near_any_world([110, 70, 105], 16, 64), vec![near]);
+        assert!(repo.placed_near_any_world([110, 70, 105], 16, 1).is_empty(), "world over the cap is skipped");
+        assert!(repo.placed_near_any_world([110, 70, 105], -1, 64).is_empty());
+        assert!(repo.placed_near_any_world([200, 70, 200], 16, 64).is_empty());
     }
 }

@@ -257,3 +257,138 @@ Test with an **op (level >= 2)** player:
    entries.
 
 
+
+## Plan 05 — Placing, Breaking, Entering, Exiting, Portal Side, Glass Protection, Item Drops, Lore
+
+### Deliberate Deviations from Java (Plan 05)
+
+- **No async interior build.** The interior is generator-built, so "Jar placed" is immediately
+  followed by a usable jar; the Java "not ready" window after placing does not exist (clicks and
+  breaks only get the "not ready" message while a combination/detach reserves the jar — plan 06).
+- **Explosions and pistons** cannot filter block lists (Pumpkin events carry none). TNT-broken glass
+  is restored by an integrity repair (within about one second at worst) instead of never breaking;
+  pistons are blocked when a jar block lies on the push line (up to 13 blocks ahead).
+- **Lore refresh** covers online players' inventories and ender chests (up to 4 players per tick,
+  at most once per jar per 20 ticks). Jar items lying on the ground, in the cursor or in open
+  containers cannot be rewritten by the API; their lore is rebuilt whenever the jar is picked up.
+- **Anvil renames** are detected by a 20-tick poll of the hands of 8 players per run, and when a
+  jar is placed. A jar item with the default name never clears a stored name.
+- **Item drops** use a helper bat that is killed with a guaranteed equipment drop (PARITY D7). It
+  needs the global `doMobLoot` game rule; when it is off, or the drop fails, the item goes into the
+  player's inventory, otherwise into the persistent deferred queue (`deferred.json`, kind
+  `drop_item`) and is dropped as soon as dropping works again. Nothing is ever discarded.
+
+### Prerequisites
+
+1. Build and start the server (`./scripts/dev.sh run`), join with an op Minecraft client in
+   survival mode on a flat area with a few loaded chunks around you.
+2. `/jar create` gives a blank jar (or craft one with 7 glass in a U shape). Have a second player
+   (or a second client) available for steps 9 and 13. Keep `debug` logging on for `WorldInAJar`:
+   every click decision is logged as `interact <pos> face=… -> <Decision>`.
+
+### 1. Placing a Jar
+
+1. Stand facing north (look at -Z) and right-click the ground with the blank jar.
+   - Expected: a glass block appears, the message `Jar placed. Right-click the side facing you to
+     enter.` is shown, the jar item is consumed. The portal (door) side is the side facing **you**
+     (south side when you look north).
+2. Missing space (`There is not enough empty space for this WxHxD jar assembly.`) cannot occur for
+   a 1x1x1 jar, because vanilla only lets you place into an empty block. Test it once plan 06
+   (combined jars) exists: place a 2x1x1 jar so that its second cell would overlap a block.
+   Until then the message builder and the footprint math are covered by unit tests
+   (`placement_origin_and_footprint_single_and_l_shape`) and the text catalogue selftest.
+3. Creative mode: place a jar bound to an existing placed jar (`/jar give`, creative, place the
+   same item twice).
+   - Expected: the item is **not** consumed; the second placement creates a **new blank jar** (a
+     different interior) with the same shape.
+
+### 2. Entering
+
+1. Right-click the **portal face** (the face you were looking at when you placed it) with an empty
+   hand: you are teleported inside the jar (no message).
+2. Right-click any other face: nothing happens (no teleport, no message).
+3. Remove the `WorldInAJar:enter` permission (`/gp`/op settings) and click the portal face:
+   - Expected: `You do not have permission to enter jars.` and the click is not cancelled.
+4. Put a full block (stone) in front of the portal face and click the portal face:
+   - Expected: `The jar door is clogged.`; remove the block and entering works again.
+5. Sneak-click the portal face with a non-jar, non-empty item: you still enter (Java parity).
+
+### 3. Exiting
+
+1. Inside the jar, right-click the **inner wall on the door side** (the barrier wall behind your
+   arrival point): you are teleported out in front of the portal.
+2. Re-enter and use `/jar exit`: same result.
+3. Re-enter, then place a stone block in front of the portal from outside using a second player
+   (or break out via `/jar admin exit`), then try both exits from inside:
+   - Expected for the wall click and for `/jar exit`: `The jar door is clogged. You cannot leave.`
+
+### 4. Breaking / Picking Up
+
+1. Break the glass of the placed jar (survival, any tool or bare hand).
+   - Expected: **all** glass of the jar disappears and a **jar item** drops on the ground (a few
+     blocks of scatter are normal). Pick it up: it has the jar name, lore (`Contains a persistent
+     miniature world`, `Footprint: …`, `Players inside: None`) and keeps the same interior.
+2. Place the item elsewhere: the jar's interior (blocks you built, a chest) is the same, and the
+   portal is on the side facing you only for a *new* jar — a moved jar keeps its original portal face.
+3. While a friend stands inside, break the jar:
+   - Expected: the friend stays inside the interior world; the dropped item's lore lists
+     `Players inside (1):` and `- <friend>`. Place it again: the friend can walk out through the
+     inner wall into the new location.
+4. Inside the interior, try to break the barrier wall in creative mode:
+   - Expected: `The glass boundary of a jar cannot be broken.` and the barrier stays.
+5. Sneak-break a **single-part** jar: normal pickup. (Combined jars: `This feature is not
+   available in this build yet.` and the broken glass block reappears — plan 06 implements it.)
+
+### 5. Portal Side
+
+1. Sneak + empty hand + right-click the portal face of a placed jar:
+   - Expected: `Portal side removed.`, a `Jar Portal Side` item drops next to the face, the portal
+     no longer works (right-click does nothing).
+2. Pick the portal side up, hold it and right-click a **side** face (not top/bottom):
+   - Expected: `Portal side installed.`, one item consumed (also in creative); that face is now the
+     portal. Right-click the same face again with another portal side: `This jar already has a
+     portal side. Remove it first.`
+3. Hold a portal side and right-click the top face: nothing happens.
+
+### 6. Persistent Anvil Name
+
+1. Rename a jar item in an anvil (`Garden`). Hold it for a second (≤ 20 ticks), then place it.
+2. `/jar list` shows `Jar "Garden"`; break the jar: the dropped item is still called `Garden`;
+   place it again: the name persists.
+
+### 7. Protection and Repair
+
+1. TNT next to a placed jar and ignite it from a distance:
+   - Expected: the glass may break briefly, but is restored within about a second; no glass item
+     drops.
+2. Place a piston (sticky or not) so that it pushes toward the jar glass and power it:
+   - Expected: the piston does not move (extend and retract are cancelled when a jar block is on
+     its push line, up to 13 blocks away).
+3. As an op, run `/setblock <x> <y> <z> air` on a glass block of a placed jar:
+   - Expected: the glass is restored (immediately if the command fires a break event, otherwise
+     within the sweep, 4 jars per tick).
+
+### 8. Item Drops When Inventory Is Full or `doMobLoot` Is Off
+
+1. `/gamerule doMobLoot false`, then break a jar:
+   - Expected: no item on the ground; the jar item is put into your inventory (it is not lost).
+2. Fill your inventory completely (36 slots) with the game rule still off, break a jar:
+   - Expected: nothing visible; `run/plugins/data/WorldInAJar/deferred.json` contains a
+     `"type": "drop_item"` entry for the jar item. Re-enable the rule (`/gamerule doMobLoot true`) and stand
+     near the spot: the item appears within a few seconds and the entry disappears.
+
+### 9. Lore of Carried Jars
+
+1. Place a jar, enter it with a friend (or as op: `/jar admin enter <name>`), then have the friend
+   stay inside while you break the jar from outside and pick the item up.
+   - Expected: the lore of the item in your inventory lists `Players inside (1):` / `- <friend>`.
+2. As op, run `/jar admin exit` as the friend (or let the friend log out).
+   - Expected: within about a second the lore of the item in your inventory changes to
+     `Players inside: None`.
+
+### 10. Selftest
+
+1. Run `/jar selftest` from the console or in game.
+   - Expected: `SELFTEST DONE ok=<N> fail=0` including `glass_state_resolved`, `face_from_eye`,
+     `piston_line_helper`, `interact_dedupe`, `integrity_sweep_idle`, `lore_idle` and
+     `drop_stack_creates_item` (its INFO line reports the `drop_stack` time, ~10 ms).

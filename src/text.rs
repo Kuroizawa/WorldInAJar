@@ -56,6 +56,23 @@ pub mod msg {
     pub const JAR_NO_LONGER_EXISTS: &str = "§cThe jar you were in no longer exists.";
     pub const ADMIN_INFO_OCCUPANTS_PREFIX: &str = "§7Occupants: §e";
 
+    // Plan 05 additions (spec03 §A.36 verbatim)
+    pub const NOT_AVAILABLE_YET: &str = FEATURE_NOT_AVAILABLE;
+    pub const INVALID_ASSEMBLY: &str = "§cThis jar has invalid assembly data.";
+    pub const JAR_STILL_BEING_CHANGED: &str = "§cThat jar is still being changed.";
+    pub const NOT_ENOUGH_SPACE_PREFIX: &str = "§cThere is not enough empty space for this ";
+    pub const NOT_ENOUGH_SPACE_SUFFIX: &str = " jar assembly.";
+    pub const JAR_PLACED: &str = "§aJar placed. Right-click the side facing you to enter.";
+    pub const BOUNDARY_CANNOT_BE_BROKEN: &str = "§cThe glass boundary of a jar cannot be broken.";
+    pub const NO_ENTER_PERMISSION: &str = "§cYou do not have permission to enter jars.";
+    pub const DOOR_CLOGGED_ENTER: &str = "§cThe jar door is clogged.";
+    pub const SPECTATOR_NOT_AVAILABLE: &str = "§cSpectator mode is not available right now.";
+    pub const PORTAL_REMOVED: &str = "§aPortal side removed.";
+    pub const ALREADY_HAS_PORTAL: &str = "§cThis jar already has a portal side. Remove it first.";
+    pub const PORTAL_NEEDS_EXPOSED_FACE: &str =
+        "§cA portal side can only be installed on an exposed face.";
+    pub const PORTAL_INSTALLED: &str = "§aPortal side installed.";
+
     /// Every constant message in this module, verified by `/jar selftest`.
     pub const ALL_CONSTANTS: &[&str] = &[
         PLAYERS_ONLY,
@@ -97,7 +114,26 @@ pub mod msg {
         JAR_WORLD_NOT_READY,
         JAR_NO_LONGER_EXISTS,
         ADMIN_INFO_OCCUPANTS_PREFIX,
+        INVALID_ASSEMBLY,
+        JAR_STILL_BEING_CHANGED,
+        NOT_ENOUGH_SPACE_PREFIX,
+        NOT_ENOUGH_SPACE_SUFFIX,
+        JAR_PLACED,
+        BOUNDARY_CANNOT_BE_BROKEN,
+        NO_ENTER_PERMISSION,
+        DOOR_CLOGGED_ENTER,
+        SPECTATOR_NOT_AVAILABLE,
+        PORTAL_REMOVED,
+        ALREADY_HAS_PORTAL,
+        PORTAL_NEEDS_EXPOSED_FACE,
+        PORTAL_INSTALLED,
     ];
+
+    /// Formats `§cThere is not enough empty space for this <W>x<H>x<D> jar assembly.`.
+    #[must_use]
+    pub fn not_enough_space(w: i32, h: i32, d: i32) -> String {
+        format!("{NOT_ENOUGH_SPACE_PREFIX}{w}x{h}x{d}{NOT_ENOUGH_SPACE_SUFFIX}")
+    }
 
     /// Formats `§aGave a World Jar to <name>.`.
     #[must_use]

@@ -191,6 +191,25 @@ pub fn run(server: &Server) {
     );
     bench_4096_block_reads(server);
 
+    // Plan 05 checks.
+    record_check(&mut ok, &mut fail, "glass_state_resolved", check_glass_state_resolved());
+    record_check(&mut ok, &mut fail, "face_from_eye", check_face_from_eye());
+    record_check(&mut ok, &mut fail, "piston_line_helper", check_piston_line_helper());
+    record_check(&mut ok, &mut fail, "interact_dedupe", check_interact_dedupe());
+    record_check(
+        &mut ok,
+        &mut fail,
+        "integrity_sweep_idle",
+        check_integrity_sweep_idle(server),
+    );
+    record_check(&mut ok, &mut fail, "lore_idle", check_lore_idle(server));
+    record_check(
+        &mut ok,
+        &mut fail,
+        "drop_stack_creates_item",
+        check_drop_stack_creates_item(server),
+    );
+
     // Kick off async compose_job_runs before installing ACTIVE_RUN (ComposeDone runs on next tick).
     let (compose_done, pending_compose) = match start_compose_job_check(server) {
         Ok(pending) => (false, Some(pending)),
@@ -1188,4 +1207,246 @@ fn bench_4096_block_reads(server: &Server) {
     info!(
         "SELFTEST INFO block_read_4096_bench: loaded={loaded} total_us={total_us} per_read_ns={per_read_ns} checksum={acc}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plan 05 checks
+// ---------------------------------------------------------------------------------------------
+
+fn check_glass_state_resolved() -> Result<(), String> {
+    let id = palette::glass_state_id().ok_or("glass state id did not resolve")?;
+    let info = api_world::block_state_to_info(id).ok_or("block_state_to_info returned None")?;
+    if info.name != "minecraft:glass" {
+        return Err(format!("state {id} is '{}', expected minecraft:glass", info.name));
+    }
+    if palette::glass_state_id() != Some(id) {
+        return Err("cached glass state id changed".to_owned());
+    }
+    info!("SELFTEST INFO glass_state_resolved: state_id={id}");
+    Ok(())
+}
+
+fn check_face_from_eye() -> Result<(), String> {
+    use pumpkin_plugin_api::BlockDirection;
+
+    use crate::listener::interact::face_from_direction;
+    let pairs = [
+        (BlockDirection::Down, Face::Down),
+        (BlockDirection::Up, Face::Up),
+        (BlockDirection::North, Face::North),
+        (BlockDirection::South, Face::South),
+        (BlockDirection::West, Face::West),
+        (BlockDirection::East, Face::East),
+    ];
+    for (dir, face) in &pairs {
+        if face_from_direction(dir) != *face {
+            return Err(format!("host direction mapped to the wrong face for {}", face.name()));
+        }
+    }
+    let b = [10, 64, -20];
+    let cases = [
+        ([13.0, 64.5, -19.5], Face::East),
+        ([7.0, 64.5, -19.5], Face::West),
+        ([10.5, 64.5, -16.0], Face::South),
+        ([10.5, 64.5, -23.0], Face::North),
+        ([10.5, 67.5, -19.5], Face::Up),
+        ([10.5, 61.0, -19.5], Face::Down),
+    ];
+    for (eye, want) in cases {
+        let got = wiaj_core::interaction::face_from_eye(eye, b);
+        if got != want {
+            return Err(format!("face_from_eye({eye:?}) = {} expected {}", got.name(), want.name()));
+        }
+    }
+    Ok(())
+}
+
+fn check_piston_line_helper() -> Result<(), String> {
+    use wiaj_core::interaction::piston_may_touch;
+    let piston = [100, 70, 100];
+    let target = [100, 70, 113];
+    if !piston_may_touch(piston, Face::South, |p| p == target) {
+        return Err("block 13 away on the push line must be detected".to_owned());
+    }
+    if piston_may_touch(piston, Face::South, |p| p == [100, 70, 114]) {
+        return Err("block 14 away must not be detected".to_owned());
+    }
+    if piston_may_touch(piston, Face::North, |p| p == target) {
+        return Err("opposite direction must not be detected".to_owned());
+    }
+    // Plugin path: event direction strings are `Debug` names of the host enum ("North"), and an
+    // empty footprint index never blocks.
+    let far = [-29_000_000, 2, -29_000_000];
+    for name in ["Down", "Up", "North", "South", "West", "East"] {
+        if Face::from_name(name).is_none() {
+            return Err(format!("direction '{name}' does not parse"));
+        }
+        if crate::listener::protect::piston_blocked(far, name) {
+            return Err(format!("piston at {far:?} facing {name} must not be blocked"));
+        }
+    }
+    if crate::listener::protect::piston_blocked(far, "Sideways") {
+        return Err("unknown direction must not block".to_owned());
+    }
+    Ok(())
+}
+
+fn check_interact_dedupe() -> Result<(), String> {
+    use crate::listener::interact::{forget_click, recall_click, remember_click};
+    use wiaj_core::interaction::{ClickContext, ClickDecision, HeldItemKind, decide_click};
+
+    let player = PlayerId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_0005);
+    forget_click(player);
+    let tick = state::current_tick();
+    if recall_click(player, tick).is_some() {
+        return Err("fresh player has a remembered click".to_owned());
+    }
+    // First event decides (cancel) -> the 2nd..4th events of the same tick repeat the decision.
+    let ctx = ClickContext {
+        sneaking: false,
+        face: Face::North,
+        held: HeldItemKind::Empty,
+        on_placed_jar: true,
+        jar_ready: true,
+        clicked_portal: true,
+        has_enter_permission: true,
+        interior_built: true,
+        door_clogged: false,
+        on_exit_wall: false,
+        inside_jar_placed: true,
+    };
+    let first = decide_click(&ctx);
+    if first != ClickDecision::Enter {
+        return Err(format!("expected Enter, got {first:?}"));
+    }
+    remember_click(player, tick, first.should_cancel());
+    for _ in 0..3 {
+        if recall_click(player, tick) != Some(true) {
+            return Err("repeat event in the same tick did not recall the cancel decision".to_owned());
+        }
+    }
+    if recall_click(player, tick.saturating_add(1)).is_some() {
+        return Err("decision leaked into the next tick".to_owned());
+    }
+    // A no-permission first decision is NOT cancelled and is recalled as such.
+    let denied = decide_click(&ClickContext {
+        has_enter_permission: false,
+        ..ctx
+    });
+    remember_click(player, tick, denied.should_cancel());
+    if recall_click(player, tick) != Some(false) {
+        return Err("no-permission decision must recall as not cancelled".to_owned());
+    }
+    forget_click(player);
+    Ok(())
+}
+
+fn check_integrity_sweep_idle(server: &Server) -> Result<(), String> {
+    if state::with_repo(|r| r.has_placed_jars()).unwrap_or(false) {
+        info!("SELFTEST INFO integrity_sweep_idle: placed jars exist, idle assertion skipped");
+        return Ok(());
+    }
+    let before = state::with_listener(|l| (l.integrity_cursor, l.sweep_ids.len()));
+    let mut budget = Budget::new(Instant::now() + Duration::from_millis(5), u32::MAX);
+    let start = Instant::now();
+    for _ in 0..1000 {
+        crate::listener::protect::tick_integrity_sweep(server, &mut budget);
+    }
+    let per_call_ns = start.elapsed().as_nanos() / 1000;
+    let after = state::with_listener(|l| (l.integrity_cursor, l.sweep_ids.len()));
+    if before != after {
+        return Err(format!("idle sweep changed state {before:?} -> {after:?}"));
+    }
+    // A host call costs >= 100 ns; anything with host calls would be far above this bound.
+    if per_call_ns > 20_000 {
+        return Err(format!("idle sweep took {per_call_ns} ns per call"));
+    }
+    info!("SELFTEST INFO integrity_sweep_idle: {per_call_ns} ns per call, no host call");
+    Ok(())
+}
+
+fn check_lore_idle(server: &Server) -> Result<(), String> {
+    let pending = state::with_lore(|l| l.pending.len() + usize::from(l.active_batch.is_some()))
+        .unwrap_or(0);
+    if pending != 0 {
+        info!("SELFTEST INFO lore_idle: {pending} refresh request(s) pending, assertion skipped");
+        return Ok(());
+    }
+    let mut budget = Budget::new(Instant::now() + Duration::from_millis(5), u32::MAX);
+    let start = Instant::now();
+    for _ in 0..1000 {
+        crate::lore::tick_lore(server, &mut budget);
+    }
+    let per_call_ns = start.elapsed().as_nanos() / 1000;
+    if per_call_ns > 20_000 {
+        return Err(format!("idle lore tick took {per_call_ns} ns per call"));
+    }
+    // Throttle/dedupe: two requests for the same jar queue exactly once.
+    let id = JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_0006);
+    crate::lore::request_refresh(id);
+    crate::lore::request_refresh(id);
+    let queued = state::with_lore(|l| l.pending.iter().filter(|j| **j == id).count()).unwrap_or(0);
+    state::with_lore(|l| {
+        l.pending.retain(|j| *j != id);
+        l.pending_set.remove(&id);
+    });
+    if queued != 1 {
+        return Err(format!("duplicate refresh request queued {queued} times"));
+    }
+    Ok(())
+}
+
+fn check_drop_stack_creates_item(server: &Server) -> Result<(), String> {
+    use pumpkin_plugin_api::{EntityType, GameRule};
+
+    let world = server
+        .get_all_worlds()
+        .into_iter()
+        .next()
+        .ok_or("no world available")?;
+    if world.get_game_rule_bool(GameRule::MobDrops) == Some(false) {
+        info!("SELFTEST INFO drop_stack_creates_item: doMobLoot is off, check skipped");
+        return Ok(());
+    }
+    let pos = [5000.5, 90.0, 5000.5];
+    let near = |e: &pumpkin_plugin_api::Entity| {
+        if !matches!(e.get_type(), EntityType::Item) {
+            return false;
+        }
+        let p = e.get_position();
+        (p.0 - pos[0]).abs() <= 2.0 && (p.1 - pos[1]).abs() <= 2.0 && (p.2 - pos[2]).abs() <= 2.0
+    };
+    let initial_total = world.get_entities().len();
+    let initial_items = world.get_entities().iter().filter(|e| near(e)).count();
+
+    let name = world.get_name();
+    let start = Instant::now();
+    let result = crate::drop::drop_stack(server, &name, pos, items::make_blank_jar, true);
+    let elapsed = start.elapsed();
+    info!("SELFTEST INFO drop_stack_creates_item: drop_stack took {elapsed:?} -> {result:?}");
+    if let crate::drop::DropResult::Failed(reason) = result {
+        return Err(format!("drop_stack failed: {reason}"));
+    }
+
+    let after: Vec<pumpkin_plugin_api::Entity> =
+        world.get_entities().into_iter().filter(|e| near(e)).collect();
+    let created = after.len().saturating_sub(initial_items);
+    for e in &after {
+        e.remove();
+    }
+    let final_total = world.get_entities().len();
+    let helpers_left = state::with_drop(|d| d.helper_entities.len()).unwrap_or(0);
+    if created != 1 {
+        return Err(format!("{created} item entities created near the drop position, expected 1"));
+    }
+    if final_total != initial_total.saturating_sub(initial_items) {
+        return Err(format!(
+            "entity count {final_total} after cleanup, expected {} (helper left behind?)",
+            initial_total.saturating_sub(initial_items)
+        ));
+    }
+    if helpers_left != 0 {
+        return Err(format!("{helpers_left} helper id(s) still tracked"));
+    }
+    Ok(())
 }

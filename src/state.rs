@@ -221,6 +221,54 @@ impl Default for TickState {
     }
 }
 
+/// Cross-plan hook state (Plan 05 A: combination reservation set).
+#[derive(Debug, Default)]
+pub struct HooksState {
+    pub reserved: HashSet<JarId>,
+}
+
+/// Runtime state for the death-drop item spawning helper (Plan 05 B1–B2).
+#[derive(Debug, Default)]
+pub struct DropState {
+    /// Live helper entity ids currently being used for `drop_stack` (ignored by entity handlers).
+    pub helper_entities: HashSet<u32>,
+    /// Cached `(tick, doMobLoot_enabled)` refreshed every 200 ticks.
+    pub mob_loot_cache: Option<(u64, bool)>,
+    /// Xorshift64 PRNG state for natural item drop offset and velocity.
+    pub prng_state: u64,
+}
+
+/// Per-player interact deduplication, integrity sweep cursor, and rename-poll cursor (Plan 05 E–F).
+#[derive(Debug, Default)]
+pub struct ListenerState {
+    /// Last handled right-click-block `(tick, cancelled)` per player (Plan 05 E1).
+    pub interact_dedupe: HashMap<PlayerId, (u64, bool)>,
+    /// Round-robin cursor into `sweep_ids` for the periodic glass integrity sweep (Plan 05 F3).
+    pub integrity_cursor: usize,
+    /// Round-robin cursor over online players for the 20-tick anvil rename poll (Plan 05 F2).
+    pub rename_cursor: usize,
+    /// Placed jar ids of the current integrity-sweep cycle (refilled when exhausted).
+    pub sweep_ids: Vec<JarId>,
+    /// Jars whose glass was just broken by a player: `jar -> tick`; the sweep skips them until
+    /// the `AfterBreak` job ran (Plan 05 D1/F3).
+    pub pending_breaks: HashMap<JarId, u64>,
+    /// Last tick the rename poll ran.
+    pub rename_last_tick: u64,
+}
+
+/// Occupant-lore refresh request queue and per-jar throttle state (Plan 05 G).
+#[derive(Debug, Default)]
+pub struct LoreState {
+    /// Jars awaiting an occupant-lore refresh across online player inventories.
+    pub pending: VecDeque<JarId>,
+    /// O(1) membership index mirroring `pending`.
+    pub pending_set: HashSet<JarId>,
+    /// Last tick each jar's refresh was initiated (throttled to at most once per 20 ticks).
+    pub last_refresh_tick: HashMap<JarId, u64>,
+    /// Active multi-tick refresh batch: `(jars_and_names, next_player_index)`.
+    pub active_batch: Option<(HashMap<JarId, Vec<String>>, usize)>,
+}
+
 struct State {
     data_folder: String,
     config: Mutex<Arc<Config>>,
@@ -233,6 +281,10 @@ struct State {
     palette: Mutex<PaletteState>,
     storage: Mutex<StorageState>,
     tick: Mutex<TickState>,
+    hooks: Mutex<HooksState>,
+    drop: Mutex<DropState>,
+    listener: Mutex<ListenerState>,
+    lore: Mutex<LoreState>,
     current_tick: AtomicU64,
 }
 
@@ -252,6 +304,10 @@ pub fn init(data_folder: String) -> Result<(), String> {
         palette: Mutex::new(PaletteState::default()),
         storage: Mutex::new(StorageState::default()),
         tick: Mutex::new(TickState::default()),
+        hooks: Mutex::new(HooksState::default()),
+        drop: Mutex::new(DropState::default()),
+        listener: Mutex::new(ListenerState::default()),
+        lore: Mutex::new(LoreState::default()),
         current_tick: AtomicU64::new(0),
     };
     STATE
@@ -376,6 +432,42 @@ pub fn with_storage<R>(f: impl FnOnce(&mut StorageState) -> R) -> Option<R> {
 pub fn with_tick<R>(f: impl FnOnce(&mut TickState) -> R) -> Option<R> {
     let s = STATE.get()?;
     let mut guard = s.tick.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`HooksState`].
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function.
+pub fn with_hooks<R>(f: impl FnOnce(&mut HooksState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.hooks.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`DropState`].
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function.
+pub fn with_drop<R>(f: impl FnOnce(&mut DropState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.drop.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`ListenerState`].
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function.
+pub fn with_listener<R>(f: impl FnOnce(&mut ListenerState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.listener.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`LoreState`].
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function.
+pub fn with_lore<R>(f: impl FnOnce(&mut LoreState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.lore.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(&mut guard))
 }
 

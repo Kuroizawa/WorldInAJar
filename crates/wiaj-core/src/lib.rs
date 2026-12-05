@@ -29,6 +29,7 @@ pub mod doorway;
 pub mod error;
 pub mod face;
 pub mod ids;
+pub mod interaction;
 pub mod interior_geo;
 pub mod item_codec;
 pub mod layout;
@@ -58,6 +59,10 @@ mod send_sync_check {
         assert_send_sync::<crate::face::Face>();
         assert_send_sync::<crate::ids::JarId>();
         assert_send_sync::<crate::ids::PlayerId>();
+        assert_send_sync::<crate::interaction::PortalInstallValidation>();
+        assert_send_sync::<crate::interaction::HeldItemKind>();
+        assert_send_sync::<crate::interaction::ClickContext>();
+        assert_send_sync::<crate::interaction::ClickDecision>();
         assert_send_sync::<crate::layout::Cell>();
         assert_send_sync::<crate::interior_geo::DoorInfo>();
         assert_send_sync::<crate::interior_geo::CellGeo>();

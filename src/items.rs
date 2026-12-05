@@ -172,17 +172,109 @@ pub fn custom_name_plain(stack: &ItemStack) -> Option<String> {
     stack.get_custom_name().map(|tc| tc.get_text())
 }
 
-fn is_empty_slot(item: Option<ItemStack>) -> bool {
-    match item {
+/// Returns the user-set anvil custom name for a jar item, or `None` if unnamed / default display
+/// name / blank (Plan 05 C1, F2, spec03 §A.22).
+#[must_use]
+pub fn effective_custom_name(stack: &ItemStack, assembly: &JarAssembly) -> Option<String> {
+    let plain = custom_name_plain(stack)?;
+    if plain.trim().is_empty() {
+        return None;
+    }
+    let normalized = assembly
+        .normalized()
+        .unwrap_or_else(|_| JarAssembly::single());
+    let default_name = item_codec::display_name(&normalized, None);
+    if plain == default_name {
+        None
+    } else {
+        Some(plain)
+    }
+}
+
+/// Returns `true` if `stack` is absent, has zero count, or is air.
+#[must_use]
+pub fn is_empty_stack(stack: Option<&ItemStack>) -> bool {
+    match stack {
         None => true,
-        Some(stack) => {
-            if stack.get_count() == 0 {
+        Some(s) => {
+            if s.get_count() == 0 {
                 return true;
             }
-            let key = stack.get_registry_key();
+            let key = s.get_registry_key();
             key == "air" || key == "minecraft:air"
         }
     }
+}
+
+/// Returns the item's registry key stripped of any `"minecraft:"` prefix.
+#[must_use]
+pub fn normalized_item_key(stack: &ItemStack) -> String {
+    let key = stack.get_registry_key();
+    key.strip_prefix("minecraft:").unwrap_or(&key).to_owned()
+}
+
+/// Updates the occupant-list lore on a bound jar item if it changed (spec01 §13.4, Plan 05 G).
+///
+/// Returns `true` if `stack` was mutated and should be written back to its inventory slot.
+pub fn update_occupants(stack: &ItemStack, occupants: &[String]) -> bool {
+    let Some(id) = jar_id(stack) else {
+        return false;
+    };
+    let Some(assembly) = jar_assembly(stack) else {
+        return false;
+    };
+    let current_lore: Vec<String> = stack
+        .get_lore()
+        .into_iter()
+        .map(|tc| tc.get_text())
+        .collect();
+    let current_ref = if current_lore.is_empty() {
+        None
+    } else {
+        Some(current_lore.as_slice())
+    };
+    let Some(updated) = lore::updated_lore_if_changed(Some(id), &assembly, occupants, current_ref)
+    else {
+        return false;
+    };
+    let components: Vec<_> = updated.into_iter().map(|line| text::legacy(&line)).collect();
+    stack.set_lore(components);
+    true
+}
+
+/// Consumes one item from `player`'s main hand in every game mode (spec03 §A.29 step 5).
+pub fn consume_main_hand(player: &Player) {
+    use pumpkin_plugin_api::common::Hand;
+
+    let Some(stack) = player.get_item_in_hand(Hand::Right) else {
+        return;
+    };
+    let count = stack.get_count();
+    if count <= 1 {
+        player.set_item_in_hand(Hand::Right, None);
+    } else {
+        stack.set_count(count - 1);
+        player.set_item_in_hand(Hand::Right, Some(stack));
+    }
+}
+
+/// Serializes a live [`ItemStack`] into a persistent [`wiaj_core::deferred::ItemBlob`] (Plan 05 B2).
+#[must_use]
+pub fn item_stack_to_blob(stack: &ItemStack) -> wiaj_core::deferred::ItemBlob {
+    let components = stack
+        .get_components()
+        .into_iter()
+        .map(|dcv| (crate::deferred::data_component_name(dcv.component).to_owned(), dcv.value))
+        .collect();
+    wiaj_core::deferred::ItemBlob {
+        key: stack.get_registry_key(),
+        count: stack.get_count(),
+        components,
+    }
+}
+
+fn is_empty_slot(item: Option<ItemStack>) -> bool {
+    is_empty_stack(item.as_ref())
 }
 
 /// Places a freshly built item into the first empty slot in `0..36` (hotbar first).

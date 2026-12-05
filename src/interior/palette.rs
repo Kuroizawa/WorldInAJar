@@ -9,10 +9,27 @@
 //! - Unknown state ids return `"minecraft:air"` from `world::block_state_to_info`; any non-zero
 //!   state id mapping to `"minecraft:air"` is treated as unknown (`None`).
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use pumpkin_plugin_api::world;
 use wiaj_core::snapshot_codec::{format_block_state, parse_block_state};
 
 use crate::state;
+
+const UNRESOLVED_GLASS_STATE: u32 = u32::MAX;
+static GLASS_STATE_ID: AtomicU32 = AtomicU32::new(UNRESOLVED_GLASS_STATE);
+
+/// Resolves and caches the runtime block state id for `minecraft:glass` (Plan 05 C1, I).
+#[must_use]
+pub fn glass_state_id() -> Option<u16> {
+    let cached = GLASS_STATE_ID.load(Ordering::Acquire);
+    if cached != UNRESOLVED_GLASS_STATE {
+        return u16::try_from(cached).ok();
+    }
+    let id = world::resolve_block_state("minecraft:glass", &[])?;
+    GLASS_STATE_ID.store(u32::from(id), Ordering::Release);
+    Some(id)
+}
 
 /// Translates a runtime block state id into its canonical sorted block state string
 /// (`minecraft:oak_stairs[facing=east,half=bottom]`), caching the result per server run.

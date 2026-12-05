@@ -204,7 +204,7 @@ pub fn probe_now(server: &Server, budget: &mut Budget) -> u32 {
             }
 
             actions_applied = actions_applied.saturating_add(1);
-            match apply_entry(world, cx, cz, &mut entry) {
+            match apply_entry(server, world_name, world, cx, cz, &mut entry) {
                 ApplyOutcome::Applied => {}
                 ApplyOutcome::Retry => {
                     entry.attempts = entry.attempts.saturating_add(1);
@@ -283,7 +283,14 @@ fn cached_view_distance(server: &Server, now: u64) -> i32 {
     fresh
 }
 
-fn apply_entry(world: &World, loaded_cx: i32, loaded_cz: i32, entry: &mut Entry) -> ApplyOutcome {
+fn apply_entry(
+    server: &Server,
+    world_name: &str,
+    world: &World,
+    loaded_cx: i32,
+    loaded_cz: i32,
+    entry: &mut Entry,
+) -> ApplyOutcome {
     match &mut entry.action {
         Action::SetBlock { pos, state } => {
             let Some(state_id) = palette::string_to_state(state) else {
@@ -380,6 +387,26 @@ fn apply_entry(world: &World, loaded_cx: i32, loaded_cz: i32, entry: &mut Entry)
             item,
             fallback: _,
         } => apply_insert_item(world, *pos, item),
+        Action::DropItem { pos, item } => apply_drop_item(server, world_name, *pos, item),
+    }
+}
+
+fn apply_drop_item(
+    server: &Server,
+    world_name: &str,
+    pos: [f64; 3],
+    item: &ItemBlob,
+) -> ApplyOutcome {
+    if item.count == 0 {
+        return ApplyOutcome::Applied;
+    }
+    let stack = match build_item_stack(item, item.count) {
+        Ok(s) => s,
+        Err(reason) => return ApplyOutcome::Stuck(reason),
+    };
+    match crate::drop::drop_stack(server, world_name, pos, move || stack, true) {
+        crate::drop::DropResult::Dropped => ApplyOutcome::Applied,
+        crate::drop::DropResult::Failed(_) => ApplyOutcome::Retry,
     }
 }
 
@@ -838,4 +865,133 @@ pub fn parse_data_component(key: &str) -> Option<DataComponent> {
         "cushion_color" => DataComponent::CushionColor,
         _ => return None,
     })
+}
+
+/// Converts a `DataComponent` enum variant to its Minecraft component name (Plan 05 B2).
+#[must_use]
+pub const fn data_component_name(component: DataComponent) -> &'static str {
+    match component {
+        DataComponent::CustomData => "custom_data",
+        DataComponent::MaxStackSize => "max_stack_size",
+        DataComponent::MaxDamage => "max_damage",
+        DataComponent::Damage => "damage",
+        DataComponent::Unbreakable => "unbreakable",
+        DataComponent::UseEffects => "use_effects",
+        DataComponent::CustomName => "custom_name",
+        DataComponent::MinimumAttackCharge => "minimum_attack_charge",
+        DataComponent::DamageType => "damage_type",
+        DataComponent::ItemName => "item_name",
+        DataComponent::ItemModel => "item_model",
+        DataComponent::Lore => "lore",
+        DataComponent::Rarity => "rarity",
+        DataComponent::Enchantments => "enchantments",
+        DataComponent::CanPlaceOn => "can_place_on",
+        DataComponent::CanBreak => "can_break",
+        DataComponent::AttributeModifiers => "attribute_modifiers",
+        DataComponent::CustomModelData => "custom_model_data",
+        DataComponent::TooltipDisplay => "tooltip_display",
+        DataComponent::RepairCost => "repair_cost",
+        DataComponent::CreativeSlotLock => "creative_slot_lock",
+        DataComponent::EnchantmentGlintOverride => "enchantment_glint_override",
+        DataComponent::IntangibleProjectile => "intangible_projectile",
+        DataComponent::Food => "food",
+        DataComponent::Consumable => "consumable",
+        DataComponent::UseRemainder => "use_remainder",
+        DataComponent::UseCooldown => "use_cooldown",
+        DataComponent::DamageResistant => "damage_resistant",
+        DataComponent::Tool => "tool",
+        DataComponent::Weapon => "weapon",
+        DataComponent::AttackRange => "attack_range",
+        DataComponent::Enchantable => "enchantable",
+        DataComponent::Equippable => "equippable",
+        DataComponent::Repairable => "repairable",
+        DataComponent::Glider => "glider",
+        DataComponent::TooltipStyle => "tooltip_style",
+        DataComponent::DeathProtection => "death_protection",
+        DataComponent::BlocksAttacks => "blocks_attacks",
+        DataComponent::PiercingWeapon => "piercing_weapon",
+        DataComponent::KineticWeapon => "kinetic_weapon",
+        DataComponent::AttackAnimation => "attack_animation",
+        DataComponent::InteractAnimation => "interact_animation",
+        DataComponent::AdditionalTradeCost => "additional_trade_cost",
+        DataComponent::BlockTransformer => "block_transformer",
+        DataComponent::VillagerFood => "villager_food",
+        DataComponent::StoredEnchantments => "stored_enchantments",
+        DataComponent::Dye => "dye",
+        DataComponent::DyedColor => "dyed_color",
+        DataComponent::MapId => "map_id",
+        DataComponent::MapDecorations => "map_decorations",
+        DataComponent::MapPostProcessing => "map_post_processing",
+        DataComponent::ChargedProjectiles => "charged_projectiles",
+        DataComponent::BundleContents => "bundle_contents",
+        DataComponent::PotionContents => "potion_contents",
+        DataComponent::PotionDurationScale => "potion_duration_scale",
+        DataComponent::SuspiciousStewEffects => "suspicious_stew_effects",
+        DataComponent::WritableBookContent => "writable_book_content",
+        DataComponent::WrittenBookContent => "written_book_content",
+        DataComponent::Trim => "trim",
+        DataComponent::DebugStickState => "debug_stick_state",
+        DataComponent::EntityData => "entity_data",
+        DataComponent::BucketEntityData => "bucket_entity_data",
+        DataComponent::BlockEntityData => "block_entity_data",
+        DataComponent::Instrument => "instrument",
+        DataComponent::ProvidesTrimMaterial => "provides_trim_material",
+        DataComponent::OminousBottleAmplifier => "ominous_bottle_amplifier",
+        DataComponent::JukeboxPlayable => "jukebox_playable",
+        DataComponent::ProvidesBannerPatterns => "provides_banner_patterns",
+        DataComponent::Recipes => "recipes",
+        DataComponent::LodestoneTracker => "lodestone_tracker",
+        DataComponent::FireworkExplosion => "firework_explosion",
+        DataComponent::Fireworks => "fireworks",
+        DataComponent::Profile => "profile",
+        DataComponent::NoteBlockSound => "note_block_sound",
+        DataComponent::BannerPatterns => "banner_patterns",
+        DataComponent::BaseColor => "base_color",
+        DataComponent::PotDecorations => "pot_decorations",
+        DataComponent::Container => "container",
+        DataComponent::BlockState => "block_state",
+        DataComponent::Bees => "bees",
+        DataComponent::SulfurCubeContent => "sulfur_cube_content",
+        DataComponent::Lock => "lock",
+        DataComponent::ContainerLoot => "container_loot",
+        DataComponent::BreakSound => "break_sound",
+        DataComponent::Compostable => "compostable",
+        DataComponent::CookingFuel => "cooking_fuel",
+        DataComponent::BrewingFuel => "brewing_fuel",
+        DataComponent::MobVisibility => "mob_visibility",
+        DataComponent::VillagerVariant => "villager_variant",
+        DataComponent::WolfVariant => "wolf_variant",
+        DataComponent::WolfSoundVariant => "wolf_sound_variant",
+        DataComponent::WolfCollar => "wolf_collar",
+        DataComponent::FoxVariant => "fox_variant",
+        DataComponent::SalmonSize => "salmon_size",
+        DataComponent::ParrotVariant => "parrot_variant",
+        DataComponent::TropicalFishPattern => "tropical_fish_pattern",
+        DataComponent::TropicalFishBaseColor => "tropical_fish_base_color",
+        DataComponent::TropicalFishPatternColor => "tropical_fish_pattern_color",
+        DataComponent::MooshroomVariant => "mooshroom_variant",
+        DataComponent::RabbitVariant => "rabbit_variant",
+        DataComponent::PigVariant => "pig_variant",
+        DataComponent::PigSoundVariant => "pig_sound_variant",
+        DataComponent::CowVariant => "cow_variant",
+        DataComponent::CowSoundVariant => "cow_sound_variant",
+        DataComponent::ChickenVariant => "chicken_variant",
+        DataComponent::ChickenSoundVariant => "chicken_sound_variant",
+        DataComponent::ZombieNautilusVariant => "zombie_nautilus_variant",
+        DataComponent::FrogVariant => "frog_variant",
+        DataComponent::HorseVariant => "horse_variant",
+        DataComponent::PaintingVariant => "painting_variant",
+        DataComponent::LlamaVariant => "llama_variant",
+        DataComponent::AxolotlVariant => "axolotl_variant",
+        DataComponent::CatVariant => "cat_variant",
+        DataComponent::CatSoundVariant => "cat_sound_variant",
+        DataComponent::CatCollar => "cat_collar",
+        DataComponent::SheepColor => "sheep_color",
+        DataComponent::ShulkerColor => "shulker_color",
+        DataComponent::ProvidesPotteryPattern => "provides_pottery_pattern",
+        DataComponent::SignTextFront => "sign_text_front",
+        DataComponent::SignTextBack => "sign_text_back",
+        DataComponent::Waxed => "waxed",
+        DataComponent::CushionColor => "cushion_color",
+    }
 }

@@ -1,0 +1,125 @@
+//! Cross-plan hooks and combination reservation set (Plan 05 A).
+//!
+//! All `preview::*` and `spectator::*` bodies are stubs in Plan 05 and will be filled in by
+//! Plans 06 and 07. The combination reservation set (`reserve` / `release` / `is_reserved`) is
+//! live and guards in-progress attach/detach operations against concurrent place, break, interact,
+//! and integrity-sweep actions.
+
+use wiaj_core::ids::JarId;
+
+use crate::state;
+
+/// Preview-service hooks (filled in by Plan 07).
+pub mod preview {
+    use wiaj_core::ids::JarId;
+
+    /// Whether the preview service wants block-change notifications (Plan 07 flips this).
+    ///
+    /// Handlers on the hot place/break paths only resolve the world name for
+    /// [`transport_block`] when this is `true`, so unrelated blocks cost no host call.
+    #[inline]
+    #[must_use]
+    pub const fn active() -> bool {
+        false
+    }
+
+    /// Java: `PreviewService.transportBlock` (Plan 07).
+    #[inline]
+    pub fn transport_block(_world: &str, _pos: [i32; 3]) {}
+
+    /// Java: `PreviewService.invalidate` (Plan 07).
+    #[inline]
+    pub fn invalidate(_jar: JarId) {}
+
+    /// Java: `PreviewService.refresh` (Plan 07).
+    #[inline]
+    pub fn refresh(_jar: JarId) {}
+
+    /// Java: `PreviewService.remove` (Plan 07).
+    #[inline]
+    #[allow(dead_code)]
+    pub fn remove(_jar: JarId) {}
+
+    /// Java: `PreviewService.seal` (Plan 07).
+    #[inline]
+    pub fn seal(_jar: JarId) {}
+}
+
+/// Spectator-service hooks (filled in by Plan 06).
+pub mod spectator {
+    use pumpkin_plugin_api::Player;
+    use wiaj_core::ids::JarId;
+    use wiaj_core::record::JarRecord;
+
+    /// Result of attempting to start follow-carrier spectator mode on a carried jar.
+    ///
+    /// Java: `SpectatorService.StartResult`.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    #[allow(dead_code)]
+    pub enum SpectatorStart {
+        Started,
+        Unavailable,
+        NoCarrier,
+    }
+
+    /// Java: `SpectatorService.placed` (Plan 06).
+    #[inline]
+    pub fn placed(_jar: JarId) {}
+
+    /// Java: `SpectatorService.deleted` (Plan 06).
+    #[inline]
+    #[allow(dead_code)]
+    pub fn deleted(_jar: JarId) {}
+
+    /// Java: `SpectatorService.tryStart` (Plan 06).
+    #[inline]
+    #[must_use]
+    pub fn try_start(_player: &Player, _jar: &JarRecord) -> SpectatorStart {
+        SpectatorStart::NoCarrier
+    }
+}
+
+/// Atomically reserves `first` (and optionally `second`) for an in-progress combination or
+/// detachment operation (spec03 §A.31 `reserveCombination`).
+///
+/// Returns `false` without mutating the set if either id is already reserved.
+#[allow(dead_code)]
+#[must_use]
+pub fn reserve(first: JarId, second: Option<JarId>) -> bool {
+    state::with_hooks(|h| {
+        if h.reserved.contains(&first) {
+            return false;
+        }
+        if let Some(other) = second
+            && other != first
+            && h.reserved.contains(&other)
+        {
+            return false;
+        }
+        h.reserved.insert(first);
+        if let Some(other) = second {
+            h.reserved.insert(other);
+        }
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Releases `first` (and optionally `second`) from the combination reservation set
+/// (spec03 §A.31 `releaseCombination`).
+#[allow(dead_code)]
+pub fn release(first: JarId, second: Option<JarId>) {
+    state::with_hooks(|h| {
+        h.reserved.remove(&first);
+        if let Some(other) = second {
+            h.reserved.remove(&other);
+        }
+    });
+    // plan 06: schedule checkDeletedNextTick for released ids.
+}
+
+/// Returns whether `jar` is currently reserved by an in-progress attach/detach operation.
+#[must_use]
+pub fn is_reserved(jar: JarId) -> bool {
+    state::with_hooks(|h| h.reserved.contains(&jar)).unwrap_or(false)
+}

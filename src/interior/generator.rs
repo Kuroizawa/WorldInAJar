@@ -37,6 +37,14 @@ static BARRIER_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_STRIDE: AtomicI32 = AtomicI32::new(320);
 static ACTIVE_GAP: AtomicI32 = AtomicI32::new(24);
 static ACTIVE_BASE_Y: AtomicI32 = AtomicI32::new(64);
+/// Exclusive upper Y bound (`min_y + height`) observed from the interior world's `ChunkBuffer`.
+static INTERIOR_MAX_Y: AtomicI32 = AtomicI32::new(320);
+
+/// Returns the cached exclusive upper Y bound of the interior world (default `320`).
+#[must_use]
+pub fn interior_max_y() -> i32 {
+    INTERIOR_MAX_Y.load(Ordering::Relaxed)
+}
 
 /// Updates the lock-free layout parameters read by [`InteriorGenerator`].
 pub fn set_active_layout(layout: LayoutConfig) {
@@ -109,6 +117,12 @@ impl ChunkGenerator for InteriorGenerator {
         let height = buffer.height();
         if height == 0 {
             return;
+        }
+        if let Some(excl_max_y) = i64::from(min_y)
+            .checked_add(i64::from(height))
+            .and_then(|v| i32::try_from(v).ok())
+        {
+            INTERIOR_MAX_Y.store(excl_max_y, Ordering::Relaxed);
         }
         let Some(max_y) = i64::from(min_y)
             .checked_add(i64::from(height) - 1)

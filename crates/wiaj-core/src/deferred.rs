@@ -407,6 +407,13 @@ pub enum Action {
         /// Behavior if the container is missing or full.
         fallback: ItemFallback,
     },
+    /// Drop an item stack at exact world coordinates via `drop_stack` (Plan 05 B2).
+    DropItem {
+        /// Target world coordinates `[x, y, z]`.
+        pos: [f64; 3],
+        /// Item stack to drop.
+        item: ItemBlob,
+    },
 }
 
 impl Action {
@@ -421,7 +428,9 @@ impl Action {
                 Some(p) => (p[0] >> 4, p[2] >> 4),
                 None => (0, 0),
             },
-            Self::SpawnEntity { pos, .. } => (floor_div_16(pos[0]), floor_div_16(pos[2])),
+            Self::SpawnEntity { pos, .. } | Self::DropItem { pos, .. } => {
+                (floor_div_16(pos[0]), floor_div_16(pos[2]))
+            }
         }
     }
 }
@@ -842,6 +851,10 @@ enum WireAction {
         item: WireItemBlob,
         fallback: ItemFallback,
     },
+    DropItem {
+        pos: [f64; 3],
+        item: WireItemBlob,
+    },
 }
 
 impl WireAction {
@@ -887,6 +900,18 @@ impl WireAction {
                 },
                 fallback: fallback.clone(),
             },
+            Action::DropItem { pos, item } => Self::DropItem {
+                pos: *pos,
+                item: WireItemBlob {
+                    key: item.key.clone(),
+                    count: item.count,
+                    components: item
+                        .components
+                        .iter()
+                        .map(|(k, v)| (k.clone(), base64_encode(v)))
+                        .collect(),
+                },
+            },
         }
     }
 
@@ -928,6 +953,20 @@ impl WireAction {
                         components,
                     },
                     fallback,
+                })
+            }
+            Self::DropItem { pos, item } => {
+                let mut components = Vec::with_capacity(item.components.len());
+                for (k, v_b64) in item.components {
+                    components.push((k, base64_decode(&v_b64)?));
+                }
+                Ok(Action::DropItem {
+                    pos,
+                    item: ItemBlob {
+                        key: item.key,
+                        count: item.count,
+                        components,
+                    },
                 })
             }
         }
@@ -1058,6 +1097,15 @@ mod tests {
             },
         };
         assert_eq!(spawn_neg.chunk_coords(), (-1, -2));
+        let drop_neg = Action::DropItem {
+            pos: [-16.5, 64.5, -0.5],
+            item: ItemBlob {
+                key: "minecraft:glass".to_owned(),
+                count: 1,
+                components: Vec::new(),
+            },
+        };
+        assert_eq!(drop_neg.chunk_coords(), (-2, -1));
     }
 
     #[test]
@@ -1118,6 +1166,18 @@ mod tests {
                 },
             },
         );
+        let id_drop = q.push_at(
+            "overworld",
+            15,
+            Action::DropItem {
+                pos: [100.5, 71.5, -25.5],
+                item: ItemBlob {
+                    key: "minecraft:glass".to_owned(),
+                    count: 1,
+                    components: vec![("custom_data".to_owned(), vec![10, 0])],
+                },
+            },
+        );
         q.mark_stuck(
             "overworld",
             Entry {
@@ -1137,7 +1197,7 @@ mod tests {
             "container full",
         );
 
-        assert_eq!(q.len(), 5);
+        assert_eq!(q.len(), 6);
         assert!(q.has_pending("world_in_a_jar", -2, 2));
         assert!(q.has_pending("overworld", 6, -2));
         assert!(!q.has_pending("overworld", 0, 0));
@@ -1155,7 +1215,7 @@ mod tests {
         let ids: Vec<u64> = taken.iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![id1, id2, id3]);
         assert!(!restored.has_pending("world_in_a_jar", -2, 2));
-        assert_eq!(restored.len(), 2);
+        assert_eq!(restored.len(), 3);
 
         // Push a new entry while chunk is taken, then requeue: requeued entries must come first (E4)
         let id6 = restored.push(
@@ -1174,6 +1234,7 @@ mod tests {
         // remove_by_id
         assert!(restored.remove_by_id(id4));
         assert!(restored.remove_by_id(id5));
+        assert!(restored.remove_by_id(id_drop));
         assert!(!restored.has_pending("overworld", 6, -2));
         assert!(restored.is_empty());
     }
