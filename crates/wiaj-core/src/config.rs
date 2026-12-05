@@ -114,6 +114,8 @@ max-millis-per-tick = 2.0
 packets-per-tick = 512
 # Maximum interior block reads per server tick when refreshing jar snapshots.
 snapshot-reads-per-tick = 16384
+# Maximum memory in MiB for the in-memory jar snapshot cache (LRU evicted).
+snapshot-cache-mb = 64
 # Interval in ticks between viewer-proximity scans.
 viewer-scan-ticks = 5
 "#;
@@ -366,6 +368,8 @@ pub struct PerformanceConfig {
     pub packets_per_tick: i32,
     /// Max snapshot block reads per tick (`snapshot-reads-per-tick`, default `16384`, clamped `1024..=1048576`).
     pub snapshot_reads_per_tick: i32,
+    /// Max in-memory snapshot cache budget in MiB (`snapshot-cache-mb`, default `64`, clamped `8..=1024`).
+    pub snapshot_cache_mb: i32,
     /// Interval in ticks between viewer scans (`viewer-scan-ticks`, default `5`, clamped `1..=40`).
     pub viewer_scan_ticks: i32,
 }
@@ -376,6 +380,7 @@ impl Default for PerformanceConfig {
             max_millis_per_tick: 2.0,
             packets_per_tick: 512,
             snapshot_reads_per_tick: 16384,
+            snapshot_cache_mb: 64,
             viewer_scan_ticks: 5,
         }
     }
@@ -904,6 +909,15 @@ fn parse_performance(tbl: &Table, out: &mut PerformanceConfig, warnings: &mut Ve
                 )
                 .clamp(1024, 1_048_576);
             }
+            "snapshot-cache-mb" => {
+                out.snapshot_cache_mb = parse_i32(
+                    v,
+                    "performance.snapshot-cache-mb",
+                    def.snapshot_cache_mb,
+                    warnings,
+                )
+                .clamp(8, 1024);
+            }
             "viewer-scan-ticks" => {
                 out.viewer_scan_ticks = parse_i32(
                     v,
@@ -1042,6 +1056,7 @@ max-eye-points = 99999
 max-millis-per-tick = 100.0
 packets-per-tick = 1
 snapshot-reads-per-tick = 99999999
+snapshot-cache-mb = 99999
 viewer-scan-ticks = 99
 "#;
         let (cfg, warnings) = Config::from_toml(input).unwrap();
@@ -1067,6 +1082,7 @@ viewer-scan-ticks = 99
         assert_eq!(cfg.performance.max_millis_per_tick, 20.0);
         assert_eq!(cfg.performance.packets_per_tick, 16);
         assert_eq!(cfg.performance.snapshot_reads_per_tick, 1_048_576);
+        assert_eq!(cfg.performance.snapshot_cache_mb, 1024);
         assert_eq!(cfg.performance.viewer_scan_ticks, 40);
     }
 }

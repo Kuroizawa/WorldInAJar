@@ -202,3 +202,58 @@ Test with an **op (level >= 2)** player:
 3. Have one account run `/jar admin exit` and re-run `/jar admin info`:
    - Expected: only the remaining account is listed under `Occupants:`.
 
+---
+
+## Plan 04 — Cell Snapshots, Live Scanner, Generator Content, Deferred-Action Queue
+
+### Deliberate Deviations from Java (Plan 04)
+
+- **Snapshot-backed persistence and generator blueprints instead of live region copy (PARITY D1, D2, D4):**
+  Pumpkin cannot force-load chunks synchronously and writes to unloaded chunks vanish. Instead of
+  reading/writing unloaded interior cells directly during combine/detach, WorldInAJar maintains a
+  paletted per-cell snapshot (`cells/<cell>.wjs`, storing portable block state strings rather than
+  numerical state IDs) updated while a player occupies the jar and consumed by `InteriorGenerator`
+  when fresh chunks are generated.
+- **Persistent deferred-action queue (PARITY D12):** Edits targeting unloaded chunks (block edits,
+  block entity NBT restoration, conditional clears, entity spawns, container item insertions) are
+  stored in `deferred.json` and applied once a player comes within view distance and loads the
+  chunk. Unresolvable or repeatedly failing `InsertItem` entries are never deleted; after 600
+  loaded-chunk attempts they are moved to the `"stuck"` recovery list in `deferred.json` with a
+  warning log.
+- **`set_block_entity_nbt` coordinate override:** Pumpkin's host (`pumpkin-wasm-host-v0_1`)
+  overrides `x`/`y`/`z` from the target `BlockPos` itself, while WorldInAJar also validates and
+  patches top-level `x`/`y`/`z` `TAG_Int` fields beforehand so malformed NBT is dropped cleanly
+  instead of trapping the WASM guest.
+
+### Prerequisites
+
+1. Build and start the server (`./scripts/dev.sh run`) with debug logging enabled for `WorldInAJar`
+   (or check the server log) and join with an op Minecraft client.
+2. Ensure at least one jar record exists in `run/plugins/data/WorldInAJar/jars.json` (obtain its
+   UUID or custom name via `/jar list`).
+
+### 1. Live Scanning, Block Entities, and Snapshot Persistence on Leave
+
+1. Enter the jar with `/jar admin enter <jar id or name>`.
+2. Inside the jar, build a small recognizable structure (e.g., stone, oak stairs, redstone lamp)
+   and place a **chest** containing several items (e.g., diamonds and named/enchanted items).
+3. While still inside the jar, run `/jar selftest` (or from the server console):
+   - Expected: `SELFTEST DONE ok=<N> fail=0` (all checks green while the scanner is active).
+   - Check the `SELFTEST INFO budget_stats: ema=<X>ms overruns=<Y>` line in the server log and
+     confirm the tick EMA stays under the configured `performance.max-millis-per-tick` budget
+     (default `4.0 ms`).
+4. Leave the jar using `/jar admin exit` (or `/jar exit` / disconnecting).
+5. Check the server log and data folder:
+   - Expected debug log line:
+     `snapshot saved cell=<n> sections=<k> block_entities=<m>` with `k >= 1` and `m >= 1`.
+   - Expected file on disk: `run/plugins/data/WorldInAJar/cells/<n>.wjs` exists and is non-empty.
+
+### 2. Server Restart Integrity Check
+
+1. Stop the server cleanly (`/stop`) and restart it (`./scripts/dev.sh run`).
+2. Rejoin and enter the same jar again (`/jar admin enter <jar id or name>`).
+   - Expected: every block you built and the chest with all of its items are intact.
+3. Verify `run/plugins/data/WorldInAJar/deferred.json` is valid JSON with no unexpected `"stuck"`
+   entries.
+
+

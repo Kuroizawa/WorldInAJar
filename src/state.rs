@@ -1,34 +1,38 @@
 //! Global plugin state with independent fine-grained locks.
 //!
-//! # Lock Ordering (Plan 02 B3 + Plan 03)
+//! # Lock Ordering (Plan 02 B3 + Plan 03 + Plan 04)
 //!
 //! To prevent deadlocks whenever more than one lock is ever needed, acquire locks strictly in
 //! this order:
 //!
-//! `repo` -> `sessions` -> `interior` -> `storage` -> `tick`
+//! `repo` -> `sessions` -> `interior` -> `snapshots` -> `scanner` -> `deferred` -> `palette` -> `storage` -> `tick`
 //!
 //! `config` is independent and must only be locked long enough to clone or swap the `Arc<Config>`.
 //! Prefer taking only one lock at a time.
 //!
-//! The chunk generator callback (`interior::generator`) takes ONLY `repo` briefly and releases it
-//! before touching `ChunkBuffer`.
+//! The chunk generator callback (`interior::generator`) takes `repo` briefly, releases it, then
+//! `content::generate` takes `snapshots` briefly (copying only the overlapping sections) and
+//! releases it before touching `ChunkBuffer`.
 //!
 //! # Host Re-entrancy Rule (Workflow R2)
 //!
-//! Closures passed to `with_repo`, `with_sessions`, `with_interior`, `with_storage`, `with_tick`,
-//! etc. **must NEVER call any Pumpkin host function** (host calls can synchronously re-enter event
-//! handlers or the chunk generator in this plugin). Copy out the small data you need, let the
-//! guard drop, then call the host.
+//! Closures passed to `with_repo`, `with_sessions`, `with_interior`, `with_snapshots`,
+//! `with_scanner`, `with_deferred`, `with_palette`, `with_storage`, `with_tick`, etc.
+//! **must NEVER call any Pumpkin host function or perform file I/O** (host calls can synchronously
+//! re-enter event handlers or the chunk generator in this plugin). Copy out the small data you
+//! need, let the guard drop, then call the host or filesystem.
 
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pumpkin_plugin_api::uuid;
 use wiaj_core::config::Config;
+use wiaj_core::deferred::Queue as DeferredQueue;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::repo::{JarRepository, LayoutConfig};
 use wiaj_core::sessions::Sessions;
+use wiaj_core::snapshot::{ComposeJob, Snapshot, StateFacts};
 
 use crate::tick::ScheduledJob;
 
@@ -85,6 +89,82 @@ impl Default for InteriorState {
     }
 }
 
+/// One cached cell snapshot with LRU and persistence metadata (Plan 04 C1–C2).
+#[derive(Debug)]
+pub struct CachedSnapshot {
+    pub snapshot: Snapshot,
+    pub last_access: u64,
+    pub last_saved_tick: u64,
+    pub force_save: bool,
+}
+
+/// An in-flight incremental snapshot composition job (Plan 04 E6).
+#[derive(Debug)]
+pub struct ActiveComposeJob {
+    pub target_cell: i32,
+    pub token: u64,
+    pub job: ComposeJob,
+}
+
+/// In-memory LRU snapshot cache and active composition job queue (Plan 04 C1, E6).
+#[derive(Debug, Default)]
+pub struct SnapshotCacheState {
+    pub entries: HashMap<i32, CachedSnapshot>,
+    /// Cells currently being read from disk outside the lock to prevent double loads.
+    pub loading: HashSet<i32>,
+    pub access_clock: u64,
+    pub compose_jobs: Vec<ActiveComposeJob>,
+    pub next_compose_token: u64,
+}
+
+/// Per-jar incremental scan cursor and hot-section queue (Plan 04 D1–D4).
+#[derive(Debug, Default)]
+pub struct JarScanCursor {
+    pub section_idx: usize,
+    pub hot: VecDeque<[i16; 3]>,
+    pub hot_set: HashSet<[i16; 3]>,
+    pub pending_be: VecDeque<[i32; 3]>,
+}
+
+/// Occupied-jar tracking and scan cursors for the interior scanner (Plan 04 D1–D7).
+#[derive(Debug, Default)]
+pub struct ScannerState {
+    pub occupied_jars: HashSet<JarId>,
+    pub occupied_cells: HashSet<i32>,
+    pub cursors: HashMap<JarId, JarScanCursor>,
+    pub round_robin: usize,
+    pub last_tick_reads: u32,
+}
+
+/// Persistent deferred-action queue and probe cursor (Plan 04 E2–E5).
+#[derive(Debug)]
+pub struct DeferredState {
+    pub queue: DeferredQueue,
+    pub probe_cursor: usize,
+    pub cached_view_distance: Option<(u64, i32)>,
+    pub last_probe_count: u32,
+}
+
+impl Default for DeferredState {
+    fn default() -> Self {
+        Self {
+            queue: DeferredQueue::new(),
+            probe_cursor: 0,
+            cached_view_distance: None,
+            last_probe_count: 0,
+        }
+    }
+}
+
+/// Lazy host block-state palette and [`StateFacts`] caches (Plan 04 B1).
+#[derive(Debug, Default)]
+pub struct PaletteState {
+    pub id_to_str: HashMap<u16, Option<String>>,
+    pub str_to_id: HashMap<String, Option<u16>>,
+    pub valid_prop_keys: HashMap<String, Vec<String>>,
+    pub facts: StateFacts,
+}
+
 /// Persistent storage debounce and error rate-limiting state.
 #[derive(Debug, Default)]
 pub struct StorageState {
@@ -96,6 +176,10 @@ pub struct StorageState {
     pub last_sessions_save_tick: u64,
     /// Server tick when a `sessions.json` save error was last logged (rate-limited to once per 200 ticks).
     pub last_sessions_error_log_tick: Option<u64>,
+    /// Server tick when `deferred.json` was last successfully written.
+    pub last_deferred_save_tick: u64,
+    /// Server tick when a `deferred.json` save error was last logged (rate-limited to once per 200 ticks).
+    pub last_deferred_error_log_tick: Option<u64>,
 }
 
 /// Scheduler, delayed-job queue, per-tick player snapshot cache, and overrun accounting state.
@@ -143,6 +227,10 @@ struct State {
     repo: Mutex<JarRepository>,
     sessions: Mutex<Sessions>,
     interior: Mutex<InteriorState>,
+    snapshots: Mutex<SnapshotCacheState>,
+    scanner: Mutex<ScannerState>,
+    deferred: Mutex<DeferredState>,
+    palette: Mutex<PaletteState>,
     storage: Mutex<StorageState>,
     tick: Mutex<TickState>,
     current_tick: AtomicU64,
@@ -158,6 +246,10 @@ pub fn init(data_folder: String) -> Result<(), String> {
         repo: Mutex::new(JarRepository::empty()),
         sessions: Mutex::new(Sessions::new()),
         interior: Mutex::new(InteriorState::default()),
+        snapshots: Mutex::new(SnapshotCacheState::default()),
+        scanner: Mutex::new(ScannerState::default()),
+        deferred: Mutex::new(DeferredState::default()),
+        palette: Mutex::new(PaletteState::default()),
         storage: Mutex::new(StorageState::default()),
         tick: Mutex::new(TickState::default()),
         current_tick: AtomicU64::new(0),
@@ -217,6 +309,55 @@ pub fn with_sessions<R>(f: impl FnOnce(&mut Sessions) -> R) -> Option<R> {
 pub fn with_interior<R>(f: impl FnOnce(&mut InteriorState) -> R) -> Option<R> {
     let s = STATE.get()?;
     let mut guard = s.interior.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`SnapshotCacheState`].
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function or perform file I/O.
+pub fn with_snapshots<R>(f: impl FnOnce(&mut SnapshotCacheState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with `Some(&mut SnapshotCacheState)` if initialized, or `None` otherwise.
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function or perform file I/O.
+pub fn with_snapshots_opt<R>(f: impl FnOnce(Option<&mut SnapshotCacheState>) -> R) -> R {
+    match STATE.get() {
+        Some(s) => {
+            let mut guard = s.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            f(Some(&mut guard))
+        }
+        None => f(None),
+    }
+}
+
+/// Runs `f` with exclusive access to [`ScannerState`].
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function.
+pub fn with_scanner<R>(f: impl FnOnce(&mut ScannerState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.scanner.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`DeferredState`].
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function.
+pub fn with_deferred<R>(f: impl FnOnce(&mut DeferredState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.deferred.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`PaletteState`].
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function.
+pub fn with_palette<R>(f: impl FnOnce(&mut PaletteState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.palette.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(&mut guard))
 }
 

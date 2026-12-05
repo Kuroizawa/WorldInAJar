@@ -9,6 +9,7 @@
 )]
 
 mod commands;
+mod deferred;
 mod interior;
 mod items;
 mod permissions;
@@ -20,7 +21,7 @@ mod text;
 mod tick;
 
 use pumpkin_plugin_api::{Context, Plugin, PluginMetadata};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 struct WorldInAJar;
 
@@ -57,14 +58,18 @@ impl Plugin for WorldInAJar {
 }
 
 fn load_inner(context: &Context) -> Result<(), String> {
-    // Lifecycle order (Plan 02 K + Plan 03 B1):
-    // 1 init STATE (data folder) -> 2 config -> 3 repository & sessions -> 4 interior world &
-    // generator (before events/commands) -> 5 permissions -> 6 recipes -> 7 events -> 8 commands ->
-    // 9 tick task -> log summary.
+    // Lifecycle order (Plan 02 K + Plan 03 B1 + Plan 04 C1/E5):
+    // 1 init STATE (data folder) -> 2 config -> 3 repository, sessions, cells dir, deferred queue
+    // -> 4 interior world & generator (before events/commands) -> 5 permissions -> 6 recipes
+    // -> 7 events -> 8 commands -> 9 tick task -> log summary.
     state::init(context.get_data_folder())?;
     storage::load_config();
     storage::load_repo();
     storage::load_sessions();
+    if let Err(err) = storage::ensure_dir(storage::CELLS_DIR) {
+        warn!("Failed to create cells directory '{}': {err}", storage::CELLS_DIR);
+    }
+    storage::load_deferred();
     let server = context.get_server();
     interior::init(&server);
     permissions::register_all(context)?;

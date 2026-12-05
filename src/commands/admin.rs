@@ -219,6 +219,9 @@ impl CommandHandler for AdminExitHandler {
         }
 
         interior::forget(&player);
+        if let Some(ref jar) = current_jar {
+            interior::service::maybe_finalize_if_empty(&server, jar.id(), jar.cell());
+        }
         text::send_player(&player, msg::FORCED_OUT);
         Ok(1)
     }

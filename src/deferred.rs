@@ -1,0 +1,841 @@
+//! Deferred-action queue runtime: periodic view-distance probing and budgeted action application
+//! (Plan 04 E2–E5).
+
+use std::collections::HashMap;
+
+use pumpkin_plugin_api::block_entity::{BlockEntityType, ContainerBlockEntity};
+use pumpkin_plugin_api::data_components::DataComponent;
+use pumpkin_plugin_api::item_stack::{DataComponentValue, ItemStack};
+use pumpkin_plugin_api::world::{BlockFlags, BlockPos, World};
+use pumpkin_plugin_api::{EntityType, Server};
+use tracing::warn;
+use wiaj_core::deferred::{Action, Entry, ItemBlob, patch_nbt_xyz};
+use wiaj_core::snapshot::AIR_STATE;
+
+use crate::interior::palette;
+use crate::state;
+use crate::tick::{self, Budget};
+
+/// Probe cadence in server ticks (Plan 04 E2).
+const PROBE_INTERVAL_TICKS: u64 = 10;
+/// Duration (in ticks) to cache `server.get_view_distance()` (Plan 04 E2).
+const VIEW_DISTANCE_CACHE_TICKS: u64 = 200;
+/// Maximum `world.get_chunk` probes per probe run (Plan 04 E2).
+const MAX_PROBES_PER_RUN: usize = 64;
+/// Maximum deferred actions applied in a single server tick (Plan 04 E2).
+const MAX_ACTIONS_PER_TICK: usize = 256;
+/// Maximum retry attempts for `InsertItem` before moving to the `"stuck"` recovery list (Plan 04 E3).
+const MAX_INSERT_ITEM_ATTEMPTS: u32 = 600;
+
+/// Cheapest visible write flags that still notify clients without running physics or placement
+/// callbacks (Plan 04 E3).
+fn cheap_visible_flags() -> BlockFlags {
+    BlockFlags::NOTIFY_LISTENERS | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK
+}
+
+/// Outcome of attempting to apply a single deferred action on a loaded chunk (Plan 04 E3).
+enum ApplyOutcome {
+    Applied,
+    Retry,
+    Stuck(String),
+    Drop(String),
+}
+
+/// Appends `action` for `world` to the persistent deferred-action queue, returning its id.
+pub fn push(world: &str, action: Action) -> u64 {
+    let tick_epoch = state::current_tick();
+    state::with_deferred(|d| d.queue.push_at(world, tick_epoch, action)).unwrap_or(0)
+}
+
+/// Returns whether `(cx, cz)` in `world` has any pending deferred actions (O(log n)).
+#[must_use]
+pub fn has_pending(world: &str, cx: i32, cz: i32) -> bool {
+    state::with_deferred(|d| d.queue.has_pending(world, cx, cz)).unwrap_or(false)
+}
+
+/// Removes a pending entry by its unique id (used by selftest cleanup).
+pub fn remove_by_id(id: u64) -> bool {
+    state::with_deferred(|d| d.queue.remove_by_id(id)).unwrap_or(false)
+}
+
+/// Returns the total number of pending actions across all worlds.
+#[allow(dead_code)]
+#[must_use]
+pub fn len() -> usize {
+    state::with_deferred(|d| d.queue.len()).unwrap_or(0)
+}
+
+/// Returns the number of chunk probes performed on the most recent probe run.
+#[allow(dead_code)]
+#[must_use]
+pub fn last_probe_count() -> u32 {
+    state::with_deferred(|d| d.last_probe_count).unwrap_or(0)
+}
+
+/// Tick phase (every 10 ticks): probes pending chunks within player view distance and applies
+/// loaded chunks' deferred actions under the shared tick budget (Plan 04 E2).
+pub fn tick_probe(server: &Server, budget: &mut Budget) {
+    let now = state::current_tick();
+    if now % PROBE_INTERVAL_TICKS != 0 {
+        return;
+    }
+    let _ = probe_now(server, budget);
+}
+
+/// Executes one deferred-action probe pass immediately and returns the number of chunk probes made.
+///
+/// Guarantees zero host calls and zero allocations when the queue is empty.
+pub fn probe_now(server: &Server, budget: &mut Budget) -> u32 {
+    let is_empty = state::with_deferred(|d| {
+        if d.queue.is_empty() {
+            d.last_probe_count = 0;
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(true);
+    if is_empty {
+        return 0;
+    }
+
+    let now = state::current_tick();
+    let players = tick::cached_players(server);
+    if players.is_empty() {
+        state::with_deferred(|d| {
+            d.last_probe_count = 0;
+        });
+        return 0;
+    }
+
+    let view_distance = cached_view_distance(server, now);
+    let vd = i64::from(view_distance);
+
+    // Group online player chunk coordinates by world name.
+    let mut players_by_world: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
+    for snap in &players {
+        if let (Some(bx), Some(bz)) = (floor_to_i32(snap.pos[0]), floor_to_i32(snap.pos[2])) {
+            players_by_world
+                .entry(snap.world_name.clone())
+                .or_default()
+                .push((bx >> 4, bz >> 4));
+        }
+    }
+    if players_by_world.is_empty() {
+        state::with_deferred(|d| {
+            d.last_probe_count = 0;
+        });
+        return 0;
+    }
+
+    // Collect candidate (world_name, cx, cz) chunks within Chebyshev distance <= view_distance.
+    let (candidates, start_cursor) = state::with_deferred(|d| {
+        let mut out: Vec<(String, i32, i32)> = Vec::new();
+        for (world_name, player_chunks) in &players_by_world {
+            for (cx, cz) in d.queue.pending_chunks(world_name) {
+                let near = player_chunks.iter().any(|&(pcx, pcz)| {
+                    let dx = (i64::from(cx) - i64::from(pcx)).abs();
+                    let dz = (i64::from(cz) - i64::from(pcz)).abs();
+                    dx.max(dz) <= vd
+                });
+                if near {
+                    out.push((world_name.clone(), cx, cz));
+                }
+            }
+        }
+        (out, d.probe_cursor)
+    })
+    .unwrap_or_default();
+
+    if candidates.is_empty() {
+        state::with_deferred(|d| {
+            d.last_probe_count = 0;
+        });
+        return 0;
+    }
+
+    let total = candidates.len();
+    let start = start_cursor % total;
+    let probe_limit = total.min(MAX_PROBES_PER_RUN);
+
+    let mut worlds_cache: HashMap<String, Option<World>> = HashMap::new();
+    let mut probes: usize = 0;
+    let mut actions_applied: usize = 0;
+
+    for offset in 0..probe_limit {
+        if actions_applied >= MAX_ACTIONS_PER_TICK || !budget.time_left() {
+            break;
+        }
+        let idx = (start + offset) % total;
+        let Some((world_name, cx, cz)) = candidates.get(idx) else {
+            break;
+        };
+        let cx = *cx;
+        let cz = *cz;
+
+        let world_opt = worlds_cache
+            .entry(world_name.clone())
+            .or_insert_with(|| server.get_world_by_name(world_name));
+        let Some(world) = world_opt.as_ref() else {
+            continue;
+        };
+
+        probes = probes.saturating_add(1);
+        if world.get_chunk(cx, cz).is_none() {
+            continue;
+        }
+
+        // Chunk is loaded: take entries and apply in push order under budget (E4).
+        let entries =
+            state::with_deferred(|d| d.queue.take_chunk(world_name, cx, cz)).unwrap_or_default();
+        if entries.is_empty() {
+            continue;
+        }
+
+        let mut to_requeue: Vec<Entry> = Vec::new();
+        let mut to_stuck: Vec<(Entry, String)> = Vec::new();
+        let mut iter = entries.into_iter();
+
+        while let Some(mut entry) = iter.next() {
+            if actions_applied >= MAX_ACTIONS_PER_TICK || !budget.time_left() {
+                to_requeue.push(entry);
+                to_requeue.extend(iter);
+                break;
+            }
+
+            actions_applied = actions_applied.saturating_add(1);
+            match apply_entry(world, cx, cz, &mut entry) {
+                ApplyOutcome::Applied => {}
+                ApplyOutcome::Retry => {
+                    entry.attempts = entry.attempts.saturating_add(1);
+                    if matches!(entry.action, Action::InsertItem { .. })
+                        && entry.attempts >= MAX_INSERT_ITEM_ATTEMPTS
+                    {
+                        let reason = format!(
+                            "InsertItem failed after {} loaded attempts; moved to stuck list for recovery",
+                            entry.attempts
+                        );
+                        warn!(
+                            "Deferred action id={} in world '{world_name}' chunk ({cx}, {cz}): {reason}",
+                            entry.id
+                        );
+                        to_stuck.push((entry, reason));
+                    } else {
+                        to_requeue.push(entry);
+                    }
+                }
+                ApplyOutcome::Stuck(reason) => {
+                    warn!(
+                        "Deferred action id={} in world '{world_name}' chunk ({cx}, {cz}) moved to stuck list: {reason}",
+                        entry.id
+                    );
+                    to_stuck.push((entry, reason));
+                }
+                ApplyOutcome::Drop(reason) => {
+                    warn!(
+                        "Dropping deferred action id={} in world '{world_name}' chunk ({cx}, {cz}): {reason}",
+                        entry.id
+                    );
+                }
+            }
+        }
+
+        if !to_requeue.is_empty() || !to_stuck.is_empty() {
+            state::with_deferred(|d| {
+                if !to_requeue.is_empty() {
+                    d.queue.requeue(world_name, to_requeue);
+                }
+                for (entry, reason) in to_stuck {
+                    d.queue.mark_stuck(world_name, entry, reason);
+                }
+            });
+        }
+    }
+
+    let probes_u32 = u32::try_from(probes).unwrap_or(u32::MAX);
+    let next_cursor = (start + probes) % total;
+    state::with_deferred(|d| {
+        d.probe_cursor = next_cursor;
+        d.last_probe_count = probes_u32;
+    });
+    probes_u32
+}
+
+fn cached_view_distance(server: &Server, now: u64) -> i32 {
+    let cached = state::with_deferred(|d| {
+        if let Some((cached_tick, vd)) = d.cached_view_distance
+            && now.saturating_sub(cached_tick) < VIEW_DISTANCE_CACHE_TICKS
+        {
+            Some(vd)
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(vd) = cached {
+        return vd;
+    }
+
+    let fresh = i32::from(server.get_view_distance());
+    state::with_deferred(|d| {
+        d.cached_view_distance = Some((now, fresh));
+    });
+    fresh
+}
+
+fn apply_entry(world: &World, loaded_cx: i32, loaded_cz: i32, entry: &mut Entry) -> ApplyOutcome {
+    match &mut entry.action {
+        Action::SetBlock { pos, state } => {
+            let Some(state_id) = palette::string_to_state(state) else {
+                return ApplyOutcome::Drop(format!("unknown block state '{state}' at {pos:?}"));
+            };
+            world.set_block_state(
+                BlockPos {
+                    x: pos[0],
+                    y: pos[1],
+                    z: pos[2],
+                },
+                state_id,
+                cheap_visible_flags(),
+            );
+            ApplyOutcome::Applied
+        }
+        Action::SetBlockEntity { pos, nbt } => {
+            // Patch x/y/z and validate unnamed Java NBT before calling the host; invalid NBT
+            // would otherwise trap inside pumpkin-wasm-host's `set_block_entity_nbt`.
+            let patched = match patch_nbt_xyz(nbt, *pos) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    return ApplyOutcome::Drop(format!(
+                        "malformed block entity NBT at {pos:?}: {err}"
+                    ));
+                }
+            };
+            match world.set_block_entity_nbt(
+                BlockPos {
+                    x: pos[0],
+                    y: pos[1],
+                    z: pos[2],
+                },
+                &patched,
+            ) {
+                Ok(()) => ApplyOutcome::Applied,
+                Err(err) => ApplyOutcome::Drop(format!(
+                    "set_block_entity_nbt failed at {pos:?}: {err}"
+                )),
+            }
+        }
+        Action::ClearBlocksIf { positions, only_if } => {
+            let want = only_if.strip_prefix("minecraft:").unwrap_or(only_if);
+            let mut remaining: Vec<[i32; 3]> = Vec::new();
+            for &pos in positions.iter() {
+                let pcx = pos[0] >> 4;
+                let pcz = pos[2] >> 4;
+                if (pcx != loaded_cx || pcz != loaded_cz) && world.get_chunk(pcx, pcz).is_none() {
+                    remaining.push(pos);
+                    continue;
+                }
+                let bp = BlockPos {
+                    x: pos[0],
+                    y: pos[1],
+                    z: pos[2],
+                };
+                let current = world.get_block_state(bp);
+                let current_name = current
+                    .block_name
+                    .strip_prefix("minecraft:")
+                    .unwrap_or(&current.block_name);
+                if current_name == want {
+                    world.set_block_state(bp, AIR_STATE, cheap_visible_flags());
+                }
+            }
+            if remaining.is_empty() {
+                ApplyOutcome::Applied
+            } else {
+                *positions = remaining;
+                ApplyOutcome::Retry
+            }
+        }
+        Action::SpawnEntity {
+            pos,
+            yaw,
+            pitch,
+            entity,
+        } => {
+            let Some(entity_type) = parse_entity_type(&entity.type_key) else {
+                return ApplyOutcome::Drop(format!(
+                    "unknown entity type '{}' at {pos:?}",
+                    entity.type_key
+                ));
+            };
+            if matches!(entity_type, EntityType::Player) {
+                return ApplyOutcome::Drop("cannot spawn player entity".to_owned());
+            }
+            let spawned = world.spawn_entity(entity_type, (pos[0], pos[1], pos[2]));
+            spawned.set_rotation(*yaw, *pitch);
+            ApplyOutcome::Applied
+        }
+        Action::InsertItem {
+            pos,
+            item,
+            fallback: _,
+        } => apply_insert_item(world, *pos, item),
+    }
+}
+
+fn apply_insert_item(world: &World, pos: [i32; 3], item: &mut ItemBlob) -> ApplyOutcome {
+    if item.count == 0 {
+        return ApplyOutcome::Applied;
+    }
+
+    let probe_stack = match build_item_stack(item, item.count) {
+        Ok(s) => s,
+        Err(reason) => return ApplyOutcome::Stuck(reason),
+    };
+
+    let Some(be) = world.get_block_entity(BlockPos {
+        x: pos[0],
+        y: pos[1],
+        z: pos[2],
+    }) else {
+        return ApplyOutcome::Retry;
+    };
+    let Some(container) = extract_container(be) else {
+        return ApplyOutcome::Retry;
+    };
+
+    let max_count = probe_stack.get_max_count().max(1);
+    let incoming_key = probe_stack.get_registry_key();
+    let incoming_comps = probe_stack.get_components();
+    let size = container.get_size();
+    let mut remaining = item.count;
+
+    // Pass 1: stack onto existing matching stacks with available capacity.
+    if max_count > 1 {
+        for slot in 0..size {
+            if remaining == 0 {
+                break;
+            }
+            let Some(existing) = container.get_stack(slot) else {
+                continue;
+            };
+            let existing_count = existing.get_count();
+            if existing_count == 0 || existing_count >= max_count {
+                continue;
+            }
+            if existing.get_registry_key() != incoming_key {
+                continue;
+            }
+            if !components_equal(&existing.get_components(), &incoming_comps) {
+                continue;
+            }
+            let room = max_count.saturating_sub(existing_count);
+            let add = remaining.min(room);
+            existing.set_count(existing_count.saturating_add(add));
+            container.set_stack(slot, Some(existing));
+            remaining = remaining.saturating_sub(add);
+        }
+    }
+
+    // Pass 2: place into empty slots.
+    for slot in 0..size {
+        if remaining == 0 {
+            break;
+        }
+        let is_empty = match container.get_stack(slot) {
+            None => true,
+            Some(existing) => {
+                existing.get_count() == 0
+                    || existing
+                        .get_registry_key()
+                        .strip_prefix("minecraft:")
+                        .unwrap_or(&existing.get_registry_key())
+                        == "air"
+            }
+        };
+        if !is_empty {
+            continue;
+        }
+        let place = remaining.min(max_count);
+        let Ok(placed) = build_item_stack(item, place) else {
+            return ApplyOutcome::Stuck(format!("failed rebuilding item '{}'", item.key));
+        };
+        container.set_stack(slot, Some(placed));
+        remaining = remaining.saturating_sub(place);
+    }
+
+    if remaining == 0 {
+        ApplyOutcome::Applied
+    } else {
+        // Persist reduced count so partially inserted items are never duplicated on retry.
+        item.count = remaining;
+        ApplyOutcome::Retry
+    }
+}
+
+fn build_item_stack(item: &ItemBlob, count: u8) -> Result<ItemStack, String> {
+    let stack = ItemStack::new(&item.key, count);
+    let want = item.key.strip_prefix("minecraft:").unwrap_or(&item.key);
+    let got_key = stack.get_registry_key();
+    let got = got_key.strip_prefix("minecraft:").unwrap_or(&got_key);
+    if got == "air" && want != "air" {
+        return Err(format!("unresolvable item registry key '{}'", item.key));
+    }
+    for (comp_name, bytes) in &item.components {
+        match parse_data_component(comp_name) {
+            Some(dc) => stack.set_component(dc, bytes),
+            None => warn!(
+                "Deferred InsertItem: unknown data component '{comp_name}' on '{}'",
+                item.key
+            ),
+        }
+    }
+    Ok(stack)
+}
+
+fn components_equal(a: &[DataComponentValue], b: &[DataComponentValue]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().all(|av| {
+        b.iter()
+            .any(|bv| bv.component == av.component && bv.value == av.value)
+    })
+}
+
+fn extract_container(be: BlockEntityType) -> Option<ContainerBlockEntity> {
+    match be {
+        BlockEntityType::ContainerBlockEntity(c) => Some(c),
+        BlockEntityType::ChestBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::TrappedChestBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::BarrelBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::ShulkerBoxBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::HopperBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::DispenserBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::DropperBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::FurnaceBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::BlastingFurnaceBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::SmokerBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::BrewingStandBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::CrafterBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::CampfireBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::ChiseledBookshelfBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::JukeboxBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::LecternBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::ShelfBlockEntity(b) => Some(b.get_container()),
+        BlockEntityType::BeaconBlockEntity(b) => Some(b.get_container()),
+        _ => None,
+    }
+}
+
+fn floor_to_i32(v: f64) -> Option<i32> {
+    if !v.is_finite() {
+        return None;
+    }
+    let f = v.floor();
+    if f < f64::from(i32::MIN) || f > f64::from(i32::MAX) {
+        return None;
+    }
+    Some(f as i32)
+}
+
+/// Resolves a Minecraft entity registry key (with or without `"minecraft:"` prefix) to `EntityType`.
+#[must_use]
+pub fn parse_entity_type(key: &str) -> Option<EntityType> {
+    let bare = key.strip_prefix("minecraft:").unwrap_or(key);
+    Some(match bare {
+        "acacia_boat" => EntityType::AcaciaBoat,
+        "acacia_chest_boat" => EntityType::AcaciaChestBoat,
+        "allay" => EntityType::Allay,
+        "area_effect_cloud" => EntityType::AreaEffectCloud,
+        "armadillo" => EntityType::Armadillo,
+        "armor_stand" => EntityType::ArmorStand,
+        "arrow" => EntityType::Arrow,
+        "axolotl" => EntityType::Axolotl,
+        "bamboo_chest_raft" => EntityType::BambooChestRaft,
+        "bamboo_raft" => EntityType::BambooRaft,
+        "bat" => EntityType::Bat,
+        "bee" => EntityType::Bee,
+        "birch_boat" => EntityType::BirchBoat,
+        "birch_chest_boat" => EntityType::BirchChestBoat,
+        "blaze" => EntityType::Blaze,
+        "block_display" => EntityType::BlockDisplay,
+        "bogged" => EntityType::Bogged,
+        "breeze" => EntityType::Breeze,
+        "breeze_wind_charge" => EntityType::BreezeWindCharge,
+        "camel" => EntityType::Camel,
+        "camel_husk" => EntityType::CamelHusk,
+        "cat" => EntityType::Cat,
+        "cave_spider" => EntityType::CaveSpider,
+        "cherry_boat" => EntityType::CherryBoat,
+        "cherry_chest_boat" => EntityType::CherryChestBoat,
+        "chest_minecart" => EntityType::ChestMinecart,
+        "chicken" => EntityType::Chicken,
+        "cod" => EntityType::Cod,
+        "command_block_minecart" => EntityType::CommandBlockMinecart,
+        "copper_golem" => EntityType::CopperGolem,
+        "cow" => EntityType::Cow,
+        "creaking" => EntityType::Creaking,
+        "creeper" => EntityType::Creeper,
+        "cushion" => EntityType::Cushion,
+        "dark_oak_boat" => EntityType::DarkOakBoat,
+        "dark_oak_chest_boat" => EntityType::DarkOakChestBoat,
+        "dolphin" => EntityType::Dolphin,
+        "donkey" => EntityType::Donkey,
+        "dragon_fireball" => EntityType::DragonFireball,
+        "drowned" => EntityType::Drowned,
+        "egg" => EntityType::Egg,
+        "elder_guardian" => EntityType::ElderGuardian,
+        "end_crystal" => EntityType::EndCrystal,
+        "ender_dragon" => EntityType::EnderDragon,
+        "ender_pearl" => EntityType::EnderPearl,
+        "enderman" => EntityType::Enderman,
+        "endermite" => EntityType::Endermite,
+        "evoker" => EntityType::Evoker,
+        "evoker_fangs" => EntityType::EvokerFangs,
+        "experience_bottle" => EntityType::ExperienceBottle,
+        "experience_orb" => EntityType::ExperienceOrb,
+        "eye_of_ender" => EntityType::EyeOfEnder,
+        "falling_block" => EntityType::FallingBlock,
+        "fireball" => EntityType::Fireball,
+        "firework_rocket" => EntityType::FireworkRocket,
+        "fishing_bobber" => EntityType::FishingBobber,
+        "fox" => EntityType::Fox,
+        "frog" => EntityType::Frog,
+        "furnace_minecart" => EntityType::FurnaceMinecart,
+        "ghast" => EntityType::Ghast,
+        "giant" => EntityType::Giant,
+        "glow_item_frame" => EntityType::GlowItemFrame,
+        "glow_squid" => EntityType::GlowSquid,
+        "goat" => EntityType::Goat,
+        "guardian" => EntityType::Guardian,
+        "happy_ghast" => EntityType::HappyGhast,
+        "hoglin" => EntityType::Hoglin,
+        "hopper_minecart" => EntityType::HopperMinecart,
+        "horse" => EntityType::Horse,
+        "husk" => EntityType::Husk,
+        "illusioner" => EntityType::Illusioner,
+        "interaction" => EntityType::Interaction,
+        "iron_golem" => EntityType::IronGolem,
+        "item" => EntityType::Item,
+        "item_display" => EntityType::ItemDisplay,
+        "item_frame" => EntityType::ItemFrame,
+        "jungle_boat" => EntityType::JungleBoat,
+        "jungle_chest_boat" => EntityType::JungleChestBoat,
+        "leash_knot" => EntityType::LeashKnot,
+        "lightning_bolt" => EntityType::LightningBolt,
+        "lingering_potion" => EntityType::LingeringPotion,
+        "llama" => EntityType::Llama,
+        "llama_spit" => EntityType::LlamaSpit,
+        "magma_cube" => EntityType::MagmaCube,
+        "mangrove_boat" => EntityType::MangroveBoat,
+        "mangrove_chest_boat" => EntityType::MangroveChestBoat,
+        "mannequin" => EntityType::Mannequin,
+        "marker" => EntityType::Marker,
+        "minecart" => EntityType::Minecart,
+        "mooshroom" => EntityType::Mooshroom,
+        "mule" => EntityType::Mule,
+        "nautilus" => EntityType::Nautilus,
+        "oak_boat" => EntityType::OakBoat,
+        "oak_chest_boat" => EntityType::OakChestBoat,
+        "ocelot" => EntityType::Ocelot,
+        "ominous_item_spawner" => EntityType::OminousItemSpawner,
+        "painting" => EntityType::Painting,
+        "pale_oak_boat" => EntityType::PaleOakBoat,
+        "pale_oak_chest_boat" => EntityType::PaleOakChestBoat,
+        "panda" => EntityType::Panda,
+        "parched" => EntityType::Parched,
+        "parrot" => EntityType::Parrot,
+        "phantom" => EntityType::Phantom,
+        "pig" => EntityType::Pig,
+        "piglin" => EntityType::Piglin,
+        "piglin_brute" => EntityType::PiglinBrute,
+        "pillager" => EntityType::Pillager,
+        "player" => EntityType::Player,
+        "polar_bear" => EntityType::PolarBear,
+        "poplar_boat" => EntityType::PoplarBoat,
+        "poplar_chest_boat" => EntityType::PoplarChestBoat,
+        "pufferfish" => EntityType::Pufferfish,
+        "rabbit" => EntityType::Rabbit,
+        "ravager" => EntityType::Ravager,
+        "salmon" => EntityType::Salmon,
+        "sheep" => EntityType::Sheep,
+        "shulker" => EntityType::Shulker,
+        "shulker_bullet" => EntityType::ShulkerBullet,
+        "silverfish" => EntityType::Silverfish,
+        "skeleton" => EntityType::Skeleton,
+        "skeleton_horse" => EntityType::SkeletonHorse,
+        "slime" => EntityType::Slime,
+        "small_fireball" => EntityType::SmallFireball,
+        "sniffer" => EntityType::Sniffer,
+        "snow_golem" => EntityType::SnowGolem,
+        "snowball" => EntityType::Snowball,
+        "spawner_minecart" => EntityType::SpawnerMinecart,
+        "spectral_arrow" => EntityType::SpectralArrow,
+        "spider" => EntityType::Spider,
+        "splash_potion" => EntityType::SplashPotion,
+        "spruce_boat" => EntityType::SpruceBoat,
+        "spruce_chest_boat" => EntityType::SpruceChestBoat,
+        "squid" => EntityType::Squid,
+        "stray" => EntityType::Stray,
+        "strider" => EntityType::Strider,
+        "sulfur_cube" => EntityType::SulfurCube,
+        "tadpole" => EntityType::Tadpole,
+        "text_display" => EntityType::TextDisplay,
+        "tnt" => EntityType::Tnt,
+        "tnt_minecart" => EntityType::TntMinecart,
+        "trader_llama" => EntityType::TraderLlama,
+        "trident" => EntityType::Trident,
+        "tropical_fish" => EntityType::TropicalFish,
+        "turtle" => EntityType::Turtle,
+        "vex" => EntityType::Vex,
+        "villager" => EntityType::Villager,
+        "vindicator" => EntityType::Vindicator,
+        "wandering_trader" => EntityType::WanderingTrader,
+        "warden" => EntityType::Warden,
+        "wind_charge" => EntityType::WindCharge,
+        "witch" => EntityType::Witch,
+        "wither" => EntityType::Wither,
+        "wither_skeleton" => EntityType::WitherSkeleton,
+        "wither_skull" => EntityType::WitherSkull,
+        "wolf" => EntityType::Wolf,
+        "zoglin" => EntityType::Zoglin,
+        "zombie" => EntityType::Zombie,
+        "zombie_horse" => EntityType::ZombieHorse,
+        "zombie_nautilus" => EntityType::ZombieNautilus,
+        "zombie_villager" => EntityType::ZombieVillager,
+        "zombified_piglin" => EntityType::ZombifiedPiglin,
+        _ => return None,
+    })
+}
+
+/// Resolves a Minecraft data component key (with or without `"minecraft:"` prefix) to `DataComponent`.
+#[must_use]
+pub fn parse_data_component(key: &str) -> Option<DataComponent> {
+    let bare = key.strip_prefix("minecraft:").unwrap_or(key);
+    Some(match bare {
+        "custom_data" => DataComponent::CustomData,
+        "max_stack_size" => DataComponent::MaxStackSize,
+        "max_damage" => DataComponent::MaxDamage,
+        "damage" => DataComponent::Damage,
+        "unbreakable" => DataComponent::Unbreakable,
+        "use_effects" => DataComponent::UseEffects,
+        "custom_name" => DataComponent::CustomName,
+        "minimum_attack_charge" => DataComponent::MinimumAttackCharge,
+        "damage_type" => DataComponent::DamageType,
+        "item_name" => DataComponent::ItemName,
+        "item_model" => DataComponent::ItemModel,
+        "lore" => DataComponent::Lore,
+        "rarity" => DataComponent::Rarity,
+        "enchantments" => DataComponent::Enchantments,
+        "can_place_on" => DataComponent::CanPlaceOn,
+        "can_break" => DataComponent::CanBreak,
+        "attribute_modifiers" => DataComponent::AttributeModifiers,
+        "custom_model_data" => DataComponent::CustomModelData,
+        "tooltip_display" => DataComponent::TooltipDisplay,
+        "repair_cost" => DataComponent::RepairCost,
+        "creative_slot_lock" => DataComponent::CreativeSlotLock,
+        "enchantment_glint_override" => DataComponent::EnchantmentGlintOverride,
+        "intangible_projectile" => DataComponent::IntangibleProjectile,
+        "food" => DataComponent::Food,
+        "consumable" => DataComponent::Consumable,
+        "use_remainder" => DataComponent::UseRemainder,
+        "use_cooldown" => DataComponent::UseCooldown,
+        "damage_resistant" => DataComponent::DamageResistant,
+        "tool" => DataComponent::Tool,
+        "weapon" => DataComponent::Weapon,
+        "attack_range" => DataComponent::AttackRange,
+        "enchantable" => DataComponent::Enchantable,
+        "equippable" => DataComponent::Equippable,
+        "repairable" => DataComponent::Repairable,
+        "glider" => DataComponent::Glider,
+        "tooltip_style" => DataComponent::TooltipStyle,
+        "death_protection" => DataComponent::DeathProtection,
+        "blocks_attacks" => DataComponent::BlocksAttacks,
+        "piercing_weapon" => DataComponent::PiercingWeapon,
+        "kinetic_weapon" => DataComponent::KineticWeapon,
+        "attack_animation" => DataComponent::AttackAnimation,
+        "interact_animation" => DataComponent::InteractAnimation,
+        "additional_trade_cost" => DataComponent::AdditionalTradeCost,
+        "block_transformer" => DataComponent::BlockTransformer,
+        "villager_food" => DataComponent::VillagerFood,
+        "stored_enchantments" => DataComponent::StoredEnchantments,
+        "dye" => DataComponent::Dye,
+        "dyed_color" => DataComponent::DyedColor,
+        "map_id" => DataComponent::MapId,
+        "map_decorations" => DataComponent::MapDecorations,
+        "map_post_processing" => DataComponent::MapPostProcessing,
+        "charged_projectiles" => DataComponent::ChargedProjectiles,
+        "bundle_contents" => DataComponent::BundleContents,
+        "potion_contents" => DataComponent::PotionContents,
+        "potion_duration_scale" => DataComponent::PotionDurationScale,
+        "suspicious_stew_effects" => DataComponent::SuspiciousStewEffects,
+        "writable_book_content" => DataComponent::WritableBookContent,
+        "written_book_content" => DataComponent::WrittenBookContent,
+        "trim" => DataComponent::Trim,
+        "debug_stick_state" => DataComponent::DebugStickState,
+        "entity_data" => DataComponent::EntityData,
+        "bucket_entity_data" => DataComponent::BucketEntityData,
+        "block_entity_data" => DataComponent::BlockEntityData,
+        "instrument" => DataComponent::Instrument,
+        "provides_trim_material" => DataComponent::ProvidesTrimMaterial,
+        "ominous_bottle_amplifier" => DataComponent::OminousBottleAmplifier,
+        "jukebox_playable" => DataComponent::JukeboxPlayable,
+        "provides_banner_patterns" => DataComponent::ProvidesBannerPatterns,
+        "recipes" => DataComponent::Recipes,
+        "lodestone_tracker" => DataComponent::LodestoneTracker,
+        "firework_explosion" => DataComponent::FireworkExplosion,
+        "fireworks" => DataComponent::Fireworks,
+        "profile" => DataComponent::Profile,
+        "note_block_sound" => DataComponent::NoteBlockSound,
+        "banner_patterns" => DataComponent::BannerPatterns,
+        "base_color" => DataComponent::BaseColor,
+        "pot_decorations" => DataComponent::PotDecorations,
+        "container" => DataComponent::Container,
+        "block_state" => DataComponent::BlockState,
+        "bees" => DataComponent::Bees,
+        "sulfur_cube_content" => DataComponent::SulfurCubeContent,
+        "lock" => DataComponent::Lock,
+        "container_loot" => DataComponent::ContainerLoot,
+        "break_sound" => DataComponent::BreakSound,
+        "compostable" => DataComponent::Compostable,
+        "cooking_fuel" => DataComponent::CookingFuel,
+        "brewing_fuel" => DataComponent::BrewingFuel,
+        "mob_visibility" => DataComponent::MobVisibility,
+        "villager_variant" => DataComponent::VillagerVariant,
+        "wolf_variant" => DataComponent::WolfVariant,
+        "wolf_sound_variant" => DataComponent::WolfSoundVariant,
+        "wolf_collar" => DataComponent::WolfCollar,
+        "fox_variant" => DataComponent::FoxVariant,
+        "salmon_size" => DataComponent::SalmonSize,
+        "parrot_variant" => DataComponent::ParrotVariant,
+        "tropical_fish_pattern" => DataComponent::TropicalFishPattern,
+        "tropical_fish_base_color" => DataComponent::TropicalFishBaseColor,
+        "tropical_fish_pattern_color" => DataComponent::TropicalFishPatternColor,
+        "mooshroom_variant" => DataComponent::MooshroomVariant,
+        "rabbit_variant" => DataComponent::RabbitVariant,
+        "pig_variant" => DataComponent::PigVariant,
+        "pig_sound_variant" => DataComponent::PigSoundVariant,
+        "cow_variant" => DataComponent::CowVariant,
+        "cow_sound_variant" => DataComponent::CowSoundVariant,
+        "chicken_variant" => DataComponent::ChickenVariant,
+        "chicken_sound_variant" => DataComponent::ChickenSoundVariant,
+        "zombie_nautilus_variant" => DataComponent::ZombieNautilusVariant,
+        "frog_variant" => DataComponent::FrogVariant,
+        "horse_variant" => DataComponent::HorseVariant,
+        "painting_variant" => DataComponent::PaintingVariant,
+        "llama_variant" => DataComponent::LlamaVariant,
+        "axolotl_variant" => DataComponent::AxolotlVariant,
+        "cat_variant" => DataComponent::CatVariant,
+        "cat_sound_variant" => DataComponent::CatSoundVariant,
+        "cat_collar" => DataComponent::CatCollar,
+        "sheep_color" => DataComponent::SheepColor,
+        "shulker_color" => DataComponent::ShulkerColor,
+        "provides_pottery_pattern" => DataComponent::ProvidesPotteryPattern,
+        "sign_text_front" => DataComponent::SignTextFront,
+        "sign_text_back" => DataComponent::SignTextBack,
+        "waxed" => DataComponent::Waxed,
+        "cushion_color" => DataComponent::CushionColor,
+        _ => return None,
+    })
+}

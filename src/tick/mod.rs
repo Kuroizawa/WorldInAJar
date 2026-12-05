@@ -10,7 +10,7 @@ use tracing::warn;
 use wiaj_core::ids::PlayerId;
 
 use crate::state::PlayerSnapshot;
-use crate::{interior, recipes, selftest, state, storage};
+use crate::{deferred, interior, recipes, selftest, state, storage};
 
 /// Hard cap on delayed jobs executed in a single server tick (Plan C4).
 const MAX_JOBS_PER_TICK: usize = 256;
@@ -26,6 +26,10 @@ pub enum Job {
     ConvertMarkers(PlayerId),
     /// Restore a rejoining player's persisted interior session (Plan 03 C7).
     RestoreSession { player: PlayerId, attempt: u8 },
+    /// Advance an asynchronous snapshot composition job under the tick budget (Plan 04 E6).
+    Compose,
+    /// Completion notification for a snapshot composition job (Plan 04 E6).
+    ComposeDone { target_cell: i32, token: u64 },
     /// Advance a multi-tick selftest step.
     SelftestStep(u32),
 }
@@ -106,6 +110,9 @@ const PHASES: &[fn(&Server, &mut Budget)] = &[
     interior::tick_ensure_world,
     interior::policy::tick_expire,
     interior::sync_sessions_tick,
+    interior::scanner::tick_scan,
+    deferred::tick_probe,
+    interior::content::tick_flush,
     storage::tick_flush,
 ];
 
@@ -230,7 +237,7 @@ fn on_tick(server: Server) {
     }
 }
 
-fn phase_delayed_jobs(server: &Server, _budget: &mut Budget) {
+fn phase_delayed_jobs(server: &Server, budget: &mut Budget) {
     let now = state::current_tick();
     let due_jobs = state::with_tick(|t| {
         let mut ready = Vec::new();
@@ -258,6 +265,12 @@ fn phase_delayed_jobs(server: &Server, _budget: &mut Budget) {
             }
             Job::RestoreSession { player, attempt } => {
                 interior::restore_session(server, player, attempt);
+            }
+            Job::Compose => {
+                interior::content::step_compose(server, budget);
+            }
+            Job::ComposeDone { target_cell, token } => {
+                interior::content::on_compose_done(target_cell, token);
             }
             Job::SelftestStep(step) => {
                 selftest::on_step(server, step);

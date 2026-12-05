@@ -24,6 +24,7 @@
 pub mod assembly;
 pub mod boundary;
 pub mod config;
+pub mod deferred;
 pub mod doorway;
 pub mod error;
 pub mod face;
@@ -42,6 +43,8 @@ pub mod record;
 pub mod repo;
 pub mod sessions;
 pub mod shell;
+pub mod snapshot;
+pub mod snapshot_codec;
 pub mod spectator_recovery;
 pub mod workstation;
 
@@ -81,5 +84,18 @@ mod send_sync_check {
         assert_send_sync::<crate::config::Config>();
         assert_send_sync::<crate::legacy::LegacyRun>();
         assert_send_sync::<crate::workstation::WindowKind>();
+        assert_send_sync::<crate::snapshot::BitVec>();
+        assert_send_sync::<crate::snapshot::StateFacts>();
+        assert_send_sync::<crate::snapshot::Section>();
+        assert_send_sync::<crate::snapshot::Snapshot>();
+        assert_send_sync::<crate::snapshot::OwnedComposePart>();
+        assert_send_sync::<crate::snapshot::ComposeJob>();
+        assert_send_sync::<crate::deferred::EntityBlob>();
+        assert_send_sync::<crate::deferred::ItemBlob>();
+        assert_send_sync::<crate::deferred::ItemFallback>();
+        assert_send_sync::<crate::deferred::Action>();
+        assert_send_sync::<crate::deferred::Entry>();
+        assert_send_sync::<crate::deferred::StuckEntry>();
+        assert_send_sync::<crate::deferred::Queue>();
     }
 }

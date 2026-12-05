@@ -45,6 +45,14 @@ pub fn set_active_layout(layout: LayoutConfig) {
     ACTIVE_BASE_Y.store(layout.base_y, Ordering::Relaxed);
 }
 
+/// Returns the active cell pitch (`stride + gap`) lock-free.
+#[must_use]
+pub fn active_pitch() -> i32 {
+    ACTIVE_STRIDE
+        .load(Ordering::Relaxed)
+        .saturating_add(ACTIVE_GAP.load(Ordering::Relaxed))
+}
+
 /// Resolves and caches the `minecraft:barrier` default block state id (passing an **empty**
 /// property list so unknown property keys can never crash the host).
 pub fn resolve_barrier_state() -> Option<u16> {

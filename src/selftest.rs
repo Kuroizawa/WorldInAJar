@@ -1,12 +1,15 @@
-//! Runtime selftest framework and Plan 02 checks (Plan J1–J2).
+//! Runtime selftest framework and Plan 02–04 checks (Plan 02 J1–J2, Plan 03 E, Plan 04 F–G).
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use pumpkin_plugin_api::Server;
 use pumpkin_plugin_api::data_components::DataComponent;
+use pumpkin_plugin_api::world::{self as api_world, BlockPos};
 use tracing::{error, info};
-use wiaj_core::assembly::{JarAssembly, JarPart};
+use wiaj_core::assembly::{Cell, JarAssembly, JarPart};
 use wiaj_core::config::{Config, DEFAULT_CONFIG_TOML};
+use wiaj_core::deferred::{Action, EntityBlob, ItemBlob, ItemFallback, Queue};
 use wiaj_core::face::Face;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::interior_geo::CellGeo;
@@ -15,23 +18,47 @@ use wiaj_core::layout::{self, CellLayout};
 use wiaj_core::repo::JarRepository;
 use wiaj_core::sessions::{Session, Sessions};
 use wiaj_core::shell;
+use wiaj_core::snapshot::{AIR_STATE, Snapshot};
 
+use crate::interior::{content, palette, scanner};
 use crate::permissions::{self, perm};
 use crate::text::{self, msg};
-use crate::tick::{self, Job};
-use crate::{interior, items, recipes, state, storage};
+use crate::tick::{self, Budget, Job};
+use crate::{deferred, interior, items, recipes, state, storage};
 
 const STEP_TICK_ADVANCES: u32 = 1;
-const STEP_INTERIOR_READY: u32 = 2;
+const STEP_WAIT_ASYNC: u32 = 2;
 const TICK_ADVANCE_DELAY: u64 = 5;
-const INTERIOR_READY_POLL_DELAY: u64 = 5;
-const INTERIOR_READY_MAX_TICKS: u64 = 60;
+const ASYNC_POLL_DELAY: u64 = 5;
+const ASYNC_MAX_TICKS: u64 = 60;
+
+/// Reserved negative cell indices used only by Plan 04 selftest (never allocated to real jars).
+const TEST_SNAPSHOT_CELL: i32 = -1;
+const TEST_COMPOSE_TARGET_CELL: i32 = -2;
+const TEST_COMPOSE_SRC_A_CELL: i32 = -3;
+const TEST_COMPOSE_SRC_B_CELL: i32 = -4;
+
+#[derive(Debug)]
+struct PendingComposeCheck {
+    token: u64,
+    expected_samples: [([i32; 3], u16); 3],
+}
 
 #[derive(Debug)]
 struct ActiveRun {
     ok: u32,
     fail: u32,
     start_tick: u64,
+    tick_done: bool,
+    interior_ready_done: bool,
+    compose_done: bool,
+    pending_compose: Option<PendingComposeCheck>,
+}
+
+impl ActiveRun {
+    fn all_done(&self) -> bool {
+        self.tick_done && self.interior_ready_done && self.compose_done
+    }
 }
 
 static ACTIVE_RUN: Mutex<Option<ActiveRun>> = Mutex::new(None);
@@ -49,8 +76,8 @@ fn record_check(ok: &mut u32, fail: &mut u32, name: &str, result: Result<(), Str
     }
 }
 
-/// Runs all synchronous Plan 02 + Plan 03 selftest checks and schedules multi-tick steps via
-/// `Job::SelftestStep`.
+/// Runs all synchronous Plan 02–04 selftest checks and schedules multi-tick steps via
+/// `Job::SelftestStep` and `Job::Compose`.
 pub fn run(server: &Server) {
     let mut ok: u32 = 0;
     let mut fail: u32 = 0;
@@ -134,6 +161,46 @@ pub fn run(server: &Server) {
         "sessions_roundtrip",
         check_sessions_roundtrip(),
     );
+
+    // Plan 04 Section F & G checks.
+    record_check(&mut ok, &mut fail, "air_is_state_zero", check_air_is_state_zero());
+    record_check(&mut ok, &mut fail, "palette_roundtrip", check_palette_roundtrip());
+    record_check(
+        &mut ok,
+        &mut fail,
+        "snapshot_file_roundtrip",
+        check_snapshot_file_roundtrip(),
+    );
+    record_check(
+        &mut ok,
+        &mut fail,
+        "deferred_roundtrip",
+        check_deferred_roundtrip(),
+    );
+    record_check(
+        &mut ok,
+        &mut fail,
+        "deferred_idle_cost",
+        check_deferred_idle_cost(server),
+    );
+    record_check(
+        &mut ok,
+        &mut fail,
+        "scanner_idle",
+        check_scanner_idle(server),
+    );
+    bench_4096_block_reads(server);
+
+    // Kick off async compose_job_runs before installing ACTIVE_RUN (ComposeDone runs on next tick).
+    let (compose_done, pending_compose) = match start_compose_job_check(server) {
+        Ok(pending) => (false, Some(pending)),
+        Err(reason) => {
+            cleanup_compose_test_cells();
+            record_check(&mut ok, &mut fail, "compose_job_runs", Err(reason));
+            (true, None)
+        }
+    };
+
     info!("SELFTEST SKIP player_paths (needs a client)");
 
     let start_tick = state::current_tick();
@@ -143,10 +210,58 @@ pub fn run(server: &Server) {
             ok,
             fail,
             start_tick,
+            tick_done: false,
+            interior_ready_done: false,
+            compose_done,
+            pending_compose,
         });
     }
 
     tick::run_later(TICK_ADVANCE_DELAY, Job::SelftestStep(STEP_TICK_ADVANCES));
+}
+
+/// Callback from `Job::ComposeDone { target_cell, token }` for `compose_job_runs` (Plan 04 F).
+pub fn on_compose_done(target_cell: i32, token: u64) {
+    let pending_match = {
+        let mut guard = ACTIVE_RUN.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(run)
+                if !run.compose_done
+                    && run
+                        .pending_compose
+                        .as_ref()
+                        .is_some_and(|p| p.token == token) =>
+            {
+                run.pending_compose.take()
+            }
+            _ => None,
+        }
+    };
+
+    let Some(pending) = pending_match else {
+        return;
+    };
+
+    let result = verify_compose_result(target_cell, &pending.expected_samples);
+    cleanup_compose_test_cells();
+
+    let finished = {
+        let mut guard = ACTIVE_RUN.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(run) = guard.as_mut() else {
+            return;
+        };
+        record_check(&mut run.ok, &mut run.fail, "compose_job_runs", result);
+        run.compose_done = true;
+        if run.all_done() {
+            guard.take()
+        } else {
+            None
+        }
+    };
+
+    if let Some(done_run) = finished {
+        info!("SELFTEST DONE ok={} fail={}", done_run.ok, done_run.fail);
+    }
 }
 
 /// Handles multi-tick selftest steps fired by `Job::SelftestStep`.
@@ -172,6 +287,7 @@ pub fn on_step(_server: &Server, step: u32) {
                 ))
             };
             record_check(&mut run.ok, &mut run.fail, "tick_advances", tick_res);
+            run.tick_done = true;
 
             if interior::ready() {
                 record_check(
@@ -180,19 +296,20 @@ pub fn on_step(_server: &Server, step: u32) {
                     "interior_ready_within_60_ticks",
                     Ok(()),
                 );
+                run.interior_ready_done = true;
+            }
+
+            if run.all_done() {
                 info!("SELFTEST DONE ok={} fail={}", run.ok, run.fail);
             } else {
                 {
                     let mut guard = ACTIVE_RUN.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = Some(run);
                 }
-                tick::run_later(
-                    INTERIOR_READY_POLL_DELAY,
-                    Job::SelftestStep(STEP_INTERIOR_READY),
-                );
+                tick::run_later(ASYNC_POLL_DELAY, Job::SelftestStep(STEP_WAIT_ASYNC));
             }
         }
-        STEP_INTERIOR_READY => {
+        STEP_WAIT_ASYNC => {
             let active = {
                 let mut guard = ACTIVE_RUN.lock().unwrap_or_else(|e| e.into_inner());
                 guard.take()
@@ -203,33 +320,50 @@ pub fn on_step(_server: &Server, step: u32) {
 
             let now = state::current_tick();
             let elapsed = now.saturating_sub(run.start_tick);
-            if interior::ready() {
+            if !run.interior_ready_done {
+                if interior::ready() {
+                    record_check(
+                        &mut run.ok,
+                        &mut run.fail,
+                        "interior_ready_within_60_ticks",
+                        Ok(()),
+                    );
+                    run.interior_ready_done = true;
+                } else if elapsed >= ASYNC_MAX_TICKS {
+                    record_check(
+                        &mut run.ok,
+                        &mut run.fail,
+                        "interior_ready_within_60_ticks",
+                        Err(format!(
+                            "interior::ready() remained false after {elapsed} ticks"
+                        )),
+                    );
+                    run.interior_ready_done = true;
+                }
+            }
+
+            if !run.compose_done && elapsed >= ASYNC_MAX_TICKS {
+                let _ = run.pending_compose.take();
+                cleanup_compose_test_cells();
                 record_check(
                     &mut run.ok,
                     &mut run.fail,
-                    "interior_ready_within_60_ticks",
-                    Ok(()),
-                );
-                info!("SELFTEST DONE ok={} fail={}", run.ok, run.fail);
-            } else if elapsed >= INTERIOR_READY_MAX_TICKS {
-                record_check(
-                    &mut run.ok,
-                    &mut run.fail,
-                    "interior_ready_within_60_ticks",
+                    "compose_job_runs",
                     Err(format!(
-                        "interior::ready() remained false after {elapsed} ticks"
+                        "ComposeDone did not fire within {elapsed} ticks"
                     )),
                 );
+                run.compose_done = true;
+            }
+
+            if run.all_done() {
                 info!("SELFTEST DONE ok={} fail={}", run.ok, run.fail);
             } else {
                 {
                     let mut guard = ACTIVE_RUN.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = Some(run);
                 }
-                tick::run_later(
-                    INTERIOR_READY_POLL_DELAY,
-                    Job::SelftestStep(STEP_INTERIOR_READY),
-                );
+                tick::run_later(ASYNC_POLL_DELAY, Job::SelftestStep(STEP_WAIT_ASYNC));
             }
         }
         _ => {}
@@ -628,4 +762,430 @@ fn check_sessions_roundtrip() -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn check_air_is_state_zero() -> Result<(), String> {
+    let raw = api_world::resolve_block_state("minecraft:air", &[]);
+    if raw != Some(AIR_STATE) {
+        error!(
+            "air_is_state_zero invariant violated: minecraft:air resolved to {raw:?} (expected Some({AIR_STATE})); \
+             fix by making AIR_STATE a runtime-resolved u16 instead of constant 0"
+        );
+        return Err(format!(
+            "minecraft:air resolved to {raw:?}, expected Some({AIR_STATE}); make AIR_STATE a runtime value"
+        ));
+    }
+    let via_palette = palette::string_to_state("minecraft:air");
+    if via_palette != Some(AIR_STATE) {
+        return Err(format!(
+            "palette::string_to_state(\"minecraft:air\") = {via_palette:?}, expected Some({AIR_STATE})"
+        ));
+    }
+    Ok(())
+}
+
+fn check_palette_roundtrip() -> Result<(), String> {
+    const STATES: [&str; 20] = [
+        "minecraft:air",
+        "minecraft:stone",
+        "minecraft:dirt",
+        "minecraft:grass_block[snowy=false]",
+        "minecraft:grass_block[snowy=true]",
+        "minecraft:oak_planks",
+        "minecraft:oak_log[axis=x]",
+        "minecraft:oak_log[axis=y]",
+        "minecraft:oak_log[axis=z]",
+        "minecraft:glass",
+        "minecraft:barrier[waterlogged=false]",
+        "minecraft:oak_stairs[facing=east,half=bottom,shape=straight,waterlogged=false]",
+        "minecraft:oak_stairs[facing=north,half=top,shape=inner_left,waterlogged=true]",
+        "minecraft:oak_slab[type=top,waterlogged=false]",
+        "minecraft:chest[facing=south,type=single,waterlogged=false]",
+        "minecraft:furnace[facing=west,lit=true]",
+        "minecraft:wall_torch[facing=north]",
+        "minecraft:lever[face=wall,facing=east,powered=true]",
+        "minecraft:redstone_lamp[lit=true]",
+        "minecraft:oak_door[facing=west,half=lower,hinge=left,open=true,powered=false]",
+    ];
+
+    for &raw in &STATES {
+        let id = palette::string_to_state(raw)
+            .ok_or_else(|| format!("string_to_state returned None for '{raw}'"))?;
+        let back = palette::state_to_string(id)
+            .ok_or_else(|| format!("state_to_string returned None for id {id} ('{raw}')"))?;
+        if back != raw {
+            return Err(format!(
+                "roundtrip string mismatch for '{raw}': id={id} -> '{back}'"
+            ));
+        }
+        let id2 = palette::string_to_state(&back)
+            .ok_or_else(|| format!("second string_to_state returned None for '{back}'"))?;
+        if id2 != id {
+            return Err(format!(
+                "roundtrip id mismatch for '{raw}': {id} vs {id2}"
+            ));
+        }
+    }
+
+    // Verify safe resolver drops invalid property keys on a valid block without crashing host
+    // (Plan 04 B1), and returns None for unknown blocks.
+    let stone_id = palette::string_to_state("minecraft:stone")
+        .ok_or_else(|| "failed to resolve minecraft:stone".to_owned())?;
+    if palette::string_to_state("minecraft:stone[facing=east]") != Some(stone_id) {
+        return Err(
+            "safe resolver did not drop invalid property key to default minecraft:stone".to_owned(),
+        );
+    }
+    if palette::string_to_state("minecraft:definitely_not_a_real_block").is_some() {
+        return Err("safe resolver resolved nonexistent block".to_owned());
+    }
+
+    Ok(())
+}
+
+fn build_test_be_nbt(x: i32, y: i32, z: i32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(10); // TAG_Compound (unnamed root)
+    // TAG_String "id" = "minecraft:chest"
+    out.push(8);
+    out.extend_from_slice(&2_u16.to_be_bytes());
+    out.extend_from_slice(b"id");
+    let id = b"minecraft:chest";
+    out.extend_from_slice(&(id.len() as u16).to_be_bytes());
+    out.extend_from_slice(id);
+    // TAG_Int "x", "y", "z"
+    for (name, val) in [(b"x", x), (b"y", y), (b"z", z)] {
+        out.push(3);
+        out.extend_from_slice(&1_u16.to_be_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(&val.to_be_bytes());
+    }
+    out.push(0); // TAG_End
+    out
+}
+
+fn check_snapshot_file_roundtrip() -> Result<(), String> {
+    let stone = palette::string_to_state("minecraft:stone")
+        .ok_or_else(|| "failed to resolve minecraft:stone".to_owned())?;
+    let dirt = palette::string_to_state("minecraft:dirt")
+        .ok_or_else(|| "failed to resolve minecraft:dirt".to_owned())?;
+
+    // Collect 100 distinct valid state IDs that round-trip through the palette.
+    let mut distinct_ids: Vec<u16> = Vec::with_capacity(100);
+    for candidate in 1_u16..35_000 {
+        if let Some(s) = palette::state_to_string(candidate)
+            && palette::string_to_state(&s) == Some(candidate)
+        {
+            distinct_ids.push(candidate);
+            if distinct_ids.len() == 100 {
+                break;
+            }
+        }
+    }
+    if distinct_ids.len() < 100 {
+        return Err(format!(
+            "only collected {} valid distinct block states (needed 100)",
+            distinct_ids.len()
+        ));
+    }
+
+    let mut snap = Snapshot::new(32);
+    // 1. Uniform section.
+    let uniform_stone = [stone; 4096];
+    snap.replace_section([0, 0, 0], &uniform_stone);
+
+    // 2. 2-value section.
+    let mut two_val = [stone; 4096];
+    for (i, cell) in two_val.iter_mut().enumerate() {
+        if i % 2 == 1 {
+            *cell = dirt;
+        }
+    }
+    snap.replace_section([1, 0, 0], &two_val);
+
+    // 3. 100-value section.
+    let mut hundred_val = [AIR_STATE; 4096];
+    for (i, cell) in hundred_val.iter_mut().enumerate() {
+        if let Some(&state_id) = distinct_ids.get(i % 100) {
+            *cell = state_id;
+        }
+    }
+    snap.replace_section([0, 1, 0], &hundred_val);
+
+    // 4. Block entity entry.
+    snap.set_block_entity([2, 3, 4], build_test_be_nbt(2, 3, 4));
+
+    // Save under reserved cell index -1, drop from memory cache, reload from disk, compare.
+    content::put(TEST_SNAPSHOT_CELL, snap.clone());
+    state::with_snapshots(|cache| {
+        cache.entries.remove(&TEST_SNAPSHOT_CELL);
+    });
+
+    let reloaded = content::with_snapshot(TEST_SNAPSHOT_CELL, |opt| opt.cloned());
+    content::forget_cell(TEST_SNAPSHOT_CELL);
+
+    let Some(loaded) = reloaded else {
+        return Err("reloaded snapshot for cell -1 was None".to_owned());
+    };
+    if loaded.scale() != snap.scale() {
+        return Err(format!(
+            "scale mismatch: {} vs {}",
+            loaded.scale(),
+            snap.scale()
+        ));
+    }
+    if loaded.sections() != snap.sections() {
+        return Err(format!(
+            "sections mismatch after disk roundtrip (expected {}, got {})",
+            snap.sections().len(),
+            loaded.sections().len()
+        ));
+    }
+    if loaded.block_entities != snap.block_entities {
+        return Err("block_entities mismatch after disk roundtrip".to_owned());
+    }
+    Ok(())
+}
+
+fn start_compose_job_check(server: &Server) -> Result<PendingComposeCheck, String> {
+    let stone = palette::string_to_state("minecraft:stone")
+        .ok_or_else(|| "failed to resolve minecraft:stone".to_owned())?;
+    let glass = palette::string_to_state("minecraft:glass")
+        .ok_or_else(|| "failed to resolve minecraft:glass".to_owned())?;
+    let dirt = palette::string_to_state("minecraft:dirt")
+        .ok_or_else(|| "failed to resolve minecraft:dirt".to_owned())?;
+
+    let scale = 16;
+    let src_geo = CellGeo {
+        min: [0, 64, 0],
+        scale,
+        assembly: JarAssembly::single(),
+    };
+    let target_assembly = JarAssembly::new(vec![
+        JarPart::new(0, 0, 0, 2, 1, 1).map_err(|e| e.to_string())?,
+    ])
+    .map_err(|e| e.to_string())?;
+    let target_geo = CellGeo {
+        min: [0, 64, 0],
+        scale,
+        assembly: target_assembly,
+    };
+
+    let mut snap_a = Snapshot::new(scale);
+    snap_a.set([2, 2, 2], stone);
+    snap_a.set([10, 5, 10], glass);
+
+    let mut snap_b = Snapshot::new(scale);
+    snap_b.set([3, 4, 5], dirt);
+
+    content::put(TEST_COMPOSE_SRC_A_CELL, snap_a);
+    content::put(TEST_COMPOSE_SRC_B_CELL, snap_b);
+
+    let sources = [
+        content::ComposeSource {
+            cell: TEST_COMPOSE_SRC_A_CELL,
+            jar_id: None,
+            source_geo: src_geo.clone(),
+            offset_cells: [0, 0, 0],
+            cells: vec![Cell::new(0, 0, 0)],
+        },
+        content::ComposeSource {
+            cell: TEST_COMPOSE_SRC_B_CELL,
+            jar_id: None,
+            source_geo: src_geo,
+            offset_cells: [1, 0, 0],
+            cells: vec![Cell::new(0, 0, 0)],
+        },
+    ];
+
+    let token = content::compose_into(server, TEST_COMPOSE_TARGET_CELL, target_geo, &sources)?;
+    Ok(PendingComposeCheck {
+        token,
+        expected_samples: [
+            ([2, 2, 2], stone),
+            ([10, 5, 10], glass),
+            ([scale + 3, 4, 5], dirt),
+        ],
+    })
+}
+
+fn verify_compose_result(
+    target_cell: i32,
+    expected_samples: &[([i32; 3], u16); 3],
+) -> Result<(), String> {
+    if target_cell != TEST_COMPOSE_TARGET_CELL {
+        return Err(format!(
+            "unexpected ComposeDone target_cell {target_cell}, expected {TEST_COMPOSE_TARGET_CELL}"
+        ));
+    }
+    content::with_snapshot(target_cell, |opt| {
+        let Some(snap) = opt else {
+            return Err("composed target snapshot missing from cache".to_owned());
+        };
+        for &(pos, want) in expected_samples {
+            let got = snap.get(pos);
+            if got != want {
+                return Err(format!(
+                    "composed block mismatch at {pos:?}: got {got}, expected {want}"
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn cleanup_compose_test_cells() {
+    content::forget_cell(TEST_COMPOSE_TARGET_CELL);
+    content::forget_cell(TEST_COMPOSE_SRC_A_CELL);
+    content::forget_cell(TEST_COMPOSE_SRC_B_CELL);
+}
+
+fn check_deferred_roundtrip() -> Result<(), String> {
+    let world_name = interior::world_name();
+    let far_x = 1_000_000_i32;
+    let far_y = 64_i32;
+    let far_z = 1_000_000_i32;
+    let far_cx = far_x >> 4;
+    let far_cz = far_z >> 4;
+
+    let actions = vec![
+        Action::SetBlock {
+            pos: [far_x, far_y, far_z],
+            state: "minecraft:stone".to_owned(),
+        },
+        Action::SetBlockEntity {
+            pos: [far_x + 1, far_y, far_z],
+            nbt: build_test_be_nbt(far_x + 1, far_y, far_z),
+        },
+        Action::ClearBlocksIf {
+            positions: vec![[far_x + 2, far_y, far_z]],
+            only_if: "minecraft:glass".to_owned(),
+        },
+        Action::SpawnEntity {
+            pos: [f64::from(far_x + 3) + 0.5, f64::from(far_y) + 1.0, f64::from(far_z) + 0.5],
+            yaw: 45.0,
+            pitch: -10.0,
+            entity: EntityBlob {
+                type_key: "minecraft:armor_stand".to_owned(),
+                data: vec![("marker".to_owned(), "true".to_owned())],
+            },
+        },
+        Action::InsertItem {
+            pos: [far_x + 4, far_y, far_z],
+            item: ItemBlob {
+                key: "minecraft:diamond".to_owned(),
+                count: 3,
+                components: vec![("minecraft:max_stack_size".to_owned(), vec![1, 2, 3])],
+            },
+            fallback: ItemFallback::DropAt {
+                pos: [
+                    f64::from(far_x + 4) + 0.5,
+                    f64::from(far_y) + 1.5,
+                    f64::from(far_z) + 0.5,
+                ],
+            },
+        },
+    ];
+
+    let mut pushed_ids = Vec::with_capacity(actions.len());
+    for action in &actions {
+        pushed_ids.push(deferred::push(&world_name, action.clone()));
+    }
+
+    storage::force_save_deferred();
+
+    let result = (|| -> Result<(), String> {
+        let raw = storage::read_text(storage::DEFERRED_FILE)
+            .map_err(|e| format!("failed reading {}: {e}", storage::DEFERRED_FILE))?
+            .ok_or_else(|| format!("{} missing after force_save_deferred", storage::DEFERRED_FILE))?;
+        let mut reloaded =
+            Queue::from_json(&raw).map_err(|e| format!("Queue::from_json failed: {e}"))?;
+        if !reloaded.has_pending(&world_name, far_cx, far_cz) {
+            return Err("reloaded Queue missing pending test chunk".to_owned());
+        }
+        let entries = reloaded.take_chunk(&world_name, far_cx, far_cz);
+        for (id, expected_action) in pushed_ids.iter().zip(actions.iter()) {
+            let found = entries.iter().find(|e| e.id == *id);
+            match found {
+                None => return Err(format!("deferred entry id={id} missing after reload")),
+                Some(entry) if &entry.action != expected_action => {
+                    return Err(format!(
+                        "deferred entry id={id} mismatch after reload: {:?} != {:?}",
+                        entry.action, expected_action
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    })();
+
+    for id in pushed_ids {
+        let _ = deferred::remove_by_id(id);
+    }
+    storage::force_save_deferred();
+
+    result
+}
+
+fn check_deferred_idle_cost(server: &Server) -> Result<(), String> {
+    if deferred::len() > 0 {
+        info!(
+            "SELFTEST INFO deferred_idle_cost: queue has {} real pending actions, skipping empty-queue assertion",
+            deferred::len()
+        );
+        return Ok(());
+    }
+    let mut budget = Budget::new(Instant::now() + Duration::from_millis(5), u32::MAX);
+    let probes = deferred::probe_now(server, &mut budget);
+    if probes != 0 {
+        return Err(format!(
+            "expected 0 probes on empty deferred queue, got {probes}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_scanner_idle(server: &Server) -> Result<(), String> {
+    let occupied = !scanner::occupied_cells().is_empty();
+    if occupied {
+        info!(
+            "SELFTEST INFO scanner_idle: player inside jar (scanner active), last_tick_reads={}",
+            scanner::last_tick_reads()
+        );
+        return Ok(());
+    }
+    let mut budget = Budget::new(Instant::now() + Duration::from_millis(5), u32::MAX);
+    scanner::tick_scan(server, &mut budget);
+    let reads = scanner::last_tick_reads();
+    if reads != 0 {
+        return Err(format!(
+            "expected 0 scanner reads with no occupants, got {reads}"
+        ));
+    }
+    Ok(())
+}
+
+fn bench_4096_block_reads(server: &Server) {
+    let name = interior::world_name();
+    let Some(world) = server.get_world_by_name(&name) else {
+        info!("SELFTEST INFO block_read_4096_bench: skipped (interior world unavailable)");
+        return;
+    };
+    let loaded = world.get_chunk(0, 0).is_some();
+    let start = Instant::now();
+    let mut acc: u64 = 0;
+    for y in 64_i32..80 {
+        for z in 0_i32..16 {
+            for x in 0_i32..16 {
+                acc = acc.wrapping_add(u64::from(world.get_block_state_id(BlockPos { x, y, z })));
+            }
+        }
+    }
+    let elapsed = start.elapsed();
+    let total_us = elapsed.as_micros();
+    let per_read_ns = elapsed.as_nanos() / 4096;
+    info!(
+        "SELFTEST INFO block_read_4096_bench: loaded={loaded} total_us={total_us} per_read_ns={per_read_ns} checksum={acc}"
+    );
 }

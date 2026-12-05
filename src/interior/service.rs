@@ -1,6 +1,8 @@
 //! Interior session management, enter/exit transfers, environment sync, rejoin restore, and
 //! jar destruction (Plan 03 C2–C9).
 
+use std::collections::HashMap;
+
 use pumpkin_plugin_api::events::{EventHandler, EventPriority, PlayerJoinEvent, PlayerLeaveEvent};
 use pumpkin_plugin_api::player::PlayerWeather;
 use pumpkin_plugin_api::world::BlockPos;
@@ -13,7 +15,7 @@ use wiaj_core::layout;
 use wiaj_core::record::JarRecord;
 use wiaj_core::sessions::Session;
 
-use crate::interior::{content, policy, world};
+use crate::interior::{content, policy, scanner, world};
 use crate::state;
 use crate::text::{self, msg};
 use crate::tick::{self, Budget, Job};
@@ -145,6 +147,7 @@ pub fn exit(server: &Server, player: &Player) -> ExitResult {
     }
 
     forget(player);
+    maybe_finalize_if_empty(server, jar.id(), jar.cell());
     ExitResult::Exited
 }
 
@@ -223,20 +226,23 @@ pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
     let now = state::current_tick();
 
     if player_world != interior_world {
-        let removed = state::with_sessions(|sessions| {
+        let removed_jar = state::with_sessions(|sessions| {
             let keep_pending = sessions
                 .get(player_id)
                 .is_some_and(|s| s.pending_until.is_some_and(|u| u > now));
             if keep_pending {
-                false
+                None
             } else {
-                sessions.remove(player_id).is_some()
+                sessions.remove(player_id).map(|s| s.jar)
             }
         })
-        .unwrap_or(false);
-        if removed {
+        .flatten();
+        if let Some(old_jar) = removed_jar {
             clear_env_throttle(player_id);
             reset_environment(player);
+            if let Some(cell) = cell_of_jar(old_jar) {
+                maybe_finalize_if_empty(server, old_jar, cell);
+            }
         }
         return None;
     }
@@ -249,7 +255,8 @@ pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
     let matched = resolve_jar_at_position(pos);
     match matched {
         Some(jar) => {
-            state::with_sessions(|sessions| {
+            let prev_jar = state::with_sessions(|sessions| {
+                let prev = sessions.get(player_id).map(|s| s.jar);
                 sessions.insert(
                     player_id,
                     Session {
@@ -260,17 +267,31 @@ pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
                         pending_until: None,
                     },
                 );
-            });
+                prev
+            })
+            .flatten();
             policy::mark_arrived(player_id);
+            scanner::mark_occupied(jar.id(), jar.cell());
+            if let Some(old_jar) = prev_jar
+                && old_jar != jar.id()
+                && let Some(old_cell) = cell_of_jar(old_jar)
+            {
+                maybe_finalize_if_empty(server, old_jar, old_cell);
+            }
             maybe_apply_environment(server, player, player_id, jar.world(), now);
             Some(jar)
         }
         None => {
-            let removed = state::with_sessions(|sessions| sessions.remove(player_id).is_some())
-                .unwrap_or(false);
-            if removed {
+            let removed_jar = state::with_sessions(|sessions| {
+                sessions.remove(player_id).map(|s| s.jar)
+            })
+            .flatten();
+            if let Some(old_jar) = removed_jar {
                 clear_env_throttle(player_id);
                 reset_environment(player);
+                if let Some(cell) = cell_of_jar(old_jar) {
+                    maybe_finalize_if_empty(server, old_jar, cell);
+                }
             }
             None
         }
@@ -278,7 +299,8 @@ pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
 }
 
 /// Tick phase (every 5 ticks, budgeted): polls online players via the shared per-tick
-/// `TickState.players` cache and reconciles sessions and per-player environment (Plan 03 C4–C5).
+/// `TickState.players` cache and reconciles sessions, scanner occupancy, and per-player
+/// environment (Plan 03 C4–C5, Plan 04 D1/D5).
 pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
     let now = state::current_tick();
     if now % SESSION_SYNC_INTERVAL_TICKS != 0 {
@@ -287,15 +309,23 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
 
     let players = tick::cached_players(server);
     if players.is_empty() {
+        let had_occupied =
+            state::with_scanner(|s| !s.occupied_jars.is_empty()).unwrap_or(false);
+        if had_occupied {
+            scanner::reconcile_occupied(server, &HashMap::new());
+        }
         return;
     }
 
     let interior_world = world::world_name();
     let mut env_refresh: Vec<(PlayerId, String)> = Vec::new();
     let mut env_reset: Vec<PlayerId> = Vec::new();
+    let mut currently_occupied: HashMap<JarId, i32> = HashMap::new();
+    let mut completed_all_players = true;
 
     for snap in &players {
         if !budget.time_left() {
+            completed_all_players = false;
             break;
         }
 
@@ -303,6 +333,7 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
             match resolve_jar_at_position(snap.pos) {
                 Some(jar) => {
                     let jar_id = jar.id();
+                    let cell = jar.cell();
                     let outside_world = jar.world().to_owned();
                     state::with_sessions(|sessions| {
                         sessions.insert(
@@ -317,6 +348,7 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                         );
                     });
                     policy::mark_arrived(snap.id);
+                    currently_occupied.insert(jar_id, cell);
                     if env_refresh_due(snap.id, now) {
                         env_refresh.push((snap.id, outside_world));
                     }
@@ -349,6 +381,14 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                 clear_env_throttle(snap.id);
                 env_reset.push(snap.id);
             }
+        }
+    }
+
+    if completed_all_players {
+        scanner::reconcile_occupied(server, &currently_occupied);
+    } else {
+        for (&jar_id, &cell) in &currently_occupied {
+            scanner::mark_occupied(jar_id, cell);
         }
     }
 
@@ -400,8 +440,8 @@ pub fn forget(player: &Player) {
     }
 }
 
-/// Registers `PlayerJoinEvent` and `PlayerLeaveEvent` handlers for session persistence and rejoin
-/// restore (Plan 03 C7).
+/// Registers `PlayerJoinEvent`, `PlayerLeaveEvent`, and live scanner block place/break handlers
+/// (Plan 03 C7, Plan 04 D3).
 pub fn register_events(context: &Context) -> Result<(), String> {
     context
         .register_event_handler::<PlayerJoinEvent, _>(
@@ -417,6 +457,7 @@ pub fn register_events(context: &Context) -> Result<(), String> {
             false,
         )
         .map_err(|err| format!("Failed to register PlayerLeaveEvent handler: {err}"))?;
+    scanner::register_events(context)?;
     Ok(())
 }
 
@@ -449,23 +490,37 @@ struct InteriorLeaveHandler;
 impl EventHandler<PlayerLeaveEvent> for InteriorLeaveHandler {
     fn handle(
         &self,
-        _server: Server,
+        server: Server,
         event: pumpkin_plugin_api::events::EventData<PlayerLeaveEvent>,
     ) -> pumpkin_plugin_api::events::EventData<PlayerLeaveEvent> {
         let player_id = state::player_id_from_uuid(event.player.get_id());
         let interior_world = world::world_name();
         let current_world = event.player.get_world().get_name();
+        let mut leaving_jar: Option<JarId> = None;
         if current_world == interior_world {
             let pos = event.player.get_position();
             let yaw = event.player.get_yaw();
             let pitch = event.player.get_pitch();
-            state::with_sessions(|sessions| {
+            leaving_jar = state::with_sessions(|sessions| {
                 // Keep the session on disconnect so rejoin restores them to this exact pose (C7).
                 let _ = sessions.update_pose(player_id, [pos.0, pos.1, pos.2], yaw, pitch);
-            });
+                sessions.get(player_id).map(|s| s.jar)
+            })
+            .flatten();
         }
         clear_env_throttle(player_id);
         policy::mark_arrived(player_id);
+
+        // If this was the last online occupant of the jar, run the D5 final snapshot pass while
+        // the interior chunks are still loaded.
+        if let Some(jar_id) = leaving_jar {
+            let others_inside = occupants(&server, jar_id)
+                .into_iter()
+                .any(|(pid, _)| pid != player_id);
+            if !others_inside && let Some(cell) = cell_of_jar(jar_id) {
+                scanner::mark_empty_and_finalize(&server, jar_id, cell);
+            }
+        }
         event
     }
 }
@@ -632,7 +687,20 @@ pub fn destroy(server: &Server, jar: &JarRecord) {
         }
     }
 
-    content::forget(jar.id());
+    scanner::forget_jar(jar.id(), jar.cell());
+    content::forget_cell(jar.cell());
+}
+
+/// Finalizes and marks `jar_id` empty in the live scanner if no confirmed online occupants remain
+/// (Plan 04 D5).
+pub fn maybe_finalize_if_empty(server: &Server, jar_id: JarId, cell: i32) {
+    if occupants(server, jar_id).is_empty() {
+        scanner::mark_empty_and_finalize(server, jar_id, cell);
+    }
+}
+
+fn cell_of_jar(jar_id: JarId) -> Option<i32> {
+    state::with_repo(|repo| repo.by_id(jar_id).map(|r| r.cell())).flatten()
 }
 
 /// Returns the spawn location of the first server world as `(world_name, [x, y, z], yaw, pitch)`.
