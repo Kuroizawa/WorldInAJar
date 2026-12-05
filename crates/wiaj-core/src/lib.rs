@@ -23,6 +23,7 @@
 
 pub mod assembly;
 pub mod boundary;
+pub mod carrier_index;
 pub mod config;
 pub mod deferred;
 pub mod doomed;
@@ -38,6 +39,7 @@ pub mod legacy;
 pub mod list_format;
 pub mod lore;
 pub mod occlusion;
+pub mod pending_ops;
 pub mod planner;
 pub mod portal_geometry;
 pub mod preview_math;
@@ -49,6 +51,7 @@ pub mod shell;
 pub mod snapshot;
 pub mod snapshot_codec;
 pub mod spectator_recovery;
+pub mod transfer;
 pub mod workstation;
 
 #[cfg(test)]
@@ -104,5 +107,9 @@ mod send_sync_check {
         assert_send_sync::<crate::deferred::Entry>();
         assert_send_sync::<crate::deferred::StuckEntry>();
         assert_send_sync::<crate::deferred::Queue>();
+        assert_send_sync::<crate::carrier_index::CarrierIndex>();
+        assert_send_sync::<crate::carrier_index::Holder>();
+        assert_send_sync::<crate::pending_ops::PendingOps>();
+        assert_send_sync::<crate::pending_ops::PendingOpRecord>();
     }
 }

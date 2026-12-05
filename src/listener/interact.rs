@@ -63,6 +63,22 @@ impl EventHandler<PlayerInteractEvent> for JarInteractHandler {
         };
         let pos = [clicked.x, clicked.y, clicked.z];
 
+        // §A.19 (LOW, before the enter/exit logic): a bed inside a jar sets the jar's respawn
+        // point. Names are compared by suffix; the check is a string test, no host call.
+        if event.block.ends_with("_bed") {
+            let player_id = state::player_id_from_uuid(event.player.get_id());
+            let tick = state::current_tick();
+            if let Some(cancelled) = recall_click(player_id, tick) {
+                event.cancelled |= cancelled;
+                return event;
+            }
+            if let Some(cancel) = listener::isolation::bed_click(&event.player, pos) {
+                remember_click(player_id, tick, cancel);
+                event.cancelled |= cancel;
+                return event;
+            }
+        }
+
         // E1 early exit (pure, no host call): the block is neither a placed-jar block nor on an
         // interior exit wall.
         let candidates: Vec<(JarId, String)> = state::with_repo(|r| {

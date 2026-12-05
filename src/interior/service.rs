@@ -351,6 +351,12 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
     let mut lore_dirty: Vec<Option<JarId>> = Vec::new();
     let mut currently_occupied: HashMap<JarId, i32> = HashMap::new();
     let mut completed_all_players = true;
+    // Plan 07 D1 fallback / E: corrective actions collected under the loop, run after it.
+    let mut inside_ids: Vec<PlayerId> = Vec::new();
+    let mut stray_ids: Vec<PlayerId> = Vec::new();
+    let mut foreign_arrivals: Vec<(PlayerId, JarId)> = Vec::new();
+    let mut illegal_exits: Vec<(PlayerId, Session)> = Vec::new();
+    let mut left_ids: Vec<PlayerId> = Vec::new();
 
     for snap in &players {
         if !budget.time_left() {
@@ -383,6 +389,12 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                         lore_dirty.push(prev_jar);
                         lore_dirty.push(Some(jar_id));
                     }
+                    // Plan 07 D1 fallback: a player appears in a jar without a session and
+                    // without a permitted teleport -> the guard did not see the move.
+                    if prev_jar.is_none() && !policy::is_permitted(snap.id) {
+                        foreign_arrivals.push((snap.id, jar_id));
+                    }
+                    inside_ids.push(snap.id);
                     policy::mark_arrived(snap.id);
                     currently_occupied.insert(jar_id, cell);
                     if env_refresh_due(snap.id, now) {
@@ -396,6 +408,7 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                         continue;
                     }
                     // Player is in the interior world outside every jar cell: keep no session.
+                    stray_ids.push(snap.id);
                     let removed = state::with_sessions(|sessions| {
                         sessions.remove(snap.id).map(|s| s.jar)
                     })
@@ -408,13 +421,22 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                 }
             }
         } else {
+            left_ids.push(snap.id);
             // Player is online outside the interior world: keep only if within pending window.
             let removed = state::with_sessions(|sessions| {
                 let existing = sessions.get(snap.id)?;
                 if existing.pending_until.is_some_and(|until| until > now) {
                     None
                 } else {
-                    sessions.remove(snap.id).map(|s| s.jar)
+                    let session = existing.clone();
+                    let jar = session.jar;
+                    sessions.remove(snap.id);
+                    // Plan 07 D1 fallback: a confirmed occupant is outside without a permitted
+                    // exit -> remember the session so the move can be undone after the loop.
+                    if session.pending_until.is_none() {
+                        illegal_exits.push((snap.id, session));
+                    }
+                    Some(jar)
                 }
             })
             .flatten();
@@ -429,6 +451,16 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
     if !lore_dirty.is_empty() {
         crate::lore::request_refresh_many(&lore_dirty);
     }
+
+    apply_isolation_followups(
+        server,
+        now,
+        &inside_ids,
+        &stray_ids,
+        &left_ids,
+        foreign_arrivals,
+        illegal_exits,
+    );
 
     if completed_all_players {
         scanner::reconcile_occupied(server, &currently_occupied);
@@ -449,6 +481,98 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
         if let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(player_id)) {
             reset_environment(&player);
         }
+    }
+}
+
+/// Plan 07 D1 fallback and E, run after the session loop: corrective teleports for moves the
+/// guard did not see, and the return of players stranded in the interior world outside every
+/// jar. Does nothing (no host call) when no player needs attention.
+fn apply_isolation_followups(
+    server: &Server,
+    now: u64,
+    inside_ids: &[PlayerId],
+    stray_ids: &[PlayerId],
+    left_ids: &[PlayerId],
+    foreign_arrivals: Vec<(PlayerId, JarId)>,
+    illegal_exits: Vec<(PlayerId, Session)>,
+) {
+    use crate::state::OutsideState;
+
+    if inside_ids.is_empty()
+        && stray_ids.is_empty()
+        && left_ids.is_empty()
+        && foreign_arrivals.is_empty()
+        && illegal_exits.is_empty()
+    {
+        return;
+    }
+    // Illegal exits are judged before `seen_inside` forgets the players that left.
+    let mut to_correct: Vec<(PlayerId, Session)> = Vec::new();
+    state::with_isolation(|i| {
+        for (id, sess) in illegal_exits {
+            if i.seen_inside.contains(&id) {
+                to_correct.push((id, sess));
+            }
+        }
+        for id in left_ids {
+            i.seen_inside.remove(id);
+            i.outside.remove(id);
+        }
+        for id in inside_ids {
+            i.outside.remove(id);
+            i.seen_inside.insert(*id);
+        }
+    });
+    for (id, sess) in to_correct {
+        if !policy::is_permitted(id) {
+            crate::listener::isolation::correct_illegal_exit(server, id, sess.jar, sess.pos, sess.yaw, sess.pitch);
+        }
+    }
+    for (id, jar) in foreign_arrivals {
+        crate::listener::isolation::correct_foreign_arrival(server, id, jar);
+    }
+
+    // E: more than 40 consecutive ticks inside the interior world but in no jar.
+    let mut due: Vec<PlayerId> = Vec::new();
+    state::with_isolation(|i| {
+        for &id in stray_ids {
+            match i.outside.get(&id).copied() {
+                None => {
+                    i.outside.insert(id, OutsideState::Since(now));
+                }
+                Some(OutsideState::Since(since)) => {
+                    if now.saturating_sub(since) > crate::listener::isolation::STRAY_GRACE_TICKS {
+                        due.push(id);
+                    }
+                }
+                Some(OutsideState::Exempt) => {}
+            }
+        }
+    });
+    for id in due {
+        if policy::is_permitted(id) {
+            state::with_isolation(|i| {
+                i.outside.insert(id, OutsideState::Since(now));
+            });
+            continue;
+        }
+        let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(id)) else {
+            continue;
+        };
+        let exempt = matches!(
+            player.get_gamemode(),
+            pumpkin_plugin_api::common::GameMode::Creative | pumpkin_plugin_api::common::GameMode::Spectator
+        ) && crate::permissions::has(&player, crate::permissions::perm::ADMIN);
+        if exempt {
+            state::with_isolation(|i| {
+                i.outside.insert(id, OutsideState::Exempt);
+            });
+            continue;
+        }
+        state::with_isolation(|i| {
+            i.outside.remove(&id);
+        });
+        crate::listener::isolation::return_stray(server, id);
     }
 }
 
@@ -518,8 +642,23 @@ impl EventHandler<PlayerJoinEvent> for InteriorJoinHandler {
     ) -> pumpkin_plugin_api::events::EventData<PlayerJoinEvent> {
         crate::lore::refresh_player(&server, &event.player);
         let player_id = state::player_id_from_uuid(event.player.get_id());
-        let session_jar =
-            state::with_sessions(|sessions| sessions.get(player_id).map(|s| s.jar)).flatten();
+        // A persisted session is "pending" until the restore teleport landed: without this the
+        // 5-tick session sync would drop it (the player joins in the default world) before
+        // `Job::RestoreSession` runs (Plan 07 D6, spec03 §A.9).
+        let now = state::current_tick();
+        let session_jar = state::with_sessions(|sessions| {
+            let existing = sessions.get(player_id).cloned()?;
+            let jar = existing.jar;
+            sessions.insert(
+                player_id,
+                Session {
+                    pending_until: Some(now.saturating_add(ENTRY_PENDING_TICKS)),
+                    ..existing
+                },
+            );
+            Some(jar)
+        })
+        .flatten();
         if let Some(jar_id) = session_jar {
             crate::lore::request_refresh(jar_id);
             tick::run_later(
@@ -799,6 +938,26 @@ pub fn default_world_spawn(server: &Server) -> Option<(String, [f64; 3], f32, f3
         spawn.yaw,
         spawn.pitch,
     ))
+}
+
+/// `jarAt(location)` (spec03 §A.28) for an exact interior-world position: the id of the jar
+/// whose cells contain it (O(1): `index_at` -> `by_cell` -> `CellGeo::contains`; pure).
+#[must_use]
+pub fn jar_id_at(pos: [f64; 3]) -> Option<JarId> {
+    resolve_jar_at_position(pos).map(|r| r.id())
+}
+
+/// `jarAt(block location)` for an interior-world block position (pure).
+#[must_use]
+pub fn jar_id_at_block(pos: [i32; 3]) -> Option<JarId> {
+    let layout = world::active_layout();
+    let cell = layout::index_at(pos[0], pos[2], layout.pitch())?;
+    state::with_repo(|repo| {
+        let rec = repo.by_cell(cell)?;
+        let geo = CellGeo::from_record_with_layout(rec, layout.stride, layout.gap, layout.base_y);
+        geo.contains_block(pos[0], pos[1], pos[2]).then(|| rec.id())
+    })
+    .flatten()
 }
 
 fn resolve_jar_at_position(pos: [f64; 3]) -> Option<JarRecord> {

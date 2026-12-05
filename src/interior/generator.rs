@@ -16,6 +16,7 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use pumpkin_plugin_api::world::resolve_block_state;
+use pumpkin_plugin_api::worldgen::PluginBiome;
 use pumpkin_plugin_api::{ChunkBuffer, ChunkGenerator};
 use tracing::{debug, error};
 use wiaj_core::ids::JarId;
@@ -39,6 +40,17 @@ static ACTIVE_GAP: AtomicI32 = AtomicI32::new(24);
 static ACTIVE_BASE_Y: AtomicI32 = AtomicI32::new(64);
 /// Exclusive upper Y bound (`min_y + height`) observed from the interior world's `ChunkBuffer`.
 static INTERIOR_MAX_Y: AtomicI32 = AtomicI32::new(320);
+
+/// `interior.mob-spawning` mirrored lock-free for the generator (Plan 07 D5).
+static MOB_SPAWNING: AtomicBool = AtomicBool::new(true);
+
+/// Updates whether newly generated interior chunks may spawn mobs (`interior.mob-spawning`).
+///
+/// When `false`, chunks generated **from now on** get the `the_void` biome (empty spawn lists,
+/// no precipitation); chunks generated earlier keep their biome.
+pub fn set_mob_spawning(enabled: bool) {
+    MOB_SPAWNING.store(enabled, Ordering::Relaxed);
+}
 
 /// Returns the cached exclusive upper Y bound of the interior world (default `320`).
 #[must_use]
@@ -101,6 +113,14 @@ pub fn barrier_state_id() -> Option<u16> {
 pub struct InteriorGenerator;
 
 impl ChunkGenerator for InteriorGenerator {
+    /// Natural spawns fire no event (`pumpkin-workarounds.md` §7): the only control is the
+    /// biome. `the_void` has empty spawn lists and no precipitation.
+    fn generate_biomes(&self, buffer: &mut ChunkBuffer) {
+        if !MOB_SPAWNING.load(Ordering::Relaxed) {
+            buffer.fill_biome(PluginBiome::TheVoid);
+        }
+    }
+
     fn generate_noise(&self, buffer: &mut ChunkBuffer) {
         let Some(barrier_state) = barrier_state_id() else {
             if !BARRIER_ERR_LOGGED.swap(true, Ordering::Relaxed) {

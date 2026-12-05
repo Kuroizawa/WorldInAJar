@@ -7,7 +7,7 @@ use pumpkin_plugin_api::{DamageType, EntityType, GameRule, ItemStack, Player, Se
 use tracing::warn;
 use wiaj_core::deferred::Action;
 
-use crate::{deferred, items, state};
+use crate::{carrier, deferred, items, state};
 
 /// Cache duration (in ticks) for the global `doMobLoot` (`GameRule::MobDrops`) check (Plan 05 B2).
 const MOB_LOOT_CACHE_TICKS: u64 = 200;
@@ -77,6 +77,8 @@ pub fn drop_stack(
     };
 
     let stack = make();
+    // Plan 07 C1: remember where a dropped jar item ends up (read before the stack is consumed).
+    let dropped_jar = items::jar_id(&stack);
     living.set_equipment(EquipmentSlot::MainHand, Some(stack));
 
     let mob_uuid = mob.get_uuid();
@@ -109,6 +111,11 @@ pub fn drop_stack(
             };
             item_entity.teleport(target_pos, item_entity.get_world());
             item_entity.set_velocity(velocity);
+            if let Some(jar) = dropped_jar {
+                let uuid = item_entity.get_uuid();
+                let bits = (u128::from(uuid.high) << 64) | u128::from(uuid.low);
+                carrier::note_item_entity(jar, world_name, [target_pos.0, target_pos.1, target_pos.2], Some(bits));
+            }
             DropResult::Dropped
         }
         None => DropResult::Failed("helper death did not produce an item entity".to_owned()),
@@ -146,9 +153,15 @@ pub fn give_or_defer(
     if let Some(p) = player
         && items::give(p, &make)
     {
+        // The jar is in the inventory now: let the next scan record the holder (plan 07 C1).
+        carrier::request_scan(state::player_id_from_uuid(p.get_id()), carrier::ScanHint::default());
         return;
     }
     let stack = make();
+    if let Some(jar) = items::jar_id(&stack) {
+        // Deferred drop: the item will appear at `pos` once its chunk loads.
+        carrier::note_item_entity(jar, world_name, pos, None);
+    }
     let blob = items::item_stack_to_blob(&stack);
     let _ = deferred::push(world_name, Action::DropItem { pos, item: blob });
 }

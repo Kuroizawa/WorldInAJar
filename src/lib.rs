@@ -8,6 +8,7 @@
     clippy::indexing_slicing
 )]
 
+mod carrier;
 mod combine;
 mod commands;
 mod deferred;
@@ -22,10 +23,12 @@ mod lore;
 mod permissions;
 mod recipes;
 mod selftest;
+mod selftest_transfer;
 mod state;
 mod storage;
 mod text;
 mod tick;
+mod transfer;
 
 use pumpkin_plugin_api::{Context, Plugin, PluginMetadata};
 use tracing::{error, info, warn};
@@ -77,6 +80,7 @@ fn load_inner(context: &Context) -> Result<(), String> {
         warn!("Failed to create cells directory '{}': {err}", storage::CELLS_DIR);
     }
     storage::load_deferred();
+    storage::load_pending_ops();
     let server = context.get_server();
     interior::init(&server);
     permissions::register_all(context)?;
@@ -84,8 +88,11 @@ fn load_inner(context: &Context) -> Result<(), String> {
     recipes::register_events(context)?;
     interior::register_events(context)?;
     listener::register_events(context)?;
+    listener::isolation::init(&server);
     commands::register_all(context)?;
     tick::start(context);
+    // Plan 07 F: finish structural operations a crash interrupted (needs the tick scheduler).
+    let _ = combine::recover(&server);
 
     let jar_count = state::with_repo(|repo| repo.len()).unwrap_or(0);
     info!(

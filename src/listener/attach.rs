@@ -20,6 +20,8 @@ use wiaj_core::planner::{self, AttachmentCandidate, CombinationPlanner};
 use wiaj_core::record::JarRecord;
 use wiaj_core::relocate::RelocTarget;
 
+use wiaj_core::pending_ops::{OpData, PendingOpRecord};
+
 use crate::combine::{self, OldCell, OpKind, PendingOp};
 use crate::interior::content::{self, ComposeSource};
 use crate::interior::{palette, scanner};
@@ -318,6 +320,16 @@ fn apply_attachment(input: &AttachInput<'_>) {
         old_cells,
         tokens_left: 0,
         fallback: combined.id(),
+        record: Some(PendingOpRecord {
+            op: 0,
+            data: OpData::Attach {
+                target: target.clone(),
+                combined: combined.clone(),
+                source: source.clone(),
+                target_offset: offsets.target_offset,
+                source_offset: offsets.source_offset,
+            },
+        }),
     }) else {
         rollback("plugin state unavailable");
         return;

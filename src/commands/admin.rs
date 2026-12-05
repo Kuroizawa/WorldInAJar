@@ -6,7 +6,6 @@ use pumpkin_plugin_api::command::{
 };
 use pumpkin_plugin_api::commands::CommandHandler;
 use wiaj_core::ids::{JarId, PlayerId};
-use wiaj_core::interior_geo::CellGeo;
 use wiaj_core::record::JarRecord;
 
 use crate::interior::{self, policy};
@@ -196,21 +195,14 @@ impl CommandHandler for AdminExitHandler {
         }
 
         let current_jar = interior::sync_player_now(&server, &player);
+        // Java `realWorldAnchor(jar)`: top centre of a placed jar, the holder of a carried one
+        // (Plan 07 C2), else the first world's spawn.
         let destination = match current_jar {
-            Some(ref jar)
-                if jar.placed() && server.get_world_by_name(jar.world()).is_some() =>
-            {
-                let anchor = CellGeo::real_world_anchor_placed(jar);
-                Some((
-                    jar.world().to_owned(),
-                    [anchor[0], anchor[1], anchor[2]],
-                    0.0f32,
-                    0.0f32,
-                ))
-            }
-            // Carried jar carrier scan comes in a later plan; fall back to default world spawn.
-            _ => interior::service::default_world_spawn(&server),
-        };
+            Some(ref jar) => crate::carrier::real_world_anchor(&server, jar)
+                .map(|a| (a.world, a.pos, a.yaw, a.pitch)),
+            None => None,
+        }
+        .or_else(|| interior::service::default_world_spawn(&server));
 
         let Some((dest_world, dest_pos, dest_yaw, dest_pitch)) = destination else {
             text::send_player(&player, msg::COULD_NOT_TELEPORT_OUT);

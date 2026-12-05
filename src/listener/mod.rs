@@ -5,6 +5,7 @@ pub mod attach;
 pub mod break_;
 pub mod detach;
 pub mod interact;
+pub mod isolation;
 pub mod place;
 pub mod protect;
 
@@ -46,6 +47,7 @@ pub fn register_events(context: &Context) -> Result<(), String> {
     break_::register_events(context)?;
     interact::register_events(context)?;
     protect::register_events(context)?;
+    isolation::register_events(context)?;
     Ok(())
 }
 

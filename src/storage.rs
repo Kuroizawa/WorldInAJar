@@ -25,6 +25,8 @@ pub const JARS_FILE: &str = "jars.json";
 pub const SESSIONS_FILE: &str = "sessions.json";
 /// Persisted deferred-action queue file name under the plugin data folder.
 pub const DEFERRED_FILE: &str = "deferred.json";
+/// Journal of in-flight structural operations (Plan 07 F).
+pub const PENDING_OPS_FILE: &str = "pending_ops.json";
 /// Subdirectory under the plugin data folder holding binary `cells/<cell>.wjs` snapshots.
 pub const CELLS_DIR: &str = "cells";
 
@@ -277,7 +279,12 @@ pub fn load_repo() {
                     }
                 };
 
-                state::with_repo(|r| *r = outcome.repo);
+                let tick = state::current_tick();
+                state::with_repo(|r| {
+                    *r = outcome.repo;
+                    // The tick counter restarts at load; persisted sightings are session-relative.
+                    r.rebase_sightings(tick);
+                });
                 apply_active_layout(active_layout);
             }
             Err(err) => {
@@ -409,6 +416,31 @@ pub fn load_deferred() {
             });
         }
     }
+}
+
+/// Loads `pending_ops.json` into the combine state (Plan 07 F).
+///
+/// A file that does not parse is moved aside (`*.corrupt-<unix time>`) and the journal starts
+/// empty: a half-understood journal must never be partially applied.
+pub fn load_pending_ops() {
+    use wiaj_core::pending_ops::PendingOps;
+    let journal = match read_text(PENDING_OPS_FILE) {
+        Ok(None) => PendingOps::new(),
+        Ok(Some(text)) => match PendingOps::from_json(&text) {
+            Ok(j) => j,
+            Err(err) => {
+                let moved = quarantine(PENDING_OPS_FILE)
+                    .unwrap_or_else(|q| format!("{PENDING_OPS_FILE} (quarantine failed: {q})"));
+                error!("{PENDING_OPS_FILE} is corrupt and was moved to {moved}: {err}");
+                PendingOps::new()
+            }
+        },
+        Err(err) => {
+            error!("Failed to read {PENDING_OPS_FILE}: {err}");
+            PendingOps::new()
+        }
+    };
+    state::with_combine(|c| c.journal = journal);
 }
 
 /// Tick phase: debounced save of `jars.json`, `sessions.json`, and `deferred.json` when dirty

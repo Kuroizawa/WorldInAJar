@@ -19,7 +19,7 @@ use pumpkin_plugin_api::events::{
 };
 use pumpkin_plugin_api::world::BlockPos;
 use pumpkin_plugin_api::{Context, Server};
-use tracing::{debug, info};
+use tracing::info;
 use wiaj_core::face::Face;
 use wiaj_core::ids::JarId;
 use wiaj_core::interaction::{footprint_cells, piston_may_touch};
@@ -27,7 +27,7 @@ use wiaj_core::interaction::{footprint_cells, piston_may_touch};
 use crate::interior::palette;
 use crate::listener::no_physics_flags;
 use crate::tick::{self, Budget, Job};
-use crate::{hooks, items, state};
+use crate::{hooks, state};
 
 /// Placed jars verified per tick by the integrity sweep (Plan 05 F3).
 const SWEEP_JARS_PER_TICK: usize = 4;
@@ -37,10 +37,6 @@ const PENDING_BREAK_TTL_TICKS: u64 = 100;
 const EXPLOSION_RADIUS: i32 = 16;
 /// Worlds with more placed jars than this rely on the sweep only (Plan 05 F3).
 const EXPLOSION_MAX_JARS_PER_WORLD: usize = 64;
-/// Interval (ticks) of the anvil-rename poll (Plan 05 F2).
-const RENAME_POLL_INTERVAL: u64 = 20;
-/// Players examined per rename poll run.
-const RENAME_PLAYERS_PER_RUN: usize = 8;
 
 /// Registers piston (blocking) and explosion (non-blocking) handlers.
 pub fn register_events(context: &Context) -> Result<(), String> {
@@ -254,65 +250,4 @@ fn next_sweep_batch() -> Option<Vec<JarId>> {
         Some(batch)
     })
     .flatten()
-}
-
-/// Tick phase (Plan 05 F2): every 20 ticks, 8 online players round-robin; a jar item in a hand
-/// whose custom name differs from the stored name renames the jar (spec03 §A.22 adaptation).
-///
-/// Hand memory is not needed: the item is still in hand during `BlockPlaceEvent` (see
-/// `listener::place`), so only the rename sync remains.
-pub fn tick_rename_poll(server: &Server, _budget: &mut Budget) {
-    let now = state::current_tick();
-    let due = state::with_listener(|l| {
-        if now.saturating_sub(l.rename_last_tick) >= RENAME_POLL_INTERVAL {
-            l.rename_last_tick = now;
-            true
-        } else {
-            false
-        }
-    })
-    .unwrap_or(false);
-    if !due || state::with_repo(|r| r.is_empty()).unwrap_or(true) {
-        return;
-    }
-    let players = tick::cached_players(server);
-    if players.is_empty() {
-        return;
-    }
-    let start = state::with_listener(|l| {
-        let s = if l.rename_cursor >= players.len() { 0 } else { l.rename_cursor };
-        l.rename_cursor = s.saturating_add(RENAME_PLAYERS_PER_RUN);
-        s
-    })
-    .unwrap_or(0);
-    for snap in players.iter().skip(start).take(RENAME_PLAYERS_PER_RUN) {
-        let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(snap.id)) else {
-            continue;
-        };
-        for hand in [
-            pumpkin_plugin_api::common::Hand::Right,
-            pumpkin_plugin_api::common::Hand::Left,
-        ] {
-            let Some(stack) = player.get_item_in_hand(hand) else {
-                continue;
-            };
-            let Some(id) = items::jar_id(&stack) else {
-                continue;
-            };
-            crate::doomed::saw(id);
-            let Some(assembly) = items::jar_assembly(&stack) else {
-                continue;
-            };
-            if let Some(name) = items::effective_custom_name(&stack, &assembly) {
-                let changed = state::with_repo(|r| {
-                    r.by_id(id).is_some_and(|rec| rec.name() != Some(name.as_str()))
-                        && r.rename(id, Some(&name))
-                })
-                .unwrap_or(false);
-                if changed {
-                    debug!("jar {id} renamed to '{name}' (anvil rename sync)");
-                }
-            }
-        }
-    }
 }

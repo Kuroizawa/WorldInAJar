@@ -10,7 +10,7 @@ use tracing::warn;
 use wiaj_core::ids::{JarId, PlayerId};
 
 use crate::state::PlayerSnapshot;
-use crate::{combine, deferred, doomed, interior, listener, lore, recipes, selftest, state, storage};
+use crate::{carrier, combine, deferred, doomed, interior, listener, lore, recipes, selftest, state, storage, transfer};
 
 /// Hard cap on delayed jobs executed in a single server tick (Plan C4).
 const MAX_JOBS_PER_TICK: usize = 256;
@@ -50,6 +50,28 @@ pub enum Job {
     /// Ends the "relocating" guard of an abandoned cell a while after its occupants were moved
     /// (Plan 06 C2).
     EndRelocation { cell: i32, op: u64 },
+    /// Scans one player's inventory for jar items and places the jars a click named
+    /// (Plan 07 C1).
+    ScanPlayer {
+        player: PlayerId,
+        hint: carrier::ScanHint,
+    },
+    /// Corrective respawn check after `PlayerRespawnEvent`; `jar = None` means "leave the
+    /// interior world" (Plan 07 D2).
+    RespawnInsideJar { player: PlayerId, jar: Option<JarId> },
+    /// `refreshAfterTransition` (spec03 §A.28): syncs the session and refreshes the lore of
+    /// `jars` one tick after a transition.
+    AfterTransition { player: PlayerId, jars: Vec<JarId> },
+    /// Occupant-lore refresh one tick later (spec03 §A.16 / §A.17).
+    RefreshLore(JarId),
+    /// Teleport-guard redirect: brings a player to the jar's real-world anchor (spec03 §A.13
+    /// step 7.3). The yaw / pitch travel as raw `f32` bits to keep the job `Eq`.
+    GuardRedirect {
+        player: PlayerId,
+        jar: JarId,
+        yaw_bits: u32,
+        pitch_bits: u32,
+    },
 }
 
 /// Queue entry ordered as a min-heap on `(due_tick, seq)` inside `BinaryHeap`.
@@ -128,10 +150,11 @@ const PHASES: &[fn(&Server, &mut Budget)] = &[
     interior::tick_ensure_world,
     interior::policy::tick_expire,
     interior::sync_sessions_tick,
+    transfer::players::tick_walkthrough,
     interior::scanner::tick_scan,
     deferred::tick_probe,
     listener::protect::tick_integrity_sweep,
-    listener::protect::tick_rename_poll,
+    carrier::tick_scan,
     lore::tick_lore,
     doomed::tick_doomed,
     interior::content::tick_flush,
@@ -318,6 +341,26 @@ fn phase_delayed_jobs(server: &Server, budget: &mut Budget) {
             }
             Job::EndRelocation { cell, op } => {
                 combine::end_relocation(server, cell, op);
+            }
+            Job::ScanPlayer { player, hint } => {
+                carrier::run_scan_job(server, player, &hint);
+            }
+            Job::RespawnInsideJar { player, jar } => {
+                listener::isolation::run_respawn_inside_jar(server, player, jar);
+            }
+            Job::AfterTransition { player, jars } => {
+                listener::isolation::run_after_transition(server, player, &jars);
+            }
+            Job::RefreshLore(jar) => {
+                lore::request_refresh(jar);
+            }
+            Job::GuardRedirect {
+                player,
+                jar,
+                yaw_bits,
+                pitch_bits,
+            } => {
+                listener::isolation::run_redirect(server, player, jar, yaw_bits, pitch_bits);
             }
         }
     }

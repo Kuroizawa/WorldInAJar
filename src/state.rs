@@ -7,6 +7,7 @@
 //!
 //! `repo` -> `sessions` -> `interior` -> `snapshots` -> `scanner` -> `deferred` -> `palette` -> `storage` -> `tick`
 //! -> `combine` (the combine table is only ever locked on its own)
+//! -> `transfer` / `carrier` / `isolation` (Plan 07; each is only ever locked on its own)
 //!
 //! `config` is independent and must only be locked long enough to clone or swap the `Arc<Config>`.
 //! Prefer taking only one lock at a time.
@@ -31,9 +32,11 @@ use pumpkin_plugin_api::uuid;
 use wiaj_core::config::Config;
 use wiaj_core::deferred::Queue as DeferredQueue;
 use wiaj_core::ids::{JarId, PlayerId};
+use wiaj_core::pending_ops::PendingOps;
 use wiaj_core::repo::{JarRepository, LayoutConfig};
 use wiaj_core::sessions::Sessions;
 use wiaj_core::snapshot::{ComposeJob, Snapshot, StateFacts};
+use wiaj_core::transfer::Cooldowns;
 
 use crate::combine::PendingOp;
 use crate::tick::ScheduledJob;
@@ -243,6 +246,8 @@ pub struct CombineState {
     /// Old (abandoned) cells whose occupants are being relocated: `old cell -> operation id`.
     /// The session sync must not drop players standing in these cells (Plan 06 C2).
     pub relocating: HashMap<i32, u64>,
+    /// Journal of operations in flight, mirrored to `pending_ops.json` (Plan 07 F).
+    pub journal: PendingOps,
 }
 
 /// Runtime state for the death-drop item spawning helper (Plan 05 B1–B2).
@@ -256,22 +261,19 @@ pub struct DropState {
     pub prng_state: u64,
 }
 
-/// Per-player interact deduplication, integrity sweep cursor, and rename-poll cursor (Plan 05 E–F).
+/// Per-player interact deduplication and integrity sweep cursor (Plan 05 E–F; the rename poll moved
+/// into the carrier scan in Plan 07 C1).
 #[derive(Debug, Default)]
 pub struct ListenerState {
     /// Last handled right-click-block `(tick, cancelled)` per player (Plan 05 E1).
     pub interact_dedupe: HashMap<PlayerId, (u64, bool)>,
     /// Round-robin cursor into `sweep_ids` for the periodic glass integrity sweep (Plan 05 F3).
     pub integrity_cursor: usize,
-    /// Round-robin cursor over online players for the 20-tick anvil rename poll (Plan 05 F2).
-    pub rename_cursor: usize,
     /// Placed jar ids of the current integrity-sweep cycle (refilled when exhausted).
     pub sweep_ids: Vec<JarId>,
     /// Jars whose glass was just broken by a player: `jar -> tick`; the sweep skips them until
     /// the `AfterBreak` job ran (Plan 05 D1/F3).
     pub pending_breaks: HashMap<JarId, u64>,
-    /// Last tick the rename poll ran.
-    pub rename_last_tick: u64,
 }
 
 /// Occupant-lore refresh request queue and per-jar throttle state (Plan 05 G).
@@ -285,6 +287,54 @@ pub struct LoreState {
     pub last_refresh_tick: HashMap<JarId, u64>,
     /// Active multi-tick refresh batch: `(jars_and_names, next_player_index)`.
     pub active_batch: Option<(HashMap<JarId, Vec<String>>, usize)>,
+}
+
+/// Walk-through polling state (Plan 07 B): previous positions, cooldowns, deferred velocities.
+#[derive(Debug, Default)]
+pub struct TransferState {
+    /// Previous tick's `(world name, position)` per candidate-capable player (spec03 §B.5
+    /// `previousLocation`); only kept while jars with portals or occupants exist.
+    pub prev: HashMap<PlayerId, (String, [f64; 3])>,
+    /// 5-tick transfer cooldown keyed by player (spec03 §B.10).
+    pub cooldowns: Cooldowns<PlayerId>,
+    /// Velocity to re-apply after a cross-world transfer: `player -> (due tick, velocity)`.
+    pub pending_velocity: HashMap<PlayerId, (u64, [f64; 3])>,
+}
+
+/// Jar location scan bookkeeping (Plan 07 C1).
+#[derive(Debug, Default)]
+pub struct CarrierState {
+    /// Entity id -> player, so the pickup event (which only carries the picker's entity id) can
+    /// be mapped to a player without a host call.
+    pub entity_players: HashMap<u32, PlayerId>,
+    /// Last player visited by the round-robin scan.
+    pub scan_last: Option<PlayerId>,
+    /// Visits per player (the ender chest is read on every 5th visit).
+    pub visits: HashMap<PlayerId, u32>,
+    /// Last tick the round-robin scan ran.
+    pub last_scan_tick: u64,
+}
+
+/// How long a player has been in the interior world outside every jar (Plan 07 E).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OutsideState {
+    /// Counting since this tick.
+    Since(u64),
+    /// Exempt (creative / spectator admin); stays so until they are inside a jar again.
+    Exempt,
+}
+
+/// Teleport / respawn isolation bookkeeping (Plan 07 D, E).
+#[derive(Debug, Default)]
+pub struct IsolationState {
+    /// Jar a player died in, consumed by the next respawn (spec03 §A.17 `deathJars`).
+    pub death_jars: HashMap<PlayerId, JarId>,
+    /// Respawns being handled: `player -> (expiry tick, target jar or None for "leave")`.
+    pub respawning: HashMap<PlayerId, (u64, Option<JarId>)>,
+    /// Players in the interior world outside every jar.
+    pub outside: HashMap<PlayerId, OutsideState>,
+    /// Players seen inside a jar by the session sync in this run.
+    pub seen_inside: HashSet<PlayerId>,
 }
 
 struct State {
@@ -304,6 +354,9 @@ struct State {
     listener: Mutex<ListenerState>,
     lore: Mutex<LoreState>,
     combine: Mutex<CombineState>,
+    transfer: Mutex<TransferState>,
+    carrier: Mutex<CarrierState>,
+    isolation: Mutex<IsolationState>,
     current_tick: AtomicU64,
 }
 
@@ -328,6 +381,9 @@ pub fn init(data_folder: String) -> Result<(), String> {
         listener: Mutex::new(ListenerState::default()),
         lore: Mutex::new(LoreState::default()),
         combine: Mutex::new(CombineState::default()),
+        transfer: Mutex::new(TransferState::default()),
+        carrier: Mutex::new(CarrierState::default()),
+        isolation: Mutex::new(IsolationState::default()),
         current_tick: AtomicU64::new(0),
     };
     STATE
@@ -497,6 +553,33 @@ pub fn with_lore<R>(f: impl FnOnce(&mut LoreState) -> R) -> Option<R> {
 pub fn with_combine<R>(f: impl FnOnce(&mut CombineState) -> R) -> Option<R> {
     let s = STATE.get()?;
     let mut guard = s.combine.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`TransferState`].
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function.
+pub fn with_transfer<R>(f: impl FnOnce(&mut TransferState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.transfer.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`CarrierState`].
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function.
+pub fn with_carrier<R>(f: impl FnOnce(&mut CarrierState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.carrier.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`IsolationState`].
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function.
+pub fn with_isolation<R>(f: impl FnOnce(&mut IsolationState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.isolation.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(&mut guard))
 }
 

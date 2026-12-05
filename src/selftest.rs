@@ -26,7 +26,7 @@ use crate::interior::{content, palette, scanner};
 use crate::permissions::{self, perm};
 use crate::text::{self, msg};
 use crate::tick::{self, Budget, Job};
-use crate::{combine, deferred, doomed, hooks, interior, items, recipes, state, storage};
+use crate::{combine, deferred, doomed, hooks, interior, items, recipes, selftest_transfer, state, storage};
 
 const STEP_TICK_ADVANCES: u32 = 1;
 const STEP_WAIT_ASYNC: u32 = 2;
@@ -94,6 +94,9 @@ struct ActiveRun {
     /// Operation id of `combine_completion_flow` while it is pending.
     completion_op: Option<u64>,
     completion_done: bool,
+    /// Operation id of `pending_op_recovery` (Plan 07 F) while it is pending.
+    recovery_op: Option<u64>,
+    recovery_done: bool,
 }
 
 impl ActiveRun {
@@ -103,6 +106,7 @@ impl ActiveRun {
             && self.compose_done
             && self.combo_done
             && self.completion_done
+            && self.recovery_done
     }
 }
 
@@ -296,6 +300,53 @@ pub fn run(server: &Server) {
         }
     };
 
+    // Plan 07 checks.
+    record_check(&mut ok, &mut fail, "transfer_geometry", selftest_transfer::check_transfer_geometry());
+    record_check(
+        &mut ok,
+        &mut fail,
+        "portal_spatial_index",
+        selftest_transfer::check_portal_spatial_index(),
+    );
+    record_check(
+        &mut ok,
+        &mut fail,
+        "carrier_index_roundtrip",
+        selftest_transfer::check_carrier_index_roundtrip(),
+    );
+    record_check(
+        &mut ok,
+        &mut fail,
+        "anchor_fallback",
+        selftest_transfer::check_anchor_fallback(server),
+    );
+    record_check(
+        &mut ok,
+        &mut fail,
+        "guard_in_flight_marker",
+        selftest_transfer::check_guard_in_flight_marker(),
+    );
+    record_check(
+        &mut ok,
+        &mut fail,
+        "walkthrough_idle",
+        selftest_transfer::check_walkthrough_idle(server),
+    );
+    record_check(
+        &mut ok,
+        &mut fail,
+        "pending_op_discard",
+        selftest_transfer::check_pending_op_discard(server),
+    );
+    let (recovery_op, recovery_done) = match selftest_transfer::start_pending_op_recovery(server) {
+        Ok(op_id) => (Some(op_id), false),
+        Err(reason) => {
+            selftest_transfer::cleanup_recovery();
+            record_check(&mut ok, &mut fail, "pending_op_recovery", Err(reason));
+            (None, true)
+        }
+    };
+
     info!("SELFTEST SKIP player_paths (needs a client)");
 
     let start_tick = state::current_tick();
@@ -313,6 +364,8 @@ pub fn run(server: &Server) {
             combo_done,
             completion_op,
             completion_done,
+            recovery_op,
+            recovery_done,
         });
     }
 
@@ -522,6 +575,21 @@ pub fn on_step(_server: &Server, step: u32) {
                 record_check(&mut run.ok, &mut run.fail, "combine_completion_flow", result);
                 run.completion_op = None;
                 run.completion_done = true;
+            }
+
+            if let Some(op_id) = run.recovery_op
+                && (!combine::is_pending(op_id) || elapsed >= ASYNC_MAX_TICKS)
+            {
+                let result = if combine::is_pending(op_id) {
+                    let _ = combine::abort(op_id);
+                    Err(format!("recovery did not complete within {elapsed} ticks"))
+                } else {
+                    selftest_transfer::verify_recovery()
+                };
+                selftest_transfer::cleanup_recovery();
+                record_check(&mut run.ok, &mut run.fail, "pending_op_recovery", result);
+                run.recovery_op = None;
+                run.recovery_done = true;
             }
 
             if !run.combo_done && elapsed >= ASYNC_MAX_TICKS {
@@ -1684,6 +1752,7 @@ fn start_completion_flow(server: &Server) -> Result<u64, String> {
         ],
         tokens_left: 0,
         fallback: tid,
+        record: None,
     };
     let op_id = combine::begin(op).ok_or_else(|| "combine::begin failed".to_owned())?;
     let sources = [

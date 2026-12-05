@@ -24,13 +24,15 @@ use tracing::{debug, info, warn};
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::interior_geo::{CellGeo, DoorInfo};
 use wiaj_core::layout;
+use wiaj_core::pending_ops::{OpData, PendingOpRecord};
 use wiaj_core::record::JarRecord;
 use wiaj_core::relocate::{RelocTarget, relocate};
 use wiaj_core::sessions::Session;
 
-use crate::interior::{content, policy};
+use crate::interior::content::{self, ComposeSource};
+use crate::interior::policy;
 use crate::tick::{self, Job};
-use crate::{entities, hooks, interior, lore, state};
+use crate::{entities, hooks, interior, lore, state, storage};
 
 /// Ticks the "relocating" guard of an abandoned cell outlives the relocation teleports.
 const RELOCATION_GUARD_TICKS: u64 = 100;
@@ -78,6 +80,10 @@ pub struct PendingOp {
     pub tokens_left: usize,
     /// Jar whose entry location is used when an occupant's position maps into no target.
     pub fallback: JarId,
+    /// Journal entry (Plan 07 F): written to `pending_ops.json` by [`begin`] **before** the
+    /// records can reach disk, removed when the operation completes or is rolled back. `None`
+    /// for operations that need no crash recovery (selftest flows).
+    pub record: Option<PendingOpRecord>,
 }
 
 /// Geometry of `rec`'s interior cell under the active layout.
@@ -93,15 +99,45 @@ pub fn geo_of(rec: &JarRecord) -> CellGeo {
 /// that [`register_token`] / [`abort`] can refer to the id.
 pub fn begin(mut op: PendingOp) -> Option<u64> {
     op.tokens_left = 0;
-    state::with_combine(|c| {
+    let (id, journaled) = state::with_combine(|c| {
         c.next_op = c.next_op.wrapping_add(1).max(1);
         let id = c.next_op;
         for old in &op.old_cells {
             c.relocating.insert(old.old_cell, id);
         }
+        let journaled = if let Some(rec) = op.record.as_mut() {
+            rec.op = id;
+            c.journal.add(rec.clone());
+            true
+        } else {
+            false
+        };
         c.ops.insert(id, op);
-        id
-    })
+        (id, journaled)
+    })?;
+    // Plan 07 F: durable before the (debounced) `jars.json` write can contain the new cells.
+    if journaled {
+        persist_journal();
+    }
+    Some(id)
+}
+
+/// Writes the journal (`pending_ops.json`) atomically; logs and carries on when that fails.
+pub fn persist_journal() {
+    let Some(json) = state::with_combine(|c| c.journal.to_json()) else {
+        return;
+    };
+    if let Err(err) = storage::write_atomic(storage::PENDING_OPS_FILE, &json) {
+        warn!("Could not write {}: {err}", storage::PENDING_OPS_FILE);
+    }
+}
+
+/// Removes operation `op_id` from the journal and persists the change.
+fn forget_journal_entry(op_id: u64) {
+    let removed = state::with_combine(|c| c.journal.remove(op_id)).unwrap_or(false);
+    if removed {
+        persist_journal();
+    }
 }
 
 /// Registers a started compose job `token` for operation `op_id` (`pendingCopies++`).
@@ -119,6 +155,16 @@ pub fn register_token(op_id: u64, token: u64) {
 /// Aborts an operation (rollback): its compose tokens are remembered so their `ComposeDone` only
 /// frees the orphaned snapshot, and the relocating guard is removed at once.
 pub fn abort(op_id: u64) -> Option<PendingOp> {
+    let aborted = abort_keep_journal(op_id);
+    if aborted.is_some() {
+        forget_journal_entry(op_id);
+    }
+    aborted
+}
+
+/// [`abort`] without touching the journal: a failed **recovery** keeps its entry so the next
+/// start retries it.
+fn abort_keep_journal(op_id: u64) -> Option<PendingOp> {
     state::with_combine(|c| {
         let op = c.ops.remove(&op_id)?;
         let tokens: Vec<u64> = c
@@ -250,6 +296,10 @@ fn finish(server: &Server, op: &PendingOp) {
             );
         }
     }
+    // Plan 07 F: the operation is complete; its journal entry goes last.
+    if let Some(rec) = &op.record {
+        forget_journal_entry(rec.op);
+    }
 }
 
 /// C1: moves every session (online or persisted) of the old cells to the new cell(s):
@@ -280,6 +330,14 @@ fn relocate_occupants(server: &Server, op: &PendingOp) {
         .unwrap_or_default();
 
         for (player_id, sess) in rows {
+            // Recovery after a crash during completion: a session that already lies inside the
+            // destination geometry of its own jar was relocated before the crash.
+            let already_there = old.targets.iter().any(|t| {
+                t.jar == sess.jar && t.new_geo.contains(sess.pos[0], sess.pos[1], sess.pos[2])
+            });
+            if already_there {
+                continue;
+            }
             let player = server.get_player_by_uuid(state::uuid_from_player_id(player_id));
             let (pos, yaw, pitch) = match player.as_ref() {
                 Some(p) if p.get_world().get_name() == interior_world => {
@@ -422,4 +480,188 @@ fn floor_to_i32(v: f64) -> Option<i32> {
     }
     #[allow(clippy::cast_possible_truncation)]
     Some(f as i32)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plan 07 F: crash recovery
+// ---------------------------------------------------------------------------------------------
+
+/// Outcome of [`recover`] for the log line and the selftest.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoverySummary {
+    /// Journaled operations found.
+    pub found: usize,
+    /// Operations whose records never reached disk (discarded).
+    pub discarded: usize,
+    /// Operations whose compose job had to be re-run.
+    pub recomposed: usize,
+    /// Operations that only needed their completion steps.
+    pub completed: usize,
+    /// Operations that could not be recovered now (kept for the next start).
+    pub failed: usize,
+    /// Id of the last operation registered by the recovery (selftest polling).
+    pub last_op: Option<u64>,
+}
+
+/// Re-runs every journaled operation whose target snapshot is missing and completes the rest
+/// (Plan 07 F). Call once in `on_load`, after the repository, sessions, cells directory and the
+/// interior world are ready and the tick scheduler exists.
+///
+/// * An operation whose new records are **not** in the repository never took effect (the crash
+///   happened before `jars.json` was written): the entry is dropped.
+/// * Otherwise each target cell without a loadable snapshot is composed again from the old
+///   snapshots (still on disk: they are only forgotten at completion); when every target has a
+///   snapshot only the completion steps run (relocation of persisted sessions, forgetting the
+///   old cells, removing the source record).
+/// * A poisoned repository skips recovery entirely (the journal is kept).
+pub fn recover(server: &Server) -> RecoverySummary {
+    let journal = state::with_combine(|c| c.journal.clone()).unwrap_or_default();
+    recover_ops(server, journal.ops())
+}
+
+/// [`recover`] for an explicit list of journaled operations (the selftest must not touch
+/// operations that are genuinely in flight).
+pub fn recover_ops(server: &Server, ops: &[PendingOpRecord]) -> RecoverySummary {
+    let mut summary = RecoverySummary {
+        found: ops.len(),
+        ..RecoverySummary::default()
+    };
+    if ops.is_empty() {
+        return summary;
+    }
+    if state::with_repo(|r| r.is_poisoned()).unwrap_or(true) {
+        warn!(
+            "{} operation(s) are journaled in {} but the jar repository is unavailable; recovery postponed",
+            ops.len(),
+            storage::PENDING_OPS_FILE
+        );
+        summary.failed = summary.found;
+        return summary;
+    }
+    state::with_combine(|c| {
+        let max = ops.iter().map(|o| o.op).max().unwrap_or(0);
+        c.next_op = c.next_op.max(max);
+    });
+    for rec in ops {
+        recover_one(server, rec, &mut summary);
+    }
+    info!(
+        "pending operation recovery: {} found, {} discarded, {} recomposed, {} completed, {} failed",
+        summary.found, summary.discarded, summary.recomposed, summary.completed, summary.failed
+    );
+    summary
+}
+
+fn recover_one(server: &Server, rec: &PendingOpRecord, summary: &mut RecoverySummary) {
+    // Did the new records reach `jars.json`?
+    let switched: Vec<(JarId, i32)> = state::with_repo(|r| {
+        rec.new_records()
+            .into_iter()
+            .filter(|(id, cell)| r.by_id(*id).is_some_and(|x| x.cell() == *cell))
+            .collect()
+    })
+    .unwrap_or_default();
+    if switched.is_empty() {
+        info!("operation {} never took effect (records were not persisted); dropping it", rec.op);
+        forget_journal_entry(rec.op);
+        summary.discarded += 1;
+        return;
+    }
+
+    let layout = interior::active_layout();
+    let plans = rec.compose_plans(layout.stride, layout.gap, layout.base_y);
+    let missing: Vec<_> = plans
+        .iter()
+        .filter(|p| switched.iter().any(|(id, _)| *id == p.target_jar))
+        .filter(|p| !content::with_snapshot(p.target_cell, |s| s.is_some()))
+        .collect();
+
+    // Reserve the jars while the operation runs (no place / break / enter).
+    for id in rec.reserved_ids() {
+        let _ = hooks::reserve_extra(id);
+    }
+    // `begin` journals the operation under a fresh id and rewrites the file in one go: drop the
+    // old entry from memory first so the file never lists the operation twice.
+    state::with_combine(|c| c.journal.remove(rec.op));
+    let Some(op_id) = begin(pending_op_from_record(rec, layout)) else {
+        summary.failed += 1;
+        return;
+    };
+    summary.last_op = Some(op_id);
+    if missing.is_empty() {
+        let done = state::with_combine(|c| c.ops.remove(&op_id)).flatten();
+        if let Some(op) = done {
+            finish(server, &op);
+            summary.completed += 1;
+        }
+        return;
+    }
+    for plan in missing {
+        let sources: Vec<ComposeSource> = plan
+            .sources
+            .iter()
+            .map(|s| ComposeSource {
+                cell: s.cell,
+                jar_id: None,
+                source_geo: s.geo.clone(),
+                offset_cells: s.offset_cells,
+                cells: s.cells.clone(),
+            })
+            .collect();
+        match content::compose_into(server, plan.target_cell, plan.target_geo.clone(), &sources) {
+            Ok(token) => register_token(op_id, token),
+            Err(err) => {
+                warn!("recovery of operation {} could not compose cell {}: {err}", rec.op, plan.target_cell);
+                let _ = abort_keep_journal(op_id);
+                hooks::release_all(&rec.reserved_ids());
+                summary.failed += 1;
+                return;
+            }
+        }
+    }
+    summary.recomposed += 1;
+}
+
+/// Rebuilds the in-memory [`PendingOp`] of a journaled operation.
+#[must_use]
+pub fn pending_op_from_record(rec: &PendingOpRecord, layout: wiaj_core::repo::LayoutConfig) -> PendingOp {
+    let kind = match &rec.data {
+        OpData::Attach {
+            target,
+            combined,
+            source,
+            ..
+        } => OpKind::Attach {
+            target: target.clone(),
+            combined: combined.clone(),
+            source: source.clone(),
+        },
+        OpData::Detach {
+            old,
+            remaining,
+            detached,
+            ..
+        } => OpKind::Detach {
+            old: old.clone(),
+            remaining: remaining.clone(),
+            detached: detached.clone(),
+        },
+    };
+    let old_cells = rec
+        .old_cell_plans(layout.stride, layout.gap, layout.base_y)
+        .into_iter()
+        .map(|p| OldCell {
+            old_jar: p.old_jar,
+            old_cell: p.old_cell,
+            old_geo: p.old_geo,
+            targets: p.targets,
+        })
+        .collect();
+    PendingOp {
+        kind,
+        old_cells,
+        tokens_left: 0,
+        fallback: rec.fallback(),
+        record: Some(rec.clone()),
+    }
 }

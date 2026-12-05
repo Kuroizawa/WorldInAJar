@@ -50,6 +50,7 @@ pub fn init(server: &Server) {
     state::with_interior(|i| {
         i.world_name = configured_name;
     });
+    generator::set_mob_spawning(cfg.interior.mob_spawning);
     log_mob_spawning_notice(cfg.interior.mob_spawning);
     let _ = ensure_world(server, true);
 }
@@ -97,6 +98,7 @@ pub fn apply_reload(server: &Server) {
         storage::log_layout_mismatch(started_layout, requested_layout);
     }
 
+    generator::set_mob_spawning(cfg.interior.mob_spawning);
     log_mob_spawning_notice(cfg.interior.mob_spawning);
 
     if let Some(world) = server.get_world_by_name(&started_name) {
@@ -163,7 +165,8 @@ fn apply_world_settings(world: &pumpkin_plugin_api::World) {
 }
 
 fn log_mob_spawning_notice(mob_spawning: bool) {
-    if mob_spawning {
+    // Only worth a line when jars (hence generated interior chunks) already exist.
+    if mob_spawning || state::with_repo(|r| r.is_empty()).unwrap_or(true) {
         return;
     }
     let should_log = state::with_interior(|i| {
@@ -177,6 +180,8 @@ fn log_mob_spawning_notice(mob_spawning: bool) {
     .unwrap_or(false);
 
     if should_log {
-        warn!("interior.mob-spawning=false cannot be applied per world on Pumpkin; ignoring.");
+        warn!(
+            "interior.mob-spawning=false: interior chunks generated from now on use the void biome (no natural mob spawns); chunks generated earlier keep their biome."
+        );
     }
 }

@@ -91,6 +91,16 @@ pub mod msg {
     pub const JAR_PART_DETACHED: &str =
         "§aJar part detached. Its interior is being prepared in the background.";
 
+    // Plan 07: isolation guard (spec03 §A.13, §A.19) and the one new message (plan 07 E).
+    pub const TELEPORT_BETWEEN_JARS: &str = "§cYou cannot teleport from one jar into another.";
+    pub const TELEPORT_OUT_OF_JAR: &str = "§cYou cannot teleport out of a jar.";
+    pub const TELEPORT_INTO_JAR: &str = "§cYou cannot teleport into a jar from outside.";
+    pub const TELEPORT_REDIRECTED: &str =
+        "§eThat destination is inside a jar. You were brought to the jar itself.";
+    pub const RESPAWN_POINT_SET: &str = "§aRespawn point set for this jar.";
+    /// New in the port (plan 07 E): a player found in the interior world outside every jar.
+    pub const OUTSIDE_ANY_JAR: &str = "§cYou were outside any jar and were returned to the world.";
+
     /// Every constant message in this module, verified by `/jar selftest`.
     pub const ALL_CONSTANTS: &[&str] = &[
         PLAYERS_ONLY,
@@ -156,6 +166,12 @@ pub mod msg {
         JAR_ATTACHED,
         JAR_ALREADY_BEING_CHANGED,
         JAR_PART_DETACHED,
+        TELEPORT_BETWEEN_JARS,
+        TELEPORT_OUT_OF_JAR,
+        TELEPORT_INTO_JAR,
+        TELEPORT_REDIRECTED,
+        RESPAWN_POINT_SET,
+        OUTSIDE_ANY_JAR,
     ];
 
     /// Formats `§cThere is not enough empty space for this <W>x<H>x<D> jar assembly.`.

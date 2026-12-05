@@ -11,6 +11,8 @@ use crate::tick::Budget;
 
 /// Ticks an in-flight plugin teleport marker stays valid before automatic expiry.
 const IN_FLIGHT_EXPIRY_TICKS: u64 = 40;
+/// Minimum age (ticks) of an in-flight marker before an observed arrival may clear it.
+const ARRIVAL_CLEAR_MIN_AGE_TICKS: u64 = 3;
 
 /// Performs a plugin-authorized teleport to `world_name` at `pos` with `(yaw, pitch)`.
 ///
@@ -40,10 +42,10 @@ pub fn teleport(
     true
 }
 
-/// Returns whether a plugin-initiated teleport is currently marked in flight for `player`.
-#[allow(dead_code)]
+/// Returns whether a plugin-initiated teleport is currently marked in flight for `player`
+/// (`TeleportPolicy.isPermitted`, spec02 §2.3). The isolation guard lets such moves pass.
 #[must_use]
-pub fn is_in_flight(player: PlayerId) -> bool {
+pub fn is_permitted(player: PlayerId) -> bool {
     let now = state::current_tick();
     state::with_interior(|i| {
         i.in_flight_teleports
@@ -54,9 +56,23 @@ pub fn is_in_flight(player: PlayerId) -> bool {
 }
 
 /// Clears the in-flight teleport marker for `player` once their arrival is observed.
+///
+/// A cross-world plugin teleport is detached: the host performs it shortly **after**
+/// [`teleport`] returned, so a session sync that still sees the player in the old place must not
+/// clear the marker before the guard saw the move. The marker is therefore only cleared once it
+/// is older than [`ARRIVAL_CLEAR_MIN_AGE_TICKS`].
 pub fn mark_arrived(player: PlayerId) {
+    let now = state::current_tick();
     state::with_interior(|i| {
-        i.in_flight_teleports.remove(&player);
+        let clearable = i.in_flight_teleports.get(&player).is_some_and(|&expiry| {
+            expiry
+                .saturating_sub(IN_FLIGHT_EXPIRY_TICKS)
+                .saturating_add(ARRIVAL_CLEAR_MIN_AGE_TICKS)
+                <= now
+        });
+        if clearable {
+            i.in_flight_teleports.remove(&player);
+        }
     });
 }
 

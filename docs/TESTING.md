@@ -534,10 +534,10 @@ Perform each and check the exact message, and that nothing changes (item not con
 1. Combine a large prepared jar into a target, and **kill the server process** (`kill -9`)
    immediately after the success message.
 2. Start the server again.
-   - Expected: no jar is lost (`/jar list` shows the target; the combined record may be empty of
-     builds because the compose job was interrupted — the old snapshot files in
+   - Expected: no jar is lost (`/jar list` shows the target; the old snapshot files in
      `plugins/data/WorldInAJar/cells/` still exist and nothing was deleted), and **no item is
-     duplicated** (the consumed item stays consumed).
+     duplicated** (the consumed item stays consumed). Since Plan 07 F the interrupted combination
+     is also **finished on start** (journal `pending_ops.json`): see Plan 07 step 13.
 
 ### 10. Performance
 
@@ -565,3 +565,167 @@ log for `jar … combined into cell …`; nothing is doomed. (The doomed list is
 1. Run `/jar selftest` from the console.
    - Expected: `SELFTEST OK combine_reservation`, `doomed_flow`, `combine_records_flow`,
      `detach_records_flow`, `combine_completion_flow` and `SELFTEST DONE ok=<N> fail=0`.
+
+## Plan 07 — Walking through portals, carried jars, jar locations, isolation
+
+### Deliberate Deviations from Java (Plan 07)
+
+- **Walk-through is polled once per tick** (no move event on Pumpkin), only for players that stand
+  inside a jar or next to a placed jar with a portal. Fast flight (more than about one block per
+  tick) can skip over the 0.95-block-deep approach window.
+- **Walk-through never checks the enter permission, door clogging or whether a placed jar is ready**
+  — exactly like Java (spec03 Part D #33). A player without `WorldInAJar:enter` can still walk
+  through a portal. This is *known Java behavior*, not a bug of the port.
+- **Where a carried jar is** comes from an index (`sightings` in `jars.json`) updated by events and a
+  slow scan (4 players per second), not from a search of the whole server. A jar in a chest nobody
+  opened since the last restart, or in an unloaded chunk, is "unknown": `/jar admin exit` then
+  falls back to the last placed position (+0.5, +1, +0.5), or the spawn of the first world.
+- **Teleports out of / into a jar** are cancelled by the guard (verified in the host: cancelling a
+  cross-world move skips it completely). The redirect "into a jar" is *cancel, then teleport to
+  the jar one tick later*.
+- **Respawn inside a jar** is applied through `PlayerSpawnLocationEvent` (the respawn position is
+  honoured by the host) and double-checked one tick after `PlayerRespawnEvent`.
+- **Weather inside a jar** cannot be per world on Pumpkin (PARITY D9): occupants get per-player
+  clear weather (plan 03); nothing more is done.
+- **`interior.mob-spawning: false`** is applied through the void biome of **newly generated**
+  chunks only. Cells generated before the change keep their biome.
+- **Beds** are recognised by the block name ending in `_bed`; the main/off hand cannot be told
+  apart (the interact event has no hand).
+- New message (not in Java): `You were outside any jar and were returned to the world.`
+
+### Prerequisites
+
+- Server with the plugin, two players ideally (A and B), a flat area, a jar with a portal side
+  (place a jar: the portal faces you). `isolation.teleports` and `isolation.respawns` are `true`
+  (default). Operator for `/tp`, `/kill`, `/gamemode`.
+- Watch the console; set the log level to `debug` to see the `walk-through:`, `guard(...)` and
+  `respawn of ...` decision lines.
+
+### 1. Walk into the portal face (enter)
+
+1. Stand 3 blocks in front of the jar's portal face and walk straight into the glass face.
+   - Expected: you are teleported into the jar, **1–2 blocks in front of the inner wall** (centred
+     on the door), looking the way you looked; your running speed is kept. No message.
+2. Repeat sprinting, then jumping while sprinting, then sneaking slowly.
+   - Expected: every variant enters. Walking *past* the face (parallel to it) or standing still
+     next to it does **not** enter.
+3. `/jar admin info` (or the lore of a carried jar of the same id) lists you as an occupant.
+
+### 2. Walk into the inner door wall (exit)
+
+1. Inside, walk into the wall that holds the door (the portal is at the placed jar's door).
+   - Expected: you appear outside the jar, **about 1 block in front of the portal face** (not
+     inside the glass), facing the way you faced; velocity kept.
+2. Immediately walk back into the face (within 5 ticks, 0.25 s).
+   - Expected: nothing happens for 5 ticks (cooldown); after that the walk-through works again.
+     No ping-pong: after an enter or exit you do not bounce back by yourself.
+
+### 3. Known Java behavior: no permission / clog checks
+
+1. Remove the `WorldInAJar:enter` permission from B (or use a non-op) and block the outside of the
+   portal with a stone.
+   - Expected: right-clicking the face says `You do not have permission to enter jars.` / `The jar
+     door is clogged.`, but **walking into the face still enters** (as in Java).
+
+### 4. A friend carries your jar
+
+1. Enter your jar. Have the other player take the jar item (`/jar back` is plan 10; use creative
+   mode to pick it up, or break the jar with a friend).
+2. While you are inside the carried jar, walk into the door wall.
+   - Expected: you are ejected **at the carrier's position** (0.2 blocks above it), facing the way
+     the carrier faces.
+3. Right-clicking the same wall (plan 09) will start spectating; not part of this plan.
+
+### 5. Jar in a chest / dropped on the ground
+
+1. Enter a jar, let a friend pick the jar up and **put it into a chest**, close the chest.
+2. Wait about 2 seconds, then `/jar admin exit` (needs `WorldInAJar:admin`).
+   - Expected: you arrive on top of that chest (block + 0.5, +1, +0.5).
+3. Repeat with the friend **dropping** the jar (Q): you arrive at the dropped item.
+4. Repeat with the jar in the friend's **ender chest**: you arrive at the friend.
+   - If the jar was moved out of sight (unknown holder), `/jar admin exit` brings you to the last
+     placed spot (+0.5, +1, +0.5) of the jar.
+
+### 6. Teleport guard
+
+Each step needs `isolation.teleports: true`.
+
+1. From outside, as an operator: teleport yourself into the interior coordinates of a jar (use a
+   command or plugin that switches to the interior world; `/jar admin info` shows the cell).
+   - Expected: you do **not** end up in the interior; you are brought to the jar
+     (`That destination is inside a jar. You were brought to the jar itself.`).
+2. Inside a jar, `/tp` or `/spawn` out of the interior world.
+   - Expected: cancelled, `You cannot teleport out of a jar.`
+3. Inside jar A, teleport (command / plugin) to inside jar B.
+   - Expected: cancelled, `You cannot teleport from one jar into another.`
+4. Inside a jar, throw an **ender pearl** inside the same jar.
+   - Expected: it works (same jar). Throwing it so it would land in another jar or outside is
+     blocked by the glass boundary.
+5. A jar placed **inside another jar's interior**: teleport into it from outside the whole system.
+   - Expected: `You cannot teleport into a jar from outside.` (its anchor is in the interior world).
+6. Set `isolation.teleports: false`, `/jar reload`: steps 2–3 now work (the teleport is allowed);
+   a player who ends up in the interior world outside every jar is returned after about 2 seconds
+   (step 9).
+
+### 7. Death inside a jar and the bed
+
+1. Enter a jar and `/kill`. Respawn.
+   - Expected: you respawn **inside the same jar**, at its entry spot (not in the main world).
+2. Place a bed inside the jar and right-click it (day or night).
+   - Expected: `Respawn point set for this jar.`, you do **not** sleep. `/jar admin info` shows
+     `Respawn point: set`. `/kill`: you respawn at the bed.
+3. Break the bed, `/kill`: the saved point is still inside the jar, so you respawn there (Java
+   does not re-check the block).
+4. Set `isolation.respawns: false`, `/jar reload`, `/kill` inside the jar: you respawn in the main
+   world (no stranding in the interior). Beds then behave like vanilla beds (they can be slept in
+   but no jar respawn point is set).
+
+### 8. Disconnect inside a jar at the moment of a teleport
+
+1. Enter a jar and log out; log in again: you are put back inside the jar (plan 03).
+2. Log out in a jar that is then broken/picked up: you return outside (plan 03).
+
+### 9. Strayed in the interior world
+
+1. As an operator in survival mode, get into the interior world outside every jar (for example
+   with `isolation.teleports: false`).
+   - Expected: after about 2 seconds `You were outside any jar and were returned to the world.` and
+     you stand at the spawn of the main world.
+2. Creative or spectator mode **with `WorldInAJar:admin`**: you are left alone.
+
+### 10. Mob spawning
+
+1. Set `interior.mob-spawning: false`, `/jar reload` (the console logs a warning that only newly
+   generated chunks are affected), create and enter a **new** jar, wait 3 minutes at night.
+   - Expected: no natural mob spawns inside the jar. A jar created before the change may still
+     spawn mobs.
+
+### 11. Spectator / lore bookkeeping
+
+1. Switch to creative / spectator while inside a jar: the occupant list in the lore of the jar
+   item updates within a second or two (spectators are hidden).
+2. Quit and rejoin: the lore of carried jars is refreshed; nothing breaks.
+
+### 12. Idle cost
+
+1. With no player near a portal and nobody inside a jar, the plugin's tick time must not grow
+   (`Tick loop EMA` warnings must stay absent). `/jar selftest` prints
+   `SELFTEST INFO walkthrough_idle: ... 0 host calls`.
+
+### 13. Kill the server during a combination (crash recovery)
+
+1. Combine a large, built-up jar into a target (plan 06) and `kill -9` the server **immediately**
+   after the success message.
+2. Start the server.
+   - Expected: the log says `pending operation recovery: 1 found, … recomposed|completed …`, the
+     combined jar's interior is **complete** (all builds of both jars), nobody is stranded, and
+     `plugins/data/WorldInAJar/pending_ops.json` lists no operation afterwards.
+3. Same with a **detach** (sneak-break a part).
+
+### 14. Selftest
+
+1. Run `/jar selftest` from the console.
+   - Expected: `SELFTEST OK transfer_geometry`, `portal_spatial_index`, `carrier_index_roundtrip`,
+     `anchor_fallback`, `guard_in_flight_marker`, `walkthrough_idle`, `pending_op_discard`,
+     `pending_op_recovery` and `SELFTEST DONE ok=<N> fail=0`.
+

@@ -1,0 +1,496 @@
+//! Where is each jar? (Plan 07 C, spec03 §B.12.)
+//!
+//! Java searched the whole server on demand (`findCarrier`). That is neither possible here
+//! (containers and item entities cannot be enumerated) nor cheap, so the plugin keeps a
+//! location **index** (`wiaj_core::carrier_index`, persisted in `jars.json`) and updates it only
+//! from what it observes:
+//!
+//! * the plugin drops or gives a jar item ([`note_item_entity`], [`request_scan`]),
+//! * a jar is placed ([`note_placed`]),
+//! * the player drop / pickup / inventory-click / join / death events ([`on_drop_by_player`],
+//!   [`request_scan`], [`on_death`]),
+//! * a slow round-robin scan of 4 players per 20 ticks ([`tick_scan`]; ender chest on every 5th
+//!   visit), which also clears the plan-06 `doomed` list ([`crate::doomed::saw`]) and carries the
+//!   plan-05 anvil-rename sync, so each inventory is read once.
+//!
+//! [`real_world_anchor`] and [`find_carrier`] read the index; they never search.
+
+use std::collections::HashSet;
+
+use pumpkin_plugin_api::{Player, Server};
+use tracing::debug;
+use wiaj_core::carrier_index::Holder;
+use wiaj_core::ids::{JarId, PlayerId};
+use wiaj_core::interior_geo::CellGeo;
+use wiaj_core::record::JarRecord;
+use wiaj_core::transfer::CONTAINER_TOP_OFFSET;
+
+use crate::tick::{self, Budget, Job};
+use crate::{doomed, interior, items, state};
+
+/// Players examined per round-robin scan run (Plan 07 C1).
+const SCAN_PLAYERS_PER_RUN: usize = 4;
+/// Ticks between round-robin scan runs.
+const SCAN_INTERVAL_TICKS: u64 = 20;
+/// The ender chest is read on every this-many-th visit of a player.
+const ENDER_EVERY_NTH_VISIT: u32 = 5;
+/// Slots read per player: storage `0..36`, armor `36..40`, offhand `40`.
+const PLAYER_SLOTS: u8 = 41;
+/// Ender chest slots.
+const ENDER_SLOTS: u8 = 27;
+/// Distance (blocks) of the ray trace that finds the container a player clicked into.
+const CONTAINER_RAY_DISTANCE: f64 = 6.0;
+/// Eye height offset of a thrown item above the eye position (Pumpkin `drop_item`: eye - 0.3).
+const DROP_EYE_OFFSET: f64 = 0.3;
+
+/// A resolved real-world location (`Location` in Java).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Anchor {
+    /// World name.
+    pub world: String,
+    /// Position.
+    pub pos: [f64; 3],
+    /// Yaw in degrees.
+    pub yaw: f32,
+    /// Pitch in degrees.
+    pub pitch: f32,
+}
+
+/// The inventory that holds a carried jar (`Carrier.inventory`, spec03 §B.12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CarrierInv {
+    /// An online player's inventory.
+    Player(PlayerId),
+    /// An online player's ender chest.
+    EnderChest(PlayerId),
+    /// A container block.
+    Container {
+        /// World of the container.
+        world: String,
+        /// Block position.
+        pos: [i32; 3],
+    },
+    /// A dropped item entity (no inventory).
+    None,
+}
+
+/// Result of [`find_carrier`] (`Carrier(inventory, location)`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Carrier {
+    /// Inventory holding the jar.
+    pub inventory: CarrierInv,
+    /// Where the holder is.
+    pub location: Anchor,
+}
+
+/// Extra knowledge attached to a scan request (what the triggering click was about).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanHint {
+    /// Jars named by the click (clicked slot / cursor) that must be located after the scan.
+    pub jars: Vec<JarId>,
+    /// The click happened with a container window open (`window_type` was `Some`).
+    pub container_open: bool,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Index updates (each one cheap)
+// ---------------------------------------------------------------------------------------------
+
+/// A jar was placed: it no longer has a carrier (spec03 §B.12 anchor table).
+pub fn note_placed(jar: JarId) {
+    state::with_repo(|r| r.forget_sighting(jar));
+}
+
+/// The plugin (or a player's drop) put a jar item into the world as an item entity.
+pub fn note_item_entity(jar: JarId, world: &str, pos: [f64; 3], entity: Option<u128>) {
+    let now = state::current_tick();
+    state::with_repo(|r| {
+        r.record_sighting(
+            jar,
+            Holder::ItemEntity {
+                world: world.to_owned(),
+                pos,
+                entity,
+            },
+            now,
+        )
+    });
+}
+
+/// Schedules a scan of `player` one tick from now (pickup events fire after the item is already
+/// in the inventory; clicks are applied after the event).
+pub fn request_scan(player: PlayerId, hint: ScanHint) {
+    tick::run_later(1, Job::ScanPlayer { player, hint });
+}
+
+/// A player dropped a jar with the drop key (`PlayerDropItemEvent`, spec03 §A.27): the item
+/// entity appears at the eye position; spectators following this carrier are released.
+pub fn on_drop_by_player(player: &Player, jar: JarId) {
+    let eye = player.as_entity().get_eye_position();
+    let pos = if eye.0.is_finite() && eye.1.is_finite() && eye.2.is_finite() {
+        [eye.0, eye.1 - DROP_EYE_OFFSET, eye.2]
+    } else {
+        let p = player.get_position();
+        [p.0, p.1, p.2]
+    };
+    note_item_entity(jar, &player.get_world().get_name(), pos, None);
+    crate::hooks::spectator::carrier_dropped(state::player_id_from_uuid(player.get_id()), jar);
+}
+
+/// A player died: every jar attributed to them is now an item entity at the death position
+/// (a keep-inventory death is corrected by the next scan, which sees the jar again and wins).
+pub fn on_death(player: &Player) {
+    let pid = state::player_id_from_uuid(player.get_id());
+    let held = state::with_repo(|r| r.sightings_held_by(pid)).unwrap_or_default();
+    if held.is_empty() {
+        return;
+    }
+    let world = player.get_world().get_name();
+    let p = player.get_position();
+    for (jar, ender) in held {
+        if !ender {
+            note_item_entity(jar, &world, [p.0, p.1, p.2], None);
+        }
+    }
+}
+
+/// Records which jar items a click named when no scan result could place them: a container
+/// block when a window was open, otherwise `Unknown`.
+fn place_hint_jars(player: &Player, hint: &ScanHint, located: &HashSet<JarId>) {
+    let now = state::current_tick();
+    let missing: Vec<JarId> = hint.jars.iter().copied().filter(|j| !located.contains(j)).collect();
+    if missing.is_empty() {
+        return;
+    }
+    let mut holder = Holder::Unknown;
+    if hint.container_open
+        && let Some(hit) = player.ray_trace_block(CONTAINER_RAY_DISTANCE, false)
+    {
+        holder = Holder::Container {
+            world: player.get_world().get_name(),
+            pos: [hit.pos.x, hit.pos.y, hit.pos.z],
+        };
+    }
+    for jar in missing {
+        state::with_repo(|r| r.record_sighting(jar, holder.clone(), now));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scanning
+// ---------------------------------------------------------------------------------------------
+
+/// Jar ids found in one player's inventory (and optionally ender chest).
+#[derive(Debug, Default)]
+struct ScanResult {
+    inventory: HashSet<JarId>,
+    ender: HashSet<JarId>,
+    ender_scanned: bool,
+}
+
+/// Reads `player`'s inventory (slots `0..41`) and, when asked, the ender chest. Each stack that
+/// is a jar clears the doomed flag and feeds the anvil-rename sync.
+fn scan_player(player: &Player, include_ender: bool) -> ScanResult {
+    let mut out = ScanResult::default();
+    for slot in 0..PLAYER_SLOTS {
+        let Some(stack) = player.get_inventory_item(slot) else {
+            continue;
+        };
+        if let Some(id) = items::jar_id(&stack) {
+            sync_item_name(id, &stack);
+            out.inventory.insert(id);
+        }
+    }
+    if include_ender {
+        out.ender_scanned = true;
+        for slot in 0..ENDER_SLOTS {
+            let Some(stack) = player.get_ender_chest_item(slot) else {
+                continue;
+            };
+            if let Some(id) = items::jar_id(&stack) {
+                sync_item_name(id, &stack);
+                out.ender.insert(id);
+            }
+        }
+    }
+    out
+}
+
+/// Anvil-rename adaptation (spec03 §A.22, plan 05 F2): a custom name on the item that differs
+/// from the stored one renames the jar. A default-named item never clears a stored name.
+fn sync_item_name(id: JarId, stack: &pumpkin_plugin_api::ItemStack) {
+    let Some(assembly) = items::jar_assembly(stack) else {
+        return;
+    };
+    let Some(name) = items::effective_custom_name(stack, &assembly) else {
+        return;
+    };
+    let changed = state::with_repo(|r| {
+        r.by_id(id).is_some_and(|rec| rec.name() != Some(name.as_str())) && r.rename(id, Some(&name))
+    })
+    .unwrap_or(false);
+    if changed {
+        debug!("jar {id} renamed to '{name}' (anvil rename sync)");
+    }
+}
+
+/// Applies a scan result to the index: found jars become `Player` / `EnderChest` sightings, jars
+/// previously attributed to the player but not found become `Unknown` (the merge rules keep a
+/// young concrete sighting, so a jar that is only briefly out of sight is not forgotten).
+fn apply_scan(pid: PlayerId, result: &ScanResult) {
+    for &id in result.inventory.iter().chain(result.ender.iter()) {
+        doomed::saw(id);
+    }
+    let now = state::current_tick();
+    state::with_repo(|r| {
+        for &id in &result.inventory {
+            r.record_sighting(id, Holder::Player(pid), now);
+        }
+        for &id in &result.ender {
+            r.record_sighting(id, Holder::EnderChest(pid), now);
+        }
+        for (id, ender) in r.sightings_held_by(pid) {
+            let present = if ender {
+                result.ender.contains(&id) || !result.ender_scanned
+            } else {
+                result.inventory.contains(&id)
+            };
+            if !present {
+                r.record_sighting(id, Holder::Unknown, now);
+            }
+        }
+    });
+}
+
+/// `Job::ScanPlayer`: scans `player` now and places the jars named by the triggering click.
+pub fn run_scan_job(server: &Server, pid: PlayerId, hint: &ScanHint) {
+    let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(pid)) else {
+        return;
+    };
+    let result = scan_player(&player, hint.container_open);
+    apply_scan(pid, &result);
+    if !hint.jars.is_empty() {
+        let located: HashSet<JarId> = result.inventory.union(&result.ender).copied().collect();
+        place_hint_jars(&player, hint, &located);
+    }
+}
+
+/// Tick phase: every 20 ticks scans the next 4 online players round-robin (inventory, offhand
+/// and armor; ender chest on every 5th visit).
+///
+/// Makes no host call on the other 19 ticks, and none at all while no jar record exists.
+pub fn tick_scan(server: &Server, budget: &mut Budget) {
+    let now = state::current_tick();
+    let due = state::with_carrier(|c| {
+        if now.saturating_sub(c.last_scan_tick) >= SCAN_INTERVAL_TICKS {
+            c.last_scan_tick = now;
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if !due || state::with_repo(|r| r.is_empty()).unwrap_or(true) {
+        return;
+    }
+    let mut players = tick::cached_players(server);
+    if players.is_empty() {
+        return;
+    }
+    players.sort_by_key(|p| p.id.as_u128());
+    let last = state::with_carrier(|c| c.scan_last).flatten();
+    let start = match last {
+        Some(prev) => players
+            .iter()
+            .position(|p| p.id.as_u128() > prev.as_u128())
+            .unwrap_or(0),
+        None => 0,
+    };
+    let count = players.len().min(SCAN_PLAYERS_PER_RUN);
+    for offset in 0..count {
+        if !budget.time_left() {
+            break;
+        }
+        let Some(snap) = players.get((start + offset) % players.len()) else {
+            continue;
+        };
+        let pid = snap.id;
+        state::with_carrier(|c| c.scan_last = Some(pid));
+        let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(pid)) else {
+            continue;
+        };
+        let visit = state::with_carrier(|c| {
+            let v = c.visits.entry(pid).or_insert(0);
+            *v = v.wrapping_add(1);
+            *v
+        })
+        .unwrap_or(1);
+        let include_ender = visit % ENDER_EVERY_NTH_VISIT == 0;
+        let result = scan_player(&player, include_ender);
+        apply_scan(pid, &result);
+    }
+}
+
+/// Forgets per-player scan bookkeeping (player quit).
+pub fn forget_player(pid: PlayerId) {
+    state::with_carrier(|c| {
+        c.visits.remove(&pid);
+        c.entity_players.retain(|_, p| *p != pid);
+        if c.scan_last == Some(pid) {
+            c.scan_last = None;
+        }
+    });
+}
+
+/// Remembers which entity id belongs to `player` so the pickup event can be mapped back.
+pub fn register_entity(player: &Player) {
+    let pid = state::player_id_from_uuid(player.get_id());
+    let eid = player.as_entity().get_id();
+    state::with_carrier(|c| {
+        c.entity_players.insert(eid, pid);
+    });
+}
+
+/// The player owning entity id `entity_id`, if known.
+#[must_use]
+pub fn player_of_entity(entity_id: i32) -> Option<PlayerId> {
+    let eid = u32::try_from(entity_id).ok()?;
+    state::with_carrier(|c| c.entity_players.get(&eid).copied()).flatten()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Anchors and carriers
+// ---------------------------------------------------------------------------------------------
+
+/// `fallbackOutside(jar)` (spec03 §B.12): the last placed origin `+ (0.5, 1, 0.5)` when that
+/// world is loaded, otherwise the first world's spawn.
+#[must_use]
+pub fn fallback_outside(server: &Server, jar: &JarRecord) -> Option<Anchor> {
+    if server.get_world_by_name(jar.world()).is_some() {
+        let o = jar.outside_origin();
+        return Some(Anchor {
+            world: jar.world().to_owned(),
+            pos: [
+                f64::from(o[0]) + CONTAINER_TOP_OFFSET[0],
+                f64::from(o[1]) + CONTAINER_TOP_OFFSET[1],
+                f64::from(o[2]) + CONTAINER_TOP_OFFSET[2],
+            ],
+            yaw: 0.0,
+            pitch: 0.0,
+        });
+    }
+    let (world, pos, yaw, pitch) = interior::service::default_world_spawn(server)?;
+    Some(Anchor { world, pos, yaw, pitch })
+}
+
+/// `realWorldAnchor(jar)` (spec03 §B.12). A placed jar is its top centre; a carried jar is where
+/// the location index says it is; anything unknown falls back to [`fallback_outside`].
+///
+/// The result is in the interior world only when the holder really is inside another jar;
+/// callers treat that as Java does.
+#[must_use]
+pub fn real_world_anchor(server: &Server, jar: &JarRecord) -> Option<Anchor> {
+    if jar.placed() {
+        if server.get_world_by_name(jar.world()).is_some() {
+            let a = CellGeo::real_world_anchor_placed(jar);
+            return Some(Anchor {
+                world: jar.world().to_owned(),
+                pos: [a[0], a[1], a[2]],
+                yaw: 0.0,
+                pitch: 0.0,
+            });
+        }
+        return fallback_outside(server, jar);
+    }
+    match find_carrier(server, jar.id()) {
+        Some(c) => Some(c.location),
+        None => fallback_outside(server, jar),
+    }
+}
+
+/// `findCarrier(jarId)` (spec03 §B.12) answered from the location index.
+///
+/// Returns `None` when the holder is unknown, offline or in an unloaded world.
+#[must_use]
+pub fn find_carrier(server: &Server, jar: JarId) -> Option<Carrier> {
+    let sighting = state::with_repo(|r| r.sighting(jar).cloned()).flatten()?;
+    match sighting.holder {
+        Holder::Player(pid) | Holder::EnderChest(pid) => {
+            let player = server.get_player_by_uuid(state::uuid_from_player_id(pid))?;
+            let p = player.get_position();
+            let location = Anchor {
+                world: player.get_world().get_name(),
+                pos: [p.0, p.1, p.2],
+                yaw: player.get_yaw(),
+                pitch: player.get_pitch(),
+            };
+            let inventory = if matches!(sighting.holder, Holder::EnderChest(_)) {
+                CarrierInv::EnderChest(pid)
+            } else {
+                CarrierInv::Player(pid)
+            };
+            Some(Carrier { inventory, location })
+        }
+        Holder::ItemEntity { world, pos, entity } => {
+            let w = server.get_world_by_name(&world)?;
+            let pos = entity
+                .and_then(|uuid| refresh_item_position(&w, pos, uuid))
+                .unwrap_or(pos);
+            Some(Carrier {
+                inventory: CarrierInv::None,
+                location: Anchor {
+                    world,
+                    pos,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+            })
+        }
+        Holder::Container { world, pos } => {
+            server.get_world_by_name(&world)?;
+            Some(Carrier {
+                location: Anchor {
+                    world: world.clone(),
+                    pos: [
+                        f64::from(pos[0]) + CONTAINER_TOP_OFFSET[0],
+                        f64::from(pos[1]) + CONTAINER_TOP_OFFSET[1],
+                        f64::from(pos[2]) + CONTAINER_TOP_OFFSET[2],
+                    ],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+                inventory: CarrierInv::Container { world, pos },
+            })
+        }
+        Holder::Unknown => None,
+    }
+}
+
+/// Refreshes the position of a dropped item entity whose UUID is known, **only when asked**
+/// (never per tick): requires the last known chunk to be loaded; one entity list per call.
+fn refresh_item_position(world: &pumpkin_plugin_api::World, last: [f64; 3], uuid: u128) -> Option<[f64; 3]> {
+    let (bx, bz) = (floor_i32(last[0])?, floor_i32(last[2])?);
+    world.get_chunk(bx >> 4, bz >> 4)?;
+    world.get_entities().into_iter().find_map(|e| {
+        let id = e.get_uuid();
+        let bits = (u128::from(id.high) << 64) | u128::from(id.low);
+        if bits == uuid {
+            let p = e.get_position();
+            Some([p.0, p.1, p.2])
+        } else {
+            None
+        }
+    })
+}
+
+fn floor_i32(v: f64) -> Option<i32> {
+    if !v.is_finite() {
+        return None;
+    }
+    let f = v.floor();
+    if f < f64::from(i32::MIN) || f > f64::from(i32::MAX) {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some(f as i32)
+}

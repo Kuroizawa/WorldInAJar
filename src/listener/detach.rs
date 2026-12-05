@@ -16,6 +16,8 @@ use wiaj_core::planner::{CombinationPlanner, DetachmentPlan};
 use wiaj_core::record::JarRecord;
 use wiaj_core::relocate::RelocTarget;
 
+use wiaj_core::pending_ops::{OpData, PendingOpRecord};
+
 use crate::combine::{self, OldCell, OpKind, PendingOp};
 use crate::interior::content::{self, ComposeSource};
 use crate::interior::scanner;
@@ -190,6 +192,16 @@ pub fn detach_part(server: &Server, player: Option<&Player>, jar: &JarRecord, po
         tokens_left: 0,
         // An occupant that maps into no part ends up in the remaining jar.
         fallback: remaining.id(),
+        record: Some(PendingOpRecord {
+            op: 0,
+            data: OpData::Detach {
+                old: jar.clone(),
+                remaining: remaining.clone(),
+                detached: detached.clone(),
+                remaining_offset,
+                detached_offset,
+            },
+        }),
     }) else {
         rollback("plugin state unavailable");
         return;

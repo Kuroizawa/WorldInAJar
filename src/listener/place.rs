@@ -202,6 +202,8 @@ fn handle_glass(mut event: EventData<BlockPlaceEvent>) -> EventData<BlockPlaceEv
     hooks::preview::invalidate(placed_jar.id());
     hooks::preview::refresh(placed_jar.id());
     hooks::spectator::placed(placed_jar.id());
+    // A placed jar has no carrier any more (spec03 §B.12 anchor table, plan 07 C1).
+    crate::carrier::note_placed(placed_jar.id());
 
     // Step 15: confirmation (event stays uncancelled so the host places the block).
     text::send_player(&event.player, msg::JAR_PLACED);

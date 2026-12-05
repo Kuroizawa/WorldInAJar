@@ -43,6 +43,16 @@ pub mod preview {
     /// Java: `PreviewService.seal` (Plan 07).
     #[inline]
     pub fn seal(_jar: JarId) {}
+
+    /// Java: `PreviewService.forget(player)` (spec03 §A.8 step 5, Plan 07 D6): called when a
+    /// player quits so per-viewer preview state is dropped.
+    #[inline]
+    pub fn forget(_player: wiaj_core::ids::PlayerId) {}
+
+    /// Java: `PreviewService.preparePlayerTransition(player)` (spec03 §A.12 / §A.14): called
+    /// before a respawn or a cross-world teleport so the viewer's scene is rebuilt.
+    #[inline]
+    pub fn prepare_player_transition(_player: wiaj_core::ids::PlayerId) {}
 }
 
 /// Spectator-service hooks (filled in by Plan 09).
@@ -69,6 +79,23 @@ pub mod spectator {
     /// Java: `SpectatorService.deleted` (Plan 09).
     #[inline]
     pub fn deleted(_jar: JarId) {}
+
+    /// Java: `SpectatorService.onQuit(player)` (spec03 §A.8 step 3, Plan 09).
+    #[inline]
+    pub fn on_quit(_player: wiaj_core::ids::PlayerId) {}
+
+    /// Java: `SpectatorService.hasRecovery(player)` (spec03 §A.9 step 2, Plan 09): a joining
+    /// player with a pending spectator recovery skips the session sync.
+    #[inline]
+    #[must_use]
+    pub fn has_recovery(_player: wiaj_core::ids::PlayerId) -> bool {
+        false
+    }
+
+    /// Java: `SpectatorService.carrierDropped(carrier, jarId)` (spec03 §A.27 / C.8, Plan 09):
+    /// anyone spectating through `carrier` for this jar is returned at once.
+    #[inline]
+    pub fn carrier_dropped(_carrier: wiaj_core::ids::PlayerId, _jar: JarId) {}
 
     /// Java: `SpectatorService.prepareAttachment(source, target, offsetX, offsetY, offsetZ)`
     /// (Plan 09): called before the source record is removed by a combination.

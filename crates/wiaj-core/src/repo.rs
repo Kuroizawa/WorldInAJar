@@ -5,6 +5,7 @@
 //! Java: `JarRepository` (adapted per plan R6: JSON schema, quarantine, O(1) footprint index).
 
 use crate::assembly::{JarAssembly, JarPart};
+use crate::carrier_index::{CarrierIndex, Holder};
 use crate::doomed::DoomedList;
 use crate::error::CoreError;
 use crate::face::Face;
@@ -126,7 +127,11 @@ pub struct JarRepository {
     world_ids: HashMap<String, u32>,
     next_world_id: u32,
     footprint: HashMap<(u32, i32, i32, i32), FootprintEntry>,
+    /// Spatial hash of **placed, portal-bearing** jars: `(world id, chunk x, chunk z)` -> jar ids
+    /// whose exterior scan box overlaps that chunk (Plan 07 B1).
+    portal_chunks: HashMap<(u32, i32, i32), Vec<JarId>>,
     doomed: DoomedList,
+    sightings: CarrierIndex,
 }
 
 impl Default for JarRepository {
@@ -153,7 +158,9 @@ impl JarRepository {
             world_ids: HashMap::new(),
             next_world_id: 0,
             footprint: HashMap::new(),
+            portal_chunks: HashMap::new(),
             doomed: DoomedList::new(),
+            sightings: CarrierIndex::new(),
         }
     }
 
@@ -267,6 +274,14 @@ impl JarRepository {
             repo.doomed = list;
         }
 
+        if let Some(sightings_val) = obj.get("sightings") {
+            let (index, bad) = CarrierIndex::from_value(sightings_val);
+            if bad > 0 {
+                skipped.push(format!("Skipped {bad} invalid entr(ies) of the 'sightings' list"));
+            }
+            repo.sightings = index;
+        }
+
         repo.next_cell = max_next_cell;
         repo.dirty = false;
         Ok(LoadOutcome { repo, skipped })
@@ -294,6 +309,9 @@ impl JarRepository {
         root.insert("jars".to_owned(), Value::Array(jars));
         if !self.doomed.is_empty() {
             root.insert("doomed".to_owned(), self.doomed.to_value());
+        }
+        if !self.sightings.is_empty() {
+            root.insert("sightings".to_owned(), self.sightings.to_value());
         }
         if !self.quarantined.is_empty() {
             root.insert(
@@ -532,8 +550,119 @@ impl JarRepository {
             self.cell_index.remove(&removed.cell());
         }
         self.remove_footprint(&removed);
+        self.remove_portal_chunks(&removed);
+        if self.sightings.forget(id) {
+            self.dirty = true;
+        }
         self.dirty = true;
         Some(removed)
+    }
+
+    // ---- Plan 07: portal spatial index --------------------------------------------------
+
+    /// Whether any placed jar has a portal (cheap pre-test of the walk-through phase).
+    #[must_use]
+    pub fn has_placed_portals(&self) -> bool {
+        !self.portal_chunks.is_empty()
+    }
+
+    /// Placed portal-bearing jars whose exterior scan box overlaps chunk `(cx, cz)` of `world`
+    /// (spatial hash lookup; usually empty or a single id).
+    #[must_use]
+    pub fn portal_jars_in_chunk(&self, world: &str, cx: i32, cz: i32) -> Vec<JarId> {
+        let Some(&world_id) = self.world_ids.get(world) else {
+            return Vec::new();
+        };
+        self.portal_chunks
+            .get(&(world_id, cx, cz))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Recomputes the portal spatial index from the records and compares it to the maintained
+    /// one (consistency check for tests and `/jar selftest`).
+    #[must_use]
+    pub fn portal_index_is_consistent(&self) -> bool {
+        let mut expected: HashMap<(u32, i32, i32), Vec<JarId>> = HashMap::new();
+        for record in self.records.values() {
+            if !(record.placed() && record.has_portal()) {
+                continue;
+            }
+            let Some(&world_id) = self.world_ids.get(record.world()) else {
+                return false;
+            };
+            let (cx0, cz0, cx1, cz1) = portal_chunk_range(record);
+            for cx in cx0..=cx1 {
+                for cz in cz0..=cz1 {
+                    expected.entry((world_id, cx, cz)).or_default().push(record.id());
+                }
+            }
+        }
+        if expected.len() != self.portal_chunks.len() {
+            return false;
+        }
+        expected.iter().all(|(key, ids)| {
+            self.portal_chunks.get(key).is_some_and(|have| {
+                let mut a = have.clone();
+                let mut b = ids.clone();
+                a.sort();
+                b.sort();
+                a == b
+            })
+        })
+    }
+
+    // ---- Plan 07: jar location sightings --------------------------------------------------
+
+    /// The last recorded location of jar `id`'s item, if any.
+    #[must_use]
+    pub fn sighting(&self, id: JarId) -> Option<&crate::carrier_index::Sighting> {
+        self.sightings.get(id)
+    }
+
+    /// The whole location index.
+    #[must_use]
+    pub const fn sightings(&self) -> &CarrierIndex {
+        &self.sightings
+    }
+
+    /// Records an observation of jar `id`'s item (merge rules of [`CarrierIndex::record`]).
+    /// Ignored for unknown jars. Marks the repository dirty only when the stored holder changed.
+    pub fn record_sighting(&mut self, id: JarId, holder: Holder, tick: u64) -> bool {
+        if !self.records.contains_key(&id) {
+            return false;
+        }
+        let changed = self.sightings.record(id, holder, tick);
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+
+    /// Forgets the sighting of `id` (the jar was placed). Marks dirty when one existed.
+    pub fn forget_sighting(&mut self, id: JarId) -> bool {
+        let removed = self.sightings.forget(id);
+        if removed {
+            self.dirty = true;
+        }
+        removed
+    }
+
+    /// Jars last seen in `player`'s inventory (`false`) or ender chest (`true`).
+    #[must_use]
+    pub fn sightings_held_by(&self, player: PlayerId) -> Vec<(JarId, bool)> {
+        self.sightings.held_by(player)
+    }
+
+    /// Whether any jar is last seen as a dropped item entity.
+    #[must_use]
+    pub fn has_item_entity_sightings(&self) -> bool {
+        self.sightings.has_item_entities()
+    }
+
+    /// Resets every sighting tick to `tick` (call after loading: the tick counter restarts).
+    pub fn rebase_sightings(&mut self, tick: u64) {
+        self.sightings.rebase(tick);
     }
 
     /// The persisted doomed list (jars awaiting a deletion verdict, Plan 06 D2).
@@ -866,6 +995,7 @@ impl JarRepository {
                 self.cell_index.remove(&old.cell());
             }
             self.remove_footprint(&old);
+            self.remove_portal_chunks(&old);
         }
         if record.has_portal() {
             self.portal_ids.insert(id);
@@ -874,7 +1004,57 @@ impl JarRepository {
         }
         self.cell_index.insert(record.cell(), id);
         self.add_footprint(&record);
+        self.add_portal_chunks(&record);
         self.records.insert(id, record);
+    }
+
+    fn add_portal_chunks(&mut self, record: &JarRecord) {
+        if !(record.placed() && record.has_portal()) {
+            return;
+        }
+        let world_id = self.intern_world(record.world());
+        let (cx0, cz0, cx1, cz1) = portal_chunk_range(record);
+        // Bounded: a jar is at most a few chunks wide; guard against absurd ranges anyway.
+        let span_x = i64::from(cx1) - i64::from(cx0);
+        let span_z = i64::from(cz1) - i64::from(cz0);
+        if span_x < 0 || span_z < 0 || span_x > 64 || span_z > 64 {
+            return;
+        }
+        for cx in cx0..=cx1 {
+            for cz in cz0..=cz1 {
+                let list = self.portal_chunks.entry((world_id, cx, cz)).or_default();
+                if !list.contains(&record.id()) {
+                    list.push(record.id());
+                }
+            }
+        }
+    }
+
+    fn remove_portal_chunks(&mut self, record: &JarRecord) {
+        if !(record.placed() && record.has_portal()) {
+            return;
+        }
+        let Some(&world_id) = self.world_ids.get(record.world()) else {
+            return;
+        };
+        let (cx0, cz0, cx1, cz1) = portal_chunk_range(record);
+        let span_x = i64::from(cx1) - i64::from(cx0);
+        let span_z = i64::from(cz1) - i64::from(cz0);
+        if span_x < 0 || span_z < 0 || span_x > 64 || span_z > 64 {
+            return;
+        }
+        for cx in cx0..=cx1 {
+            for cz in cz0..=cz1 {
+                let key = (world_id, cx, cz);
+                let empty = self.portal_chunks.get_mut(&key).is_some_and(|list| {
+                    list.retain(|x| *x != record.id());
+                    list.is_empty()
+                });
+                if empty {
+                    self.portal_chunks.remove(&key);
+                }
+            }
+        }
     }
 
     fn add_footprint(&mut self, record: &JarRecord) {
@@ -921,6 +1101,16 @@ impl JarRepository {
             }
         }
     }
+}
+
+/// Chunk range overlapped by the exterior scan box of `record` (spatial hash key set).
+fn portal_chunk_range(record: &JarRecord) -> (i32, i32, i32, i32) {
+    crate::transfer::exterior_scan_chunks(
+        record.outside_origin(),
+        record.width(),
+        record.height(),
+        record.depth(),
+    )
 }
 
 fn extract_readable_cell(value: &Value) -> Option<i32> {
@@ -1136,6 +1326,18 @@ fn parse_respawn_point(val: &Value) -> Result<RespawnPoint, String> {
     let yaw = obj.get("yaw").and_then(Value::as_f64).unwrap_or(0.0) as f32;
     let pitch = obj.get("pitch").and_then(Value::as_f64).unwrap_or(0.0) as f32;
     Ok(RespawnPoint::with_pitch(x, y, z, yaw, pitch))
+}
+
+/// Serializes one [`JarRecord`] exactly like an entry of `jars.json` (also used by
+/// `pending_ops.json`, Plan 07 F).
+#[must_use]
+pub fn record_to_value(record: &JarRecord) -> Value {
+    record_to_json(record)
+}
+
+/// Parses one [`JarRecord`] written by [`record_to_value`].
+pub fn record_from_value(value: &Value) -> Result<JarRecord, String> {
+    parse_jar_record(value)
 }
 
 fn record_to_json(record: &JarRecord) -> Value {
@@ -2012,4 +2214,136 @@ mod tests {
         assert_eq!(repo.placed_at("world", 10, 64, 10).map(JarRecord::id), Some(a));
         assert!(repo.placed_at("world", 9, 64, 10).is_none());
     }
+
+    // ---- Plan 07: portal spatial index and sightings -------------------------------------
+
+    fn make_placed(repo: &mut JarRepository, id: u128, world: &str, x: i32, z: i32, asm: &JarAssembly) -> JarRecord {
+        repo.create(jid(id), None, world, x, 64, z, Face::North, 16, asm)
+            .expect("create")
+    }
+
+    #[test]
+    fn portal_index_tracks_create_move_pickup_portal_toggle_remove() {
+        let mut repo = JarRepository::empty();
+        assert!(!repo.has_placed_portals());
+        let single = JarAssembly::single();
+        let rec = make_placed(&mut repo, 1, "world", 10, 20, &single);
+        assert!(repo.has_placed_portals());
+        assert!(repo.portal_index_is_consistent());
+        // box x [8.5,13.5]... -> chunk 0; z [18.5,..] -> chunk 1 (z 16..31)
+        let ids = repo.portal_jars_in_chunk("world", 0, 1);
+        assert_eq!(ids, vec![jid(1)]);
+        assert!(repo.portal_jars_in_chunk("world", 5, 5).is_empty());
+        assert!(repo.portal_jars_in_chunk("other", 0, 1).is_empty());
+
+        // picked up: leaves the index
+        let carried = rec.picked_up().expect("picked up");
+        repo.put(carried.clone());
+        assert!(!repo.has_placed_portals());
+        assert!(repo.portal_index_is_consistent());
+
+        // placed again elsewhere (different chunk)
+        let moved = carried.moved_to("world", 200, 64, -40, Some(Face::South)).expect("moved");
+        repo.put(moved.clone());
+        assert!(repo.portal_index_is_consistent());
+        assert!(repo.portal_jars_in_chunk("world", 0, 1).is_empty());
+        assert!(!repo.portal_jars_in_chunk("world", 12, -3).is_empty());
+
+        // portal removed -> out of the index
+        let no_portal = moved.without_portal().expect("without portal");
+        repo.put(no_portal.clone());
+        assert!(!repo.has_placed_portals());
+        assert!(repo.portal_index_is_consistent());
+
+        // portal installed again, then deleted
+        let with = no_portal.with_portal(0, 0, 0, Some(Face::East)).expect("with portal");
+        repo.put(with);
+        assert!(repo.has_placed_portals());
+        assert!(repo.portal_index_is_consistent());
+        repo.remove(jid(1));
+        assert!(!repo.has_placed_portals());
+        assert!(repo.portal_index_is_consistent());
+    }
+
+    #[test]
+    fn portal_index_spans_chunks_and_worlds() {
+        let mut repo = JarRepository::empty();
+        // A 6-wide jar near a chunk border overlaps several chunks on X and Z.
+        let wide = JarAssembly::cuboid(6, 1, 6).expect("cuboid");
+        make_placed(&mut repo, 1, "world", 14, 14, &wide);
+        make_placed(&mut repo, 2, "nether", 14, 14, &JarAssembly::single());
+        assert!(repo.portal_index_is_consistent());
+        // x [14-1.5-.., 14+6+1.5] = [9.5+..]: covers chunks -? .. 1 on both axes
+        let a = repo.portal_jars_in_chunk("world", 0, 0);
+        let b = repo.portal_jars_in_chunk("world", 1, 1);
+        assert_eq!(a, vec![jid(1)]);
+        assert_eq!(b, vec![jid(1)]);
+        assert_eq!(repo.portal_jars_in_chunk("nether", 0, 0), vec![jid(2)]);
+        repo.remove(jid(1));
+        assert!(repo.portal_jars_in_chunk("world", 0, 0).is_empty());
+        assert!(repo.portal_index_is_consistent());
+        assert!(repo.has_placed_portals());
+    }
+
+    #[test]
+    fn portal_index_two_jars_share_a_chunk() {
+        let mut repo = JarRepository::empty();
+        make_placed(&mut repo, 1, "world", 2, 2, &JarAssembly::single());
+        make_placed(&mut repo, 2, "world", 6, 6, &JarAssembly::single());
+        let mut ids = repo.portal_jars_in_chunk("world", 0, 0);
+        ids.sort();
+        assert_eq!(ids, vec![jid(1), jid(2)]);
+        repo.remove(jid(1));
+        assert_eq!(repo.portal_jars_in_chunk("world", 0, 0), vec![jid(2)]);
+        assert!(repo.portal_index_is_consistent());
+    }
+
+    #[test]
+    fn portal_index_is_rebuilt_on_load() {
+        let mut repo = JarRepository::empty();
+        make_placed(&mut repo, 1, "world", 10, 20, &JarAssembly::single());
+        let loaded = JarRepository::from_json(&repo.to_json()).expect("load").repo;
+        assert!(loaded.portal_index_is_consistent());
+        assert_eq!(loaded.portal_jars_in_chunk("world", 0, 1), vec![jid(1)]);
+    }
+
+    #[test]
+    fn sightings_roundtrip_in_jars_json_and_follow_record_lifetime() {
+        let mut repo = JarRepository::empty();
+        make_placed(&mut repo, 1, "world", 10, 20, &JarAssembly::single());
+        let _ = repo.take_dirty();
+        // unknown jar ignored
+        assert!(!repo.record_sighting(jid(99), Holder::Unknown, 5));
+        assert!(repo.record_sighting(jid(1), Holder::Player(pid(7)), 5));
+        assert!(repo.is_dirty());
+        let _ = repo.take_dirty();
+        // tick-only refresh does not dirty the repository
+        assert!(!repo.record_sighting(jid(1), Holder::Player(pid(7)), 9));
+        assert!(!repo.is_dirty());
+        assert!(repo.sighting(jid(1)).is_some());
+        let json = repo.to_json();
+        assert!(json.contains("\"sightings\""));
+        let loaded = JarRepository::from_json(&json).expect("load").repo;
+        assert_eq!(loaded.sighting(jid(1)).map(|s| s.holder.clone()), Some(Holder::Player(pid(7))));
+        // placing forgets, removing forgets
+        let mut repo = loaded;
+        assert!(repo.forget_sighting(jid(1)));
+        assert!(!repo.forget_sighting(jid(1)));
+        repo.record_sighting(jid(1), Holder::Unknown, 1);
+        repo.remove(jid(1));
+        assert!(repo.sighting(jid(1)).is_none());
+        assert!(!repo.to_json().contains("sightings"));
+    }
+
+    #[test]
+    fn invalid_sightings_do_not_poison_the_load() {
+        let mut repo = JarRepository::empty();
+        make_placed(&mut repo, 1, "world", 10, 20, &JarAssembly::single());
+        let mut v: Value = serde_json::from_str(&repo.to_json()).expect("json");
+        v["sightings"] = serde_json::json!([{"jar": "x"}]);
+        let outcome = JarRepository::from_json(&v.to_string()).expect("load");
+        assert_eq!(outcome.skipped.len(), 1);
+        assert_eq!(outcome.repo.len(), 1);
+    }
+
 }
