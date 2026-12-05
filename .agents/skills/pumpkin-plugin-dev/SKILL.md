@@ -16,11 +16,17 @@ Do not guess API names. If a function is not written in this skill or in its ref
 - Re-exports: `.reference/pumpkin/crates/pumpkin-plugin-api/src/lib.rs`.
 - wit-bindgen naming: kebab-case functions become snake_case, types become PascalCase, and `r-type` becomes `r_type`. A WIT `string` parameter becomes `&str`. A record that contains strings or lists is passed as `&Record`. A record made only of scalars (`BlockPos`, `Uuid`) is passed by value. An owned resource parameter (`ItemStack`, `TextComponent`, `World`, `Gui`, `Entity`) is **moved and consumed**. `TextComponent`, `Command` and `CommandNode` methods that return nothing are chainable: they take `self` and return `Self`.
 
-> **SERVER CRASH [RUN, with a real client]: never attach a plugin suggestion handler.** `CommandNode::suggest(..)` /
-> `suggest_with_handler_id` registers fine, but the first time a player presses TAB on that argument Pumpkin 0.2.2 panics
-> (`pumpkin-wasm-host-v0_1/src/commands/executor.rs:149: there is no reactor running`) and the **whole server shuts down**.
-> Do not implement `CommandSuggestionHandler` at all. Literal subcommands still complete client-side; for free-text
-> arguments rely on built-in argument types or no completion.
+> **TARGET SERVER CHANGED (2026-12-05): the project now targets Pumpkin master / nightly** (binary `run/pumpkin`
+> = `0.2.2+26.3-26.63`, commit `f8a6960`). The plugin is still built against the `0.2.2+26.3-26.60` API crate (WIT v0.1,
+> `wasm32-wasip2`), which the nightly server loads. Source of the RUNNING server: `.reference/pumpkin-master` (use it for host
+> behavior and event firing sites); source matching the API crate we compile against: `.reference/pumpkin` (use it for
+> signatures). Facts in this skill tagged [RUN]/[SRC] were established on 26.60; where behavior matters re-check it in
+> `.reference/pumpkin-master`. `docs/port/UPSTREAM.md` lists what changed upstream and which workarounds have official
+> replacements.
+>
+> Command suggestion handlers (`CommandNode::suggest(..)`, `CommandSuggestionHandler`) crashed the whole server on 26.60
+> when a player pressed TAB; this is fixed on master (`baf84cb`) and verified with a real client on the nightly binary, so
+> they are allowed again. Keep them cheap: they run on the server tick.
 
 ## 1. Mental model (read this even if you read nothing else)
 

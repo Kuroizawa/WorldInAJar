@@ -15,7 +15,8 @@ World in a Jar for **Pumpkin MC** — a Rust/WASM port of the Paper plugin at
 - `src/` — the plugin (cdylib, `wasm32-wasip2`), thin glue over `wiaj-core`.
 - `docs/port/java-spec/` — exhaustive behavioral specs of the Java plugin (with `File.java:line`).
 - `docs/port/research/` — raw research on Pumpkin internals (long; the skills distill it).
-- `.reference/pumpkin` (tag `0.2.2+26.3-26.60`), `.reference/gourd-perms` — read-only sources.
+- `.reference/pumpkin` (tag `0.2.2+26.3-26.60`, the API crate we compile against), `.reference/pumpkin-master`
+  (commit `f8a6960`, the nightly server we run and target), `.reference/gourd-perms` — read-only sources.
 - `run/` — local test server (git-ignored). `scripts/dev.sh` — test / build / deploy / smoke.
 
 ## Commands

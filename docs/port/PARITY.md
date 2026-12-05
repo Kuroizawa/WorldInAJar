@@ -1,8 +1,10 @@
 # World in a Jar — Java → Pumpkin parity list and build order
 
 Source of truth for Java behavior: `~/IdeaProjects/WorldInAJar` (v1.2.1) and the
-behavioral specs in `docs/port/java-spec/`. Target: Pumpkin `0.2.2+26.3-26.60` (WASM plugin,
-`pumpkin-plugin-api` at the same git tag, WIT v0.1). Platform facts are in `docs/port/research/`
+behavioral specs in `docs/port/java-spec/`. Target server: Pumpkin master / nightly (`0.2.2+26.3-26.63`,
+commit `f8a6960`, since 2026-12-05); the plugin is still compiled against `pumpkin-plugin-api` at tag
+`0.2.2+26.3-26.60` (WIT v0.1), which that server loads. `docs/port/UPSTREAM.md` tracks which workarounds
+below have official replacements upstream. Platform facts are in `docs/port/research/`
 and distilled in `.agents/skills/pumpkin-plugin-dev/`.
 
 Status legend: **1:1** same behavior · **ADAPTED** same user-visible feature, different mechanism ·
