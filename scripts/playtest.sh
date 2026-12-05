@@ -49,7 +49,7 @@ case "${1:-pumpkin-port}" in
     stop_server; echo "stopped"
     ;;
   *)
-    branch="$1"; branch="${branch:-pumpkin-port}"
+    branch="${1:-pumpkin-port}"
     commit="$(git -C "$ROOT" rev-parse --short "$branch")"
     [ -d "$WT" ] || git -C "$ROOT" worktree add -q --detach "$WT" "$branch"
     git -C "$WT" checkout -q --detach "$commit"
