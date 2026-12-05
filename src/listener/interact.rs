@@ -17,6 +17,7 @@ use pumpkin_plugin_api::{BlockDirection, Context, ItemStack, Player, Server};
 use tracing::debug;
 use wiaj_core::face::Face;
 use wiaj_core::ids::{JarId, PlayerId};
+use wiaj_core::item_codec::JarClass;
 use wiaj_core::interaction::{
     ClickContext, ClickDecision, HeldItemKind, PortalInstallValidation, decide_click,
     face_from_eye, validate_portal_install,
@@ -287,7 +288,13 @@ fn classify_held(stack: Option<&ItemStack>) -> HeldItemKind {
     if items::is_empty_stack(Some(s)) {
         HeldItemKind::Empty
     } else if items::is_jar(s) {
-        HeldItemKind::Jar
+        // Plan 12 D: an older copy of a recalled jar is inert (it is refused and deleted when
+        // placed): it must not combine with another jar as if it were a blank one.
+        if matches!(items::classify(s), JarClass::Stale(_)) {
+            HeldItemKind::Other
+        } else {
+            HeldItemKind::Jar
+        }
     } else if items::is_portal_side(s) {
         HeldItemKind::PortalSide
     } else {

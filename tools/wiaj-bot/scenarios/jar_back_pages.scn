@@ -1,0 +1,93 @@
+# Plan 12: the /jar back menu with more than 45 jars (pagination), and recall of a jar whose
+# location the plugin does not know (a pre-seeded jars.json: 100 carried jars named "Jar 001" ..
+# "Jar 100", all remembering the default bot as their last holder).
+# file: jars.json=fixtures/back_pages_jars.json
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+wait 5t
+
+cmd jar back
+expect_window "Retrieve Your Jars"
+# page 1: jars 1..45, no previous button, next button, indicator
+expect_window_slot 0 "Jar 001"
+expect_window_slot 44 "Jar 045"
+expect_window_slot 44 "Loose as an item"
+expect_window_slot 45 empty
+expect_window_slot 49 "Page 1 of 3"
+expect_window_slot 53 "Next page"
+# clicks outside the jar slots do nothing: the indicator, the empty previous slot, the inventory
+click_window 49
+click_window 45
+click_window 80
+wait 5t
+expect_window_slot 0 "Jar 001"
+expect_window_slot 49 "Page 1 of 3"
+
+# next page
+mark
+click_window 53
+expect_window_slot 0 "Jar 046"
+expect_window_slot 44 "Jar 090"
+expect_window_slot 45 "Previous page"
+expect_window_slot 49 "Page 2 of 3"
+expect_window_slot 53 "Next page"
+# next page: the last one holds jars 91..100, no next button
+click_window 53
+expect_window_slot 0 "Jar 091"
+expect_window_slot 9 "Jar 100"
+expect_window_slot 10 empty
+expect_window_slot 45 "Previous page"
+expect_window_slot 49 "Page 3 of 3"
+expect_window_slot 53 empty
+# back one page and forward again
+click_window 45
+expect_window_slot 0 "Jar 046"
+expect_window_slot 49 "Page 2 of 3"
+click_window 53
+expect_window_slot 0 "Jar 091"
+
+# --- recall a jar of the last page: its item was never seen anywhere (unknown location), so
+# nothing can be removed; the new item is given, the epoch is raised (every unseen copy is stale)
+mark
+click_window 9
+expect_chat "Retrieved Jar 100 into your inventory."
+expect_inv "Jar 100"
+expect_log "recalled by"
+expect_log "epoch 1"
+# the menu is refreshed on the same page; the jar is still remembered
+expect_window "Retrieve Your Jars"
+expect_window_slot 9 "Jar 100"
+expect_window_slot 49 "Page 3 of 3"
+cmd clear {bot} minecraft:glass 0
+expect_chat "Found 1 matching item(s)"
+# recalling it again replaces the item in place (the inventory still holds exactly one)
+mark
+click_window 9
+expect_chat "Retrieved Jar 100 into your inventory."
+cmd clear {bot} minecraft:glass 0
+expect_chat "Found 1 matching item(s)"
+expect_log "epoch 2"
+
+# --- a full inventory refuses the recall of another jar (nothing is removed, nothing changes),
+# but a jar the player already holds is replaced in place, so it still works
+mark
+cmd give {bot} minecraft:stone 2240
+wait 15t
+click_window 8
+expect_chat "Your inventory is full."
+expect_log "refused for"
+expect_no_inv "Jar 099"
+expect_window "Retrieve Your Jars"
+expect_window_slot 8 "Jar 099"
+mark
+click_window 9
+expect_chat "Retrieved Jar 100 into your inventory."
+expect_log "epoch 3"
+cmd clear {bot} minecraft:glass 0
+expect_chat "Found 1 matching item(s)"
+close_window
+wait 5t
+expect_connected 1s

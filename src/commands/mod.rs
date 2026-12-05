@@ -7,7 +7,6 @@ pub mod give;
 pub mod list;
 pub mod reload;
 pub mod selftest;
-pub mod stubs;
 
 use pumpkin_plugin_api::command::{
     ArgumentType, Command, CommandError, CommandNode, CommandSender, ConsumedArgs, StringType,
@@ -58,7 +57,7 @@ pub fn register_all(context: &Context) -> Result<(), String> {
     .then(CommandNode::literal("list").execute(list::ListHandler))
     .then(CommandNode::literal("reload").execute(reload::ReloadHandler))
     .then(CommandNode::literal("exit").execute(exit::ExitHandler))
-    .then(CommandNode::literal("back").execute(stubs::BackStubHandler))
+    .then(CommandNode::literal("back").execute(crate::back::BackHandler))
     .then(
         CommandNode::literal("admin")
             .execute(admin::AdminUsageHandler)

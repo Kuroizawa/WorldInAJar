@@ -83,6 +83,12 @@ pub enum Job {
     /// Shift-right click on a jar item: starts the inspection one tick later (Plan 11, spec03
     /// §A.26 step 3.3).
     SpectatorInspect { player: PlayerId, jar: JarId },
+    /// A click in the `/jar back` menu: recall or page change, one tick after the click
+    /// (Plan 12 C).
+    Back { player: PlayerId, action: crate::back::Action },
+    /// A stale jar item (an older copy of a recalled jar) was clicked or carried: delete the
+    /// copies the plugin can reach (Plan 12 D).
+    PurgeStale { player: PlayerId, jar: JarId, container: bool },
 }
 
 /// Queue entry ordered as a min-heap on `(due_tick, seq)` inside `BinaryHeap`.
@@ -462,6 +468,12 @@ fn run_job(server: &Server, budget: &mut Budget, job: Job) {
             }
             Job::SpectatorInspect { player, jar } => {
                 spectator::run_inspect(server, player, jar);
+            }
+            Job::Back { player, action } => {
+                crate::back::run_action(server, player, action);
+            }
+            Job::PurgeStale { player, jar, container } => {
+                crate::back::run_purge(server, player, jar, container);
             }
     }
 }

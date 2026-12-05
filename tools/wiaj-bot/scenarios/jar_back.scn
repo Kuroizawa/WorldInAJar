@@ -1,0 +1,153 @@
+# Plan 12: last-holder tracking, the /jar back menu, and recall (recovery, never duplication).
+#   hold a jar past the threshold -> it remembers the bot -> /jar back lists it -> clicking it takes
+#   the placed jar down and puts the item into the inventory; again from the inventory state;
+#   a jar that was never held is not listed; an older copy of a recalled jar is deleted on sight.
+#
+# The threshold is 0.05 minutes = 3 s (60 ticks of the carrier scan) instead of the default 5.
+# config: jar.last-holder-minutes=0.05
+
+wait 1s                                   # let the spawn chunks arrive
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+
+# --- nothing remembers the bot yet
+cmd jar back
+expect_chat "No jars remember you as their last holder."
+expect_no_window
+
+# --- create, place, take it down again: the bound jar item is in the inventory now
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_inv "World in a Jar"
+# the timer started with the first sighting: it cannot have run out yet ...
+expect_no_log "has a new last holder"
+# ... but after about 3 s of holding it does (promotion through the existing carrier scan)
+expect_log "has a new last holder" 12s
+
+# --- place the jar again; it stays placed while the menu recalls it
+move ~0.5 ~ ~0.5                          # the pickup walked onto the spot
+wait 5t
+hotbar_find "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+soft expect_block ~0 ~ ~-2 glass
+
+# --- a stack for the "every click is cancelled" check, then open the menu
+cmd give {bot} minecraft:stone 3
+wait 10t
+expect_inv "stone x3"
+mark
+cmd jar back
+expect_window "Retrieve Your Jars"
+expect_window_slot 0 "World in a Jar"
+expect_window_slot 0 "Footprint: 1x1x1"
+expect_window_slot 0 "Placed in"
+expect_window_slot 0 "Click to retrieve into your inventory"
+expect_window_slot 1 empty
+expect_window_slot 45 empty
+# The menu cancels clicks in the bottom inventory as well: throwing the stack (Ctrl-Q) from every
+# slot of the hotbar and the main inventory would drop it on the ground if the click were not
+# cancelled. The stack is still there afterwards.
+click_window 81 1 4
+click_window 82 1 4
+click_window 83 1 4
+click_window 84 1 4
+click_window 85 1 4
+click_window 86 1 4
+click_window 87 1 4
+click_window 88 1 4
+click_window 89 1 4
+click_window 54 1 4
+click_window 55 1 4
+wait 10t
+expect_inv "stone x3"
+# an empty menu slot and the display item with the "take" gesture of a drag do nothing either
+click_window 20 0 0
+wait 5t
+expect_window "Retrieve Your Jars"
+expect_window_slot 0 "World in a Jar"
+
+# --- recall the placed jar by clicking its entry
+mark
+click_window 0
+expect_chat "Retrieved a world jar into your inventory."
+expect_block ~0 ~ ~-2 air
+expect_inv "World in a Jar"
+expect_log "recalled by"
+# the menu was refreshed: the jar is a loose item now
+expect_window "Retrieve Your Jars"
+expect_window_slot 0 "Loose as an item"
+cmd clear {bot} minecraft:glass 0
+expect_chat "Found 1 matching item(s)"
+
+# --- recall again while the item is in the inventory: still exactly one item
+mark
+click_window 0
+expect_chat "Retrieved a world jar into your inventory."
+cmd clear {bot} minecraft:glass 0
+expect_chat "Found 1 matching item(s)"
+expect_log "epoch 2"
+
+# --- Esc: the close is reported, and the inventory works normally again
+mark
+close_window
+wait 10t
+expect_no_window
+expect_log "back menu of {bot} closed"       # the host fired InventoryCloseEvent for the client's close
+click_item "stone x3"                     # pick the stack up ...
+click 0 20 0 0                            # ... and put it into an empty main-inventory slot
+expect_slot 20 "stone x3"
+
+# --- an older copy of the recalled jar (the epoch bump made every earlier item stale) is deleted
+cmd jar list
+expect_chat "World jars (1):"
+capture_chat jarline ""
+truncate jarline 36
+mark
+cmd give {bot} "minecraft:glass[custom_name=\"StaleCopy\",custom_data={worldinajar:{jar:1b,jar_id:\"{jarline}\",jar_parts:[I;0,0,0,1,1,1],jar_parts_version:2,jar_scale:32}}]" 1
+expect_log "stale copy of jar" 8s
+expect_no_inv "StaleCopy"
+cmd clear {bot} minecraft:glass 0
+expect_chat "Found 1 matching item(s)"
+
+# --- a second jar that was never held as a bound item is not listed
+hotbar_find "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+cmd jar create
+hotbar_find "World in a Jar"
+use_on ~2 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+cmd jar back
+expect_window "Retrieve Your Jars"
+expect_window_slot 0 "Placed in"
+expect_window_slot 1 empty
+close_window
+expect_connected 1s
+
+# --- the console selftest with a player online also runs the checks that need a player
+# (the container sweep behind the deferred stale-copy removal)
+mark
+console jar selftest
+expect_log "SELFTEST OK recall_container_strip" 30s
+expect_log "SELFTEST DONE" 30s
+expect_no_log "SELFTEST FAIL"

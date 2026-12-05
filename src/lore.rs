@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use pumpkin_plugin_api::common::GameMode as ApiGameMode;
 use pumpkin_plugin_api::{Player, Server};
 use wiaj_core::ids::JarId;
+use wiaj_core::item_codec::JarClass;
 use wiaj_core::lore::{self as core_lore, Occupant};
 use wiaj_core::spectator_recovery::GameMode as CoreGameMode;
 
@@ -84,11 +85,16 @@ pub fn refresh_player(server: &Server, player: &Player) {
 
     // Main inventory (0..36) + offhand (40).
     let mut inv_updates: Vec<(u8, JarId)> = Vec::new();
-    items::for_each_inventory_item(player, |slot, stack| {
-        if let Some(jar_id) = items::jar_id(stack) {
-            inv_updates.push((slot, jar_id));
-        }
+    let mut stale: Vec<(u8, JarId)> = Vec::new();
+    items::for_each_inventory_item(player, |slot, stack| match items::classify(stack) {
+        JarClass::Fresh(jar_id) => inv_updates.push((slot, jar_id)),
+        JarClass::Stale(jar_id) => stale.push((slot, jar_id)),
+        JarClass::NotJar => {}
     });
+    // Plan 12 D: an older copy of a recalled jar is deleted on sight.
+    for (slot, jar_id) in stale {
+        items::purge_stale_slot(player, slot, jar_id);
+    }
     for (slot, jar_id) in inv_updates {
         crate::doomed::saw(jar_id);
         if !jar_exists(jar_id) {
@@ -109,8 +115,13 @@ pub fn refresh_player(server: &Server, player: &Player) {
         let Some(stack) = player.get_ender_chest_item(slot) else {
             continue;
         };
-        let Some(jar_id) = items::jar_id(&stack) else {
-            continue;
+        let jar_id = match items::classify(&stack) {
+            JarClass::Fresh(id) => id,
+            JarClass::Stale(id) => {
+                items::purge_stale_ender_slot(player, slot, id);
+                continue;
+            }
+            JarClass::NotJar => continue,
         };
         crate::doomed::saw(jar_id);
         if !jar_exists(jar_id) {
@@ -218,14 +229,20 @@ pub fn tick_lore(server: &Server, budget: &mut Budget) {
 
 fn refresh_player_for_batch(player: &Player, batch: &HashMap<JarId, Vec<String>>) {
     let mut matching_slots: Vec<(u8, JarId)> = Vec::new();
-    items::for_each_inventory_item(player, |slot, stack| {
-        if let Some(jar_id) = items::jar_id(stack) {
+    let mut stale: Vec<(u8, JarId)> = Vec::new();
+    items::for_each_inventory_item(player, |slot, stack| match items::classify(stack) {
+        JarClass::Fresh(jar_id) => {
             crate::doomed::saw(jar_id);
             if batch.contains_key(&jar_id) {
                 matching_slots.push((slot, jar_id));
             }
         }
+        JarClass::Stale(jar_id) => stale.push((slot, jar_id)),
+        JarClass::NotJar => {}
     });
+    for (slot, jar_id) in stale {
+        items::purge_stale_slot(player, slot, jar_id);
+    }
     for (slot, jar_id) in matching_slots {
         if let Some(names) = batch.get(&jar_id)
             && let Some(stack) = player.get_inventory_item(slot)
@@ -239,13 +256,17 @@ fn refresh_player_for_batch(player: &Player, batch: &HashMap<JarId, Vec<String>>
         let Some(stack) = player.get_ender_chest_item(slot) else {
             continue;
         };
-        if let Some(jar_id) = items::jar_id(&stack) {
-            crate::doomed::saw(jar_id);
-            if let Some(names) = batch.get(&jar_id)
-                && items::update_occupants(&stack, names)
-            {
-                player.set_ender_chest_item(slot, Some(stack));
+        match items::classify(&stack) {
+            JarClass::Fresh(jar_id) => {
+                crate::doomed::saw(jar_id);
+                if let Some(names) = batch.get(&jar_id)
+                    && items::update_occupants(&stack, names)
+                {
+                    player.set_ender_chest_item(slot, Some(stack));
+                }
             }
+            JarClass::Stale(jar_id) => items::purge_stale_ender_slot(player, slot, jar_id),
+            JarClass::NotJar => {}
         }
     }
 }

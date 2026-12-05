@@ -8,6 +8,13 @@
 #     own): a second bot "<BOT_NAME>2" plays it at the same time on the same server. The two
 #     scenarios synchronize through the shared chat (`console tellraw @a "TOKEN"` in one,
 #     `expect_chat TOKEN` in the other). The run fails when either bot fails.
+#     A scenario can set plugin config keys before its server starts with header lines
+#     `# config: jar.last-holder-minutes=0.05` (dotted key = TOML value; strings need their quotes).
+#     They are written to the throwaway server's plugins/data/WorldInAJar/config.toml; every other
+#     key keeps its default.
+#     `# file: <name>=<path>` header lines copy a fixture (path relative to the scenario's
+#     directory) to plugins/data/WorldInAJar/<name> before the server starts (e.g. a pre-seeded
+#     jars.json; the fixtures of plan 12 name the default bot, BOT_NAME=WiajBot).
 #   env: BOT_PORT (default 25600), BOT_NAME (default WiajBot), BOT_RUST_LOG (server log filter,
 #        default "info,pumpkin_wasm_host_common=debug" so the plugin's debug lines are visible)
 #
@@ -38,7 +45,7 @@ for a in "$@"; do
   case "$a" in
     --no-build) build=0 ;;
     -v) verbose=(-v) ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) scenarios+=("$a") ;;
   esac
 done
@@ -77,8 +84,10 @@ port_busy() { ss -Hltn "sport = :$1" 2>/dev/null | grep -q .; }
 if [ "$build" = 1 ]; then
   echo "== building plugin from the working tree (private copy: target/bot-src)"
   mkdir -p "$SRC_COPY"
+  # (files deleted in the working tree but still tracked are skipped: rsync would fail on them)
   ( cd "$ROOT" && git ls-files -co --exclude-standard -z \
       | grep -zv -e '^playtest/' -e '^run/' -e '^tools/' -e '^target/' \
+      | while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done \
       | rsync -a --delete --from0 --files-from=- ./ "$SRC_COPY/" )
   ( cd "$SRC_COPY" && CARGO_TARGET_DIR="$PLUGIN_TARGET" cargo build --release 2>&1 | tail -3 )
   echo "== building wiaj-bot"
@@ -90,11 +99,41 @@ fi
 [ -x "$ROOT/run/pumpkin" ] || { echo "run/pumpkin missing (the nightly server binary)"; exit 2; }
 
 # ---------------------------------------------------------------- server dir
+# `# config: dotted.key=value` header lines of a scenario -> the plugin's config.toml (written
+# before the server starts, so the plugin loads it; keys not named keep their defaults).
+write_scenario_config() {
+  local scn="$1" dir="$OUT/plugins/data/WorldInAJar" lines
+  lines="$(grep -E '^#[[:space:]]*config:' "$scn" | sed -E 's/^#[[:space:]]*config:[[:space:]]*//' || true)"
+  [ -n "$lines" ] || return 0
+  mkdir -p "$dir"
+  printf '%s\n' "$lines" | awk -F= '{
+      key=$1; val=substr($0, length($1)+2); n=split(key, parts, ".");
+      sec=""; for (i=1; i<n; i++) { sec = sec (i>1 ? "." : "") parts[i] }
+      print sec "\t" parts[n] "\t" val }' \
+    | sort -s -t "$(printf '\t')" -k1,1 \
+    | awk -F'\t' '$1!=cur { cur=$1; if (cur != "") print "[" cur "]" } { print $2 " = " $3 }' > "$dir/config.toml"
+  echo "   scenario config -> plugins/data/WorldInAJar/config.toml: $(tr '\n' ' ' < "$dir/config.toml")"
+}
+
+# `# file: name=path` header lines: fixture files copied into the plugin's data folder.
+write_scenario_files() {
+  local scn="$1" dir="$OUT/plugins/data/WorldInAJar" line name src
+  { grep -E '^#[[:space:]]*file:' "$scn" || true; } | sed -E 's/^#[[:space:]]*file:[[:space:]]*//' | while IFS= read -r line; do
+    name="${line%%=*}"; src="$(dirname "$scn")/${line#*=}"
+    [ -f "$src" ] || { echo "scenario fixture not found: $src"; exit 2; }
+    mkdir -p "$dir/$(dirname "$name")"
+    cp "$src" "$dir/$name"
+    echo "   scenario file -> plugins/data/WorldInAJar/$name (from ${line#*=})"
+  done
+}
+
 prepare_server() {
   rm -rf "$OUT/world" "$OUT/plugins" "$OUT/data" "$OUT/logs" "$OUT/server.log" "$OUT/console"
   mkdir -p "$OUT/plugins" "$RESULTS"
   if ! cmp -s "$ROOT/run/pumpkin" "$OUT/pumpkin" 2>/dev/null; then cp "$ROOT/run/pumpkin" "$OUT/pumpkin"; fi
   cp "$WASM" "$OUT/plugins/world_in_a_jar.wasm"
+  write_scenario_config "$1"
+  write_scenario_files "$1"
   # Section-aware rewrite of run/pumpkin.toml.
   awk -v port="$PORT" '
     /^\[/ { sec=$0 }
@@ -142,7 +181,7 @@ for scn in "${scenarios[@]}"; do
   base="$(basename "$scn" .scn)"
   echo "== scenario $base"
   if port_busy "$PORT"; then echo "FAIL port $PORT is already in use (another bot-test run?)"; total_fail=1; break; fi
-  prepare_server
+  prepare_server "$scn"
   if ! start_server; then total_fail=1; stop_server; continue; fi
   set +e
   "$BOT_BIN" --scenario "$scn" --port "$PORT" --name "$NAME" \

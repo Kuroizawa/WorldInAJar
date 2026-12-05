@@ -1,0 +1,2711 @@
+{
+ "jars": [
+  {
+   "cell": 0,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000001",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 001",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 1,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000002",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 002",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 2,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000003",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 003",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 3,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000004",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 004",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 4,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000005",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 005",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 5,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000006",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 006",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 6,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000007",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 007",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 7,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000008",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 008",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 8,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000009",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 009",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 9,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000000a",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 010",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 10,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000000b",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 011",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 11,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000000c",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 012",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 12,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000000d",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 013",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 13,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000000e",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 014",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 14,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000000f",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 015",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 15,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000010",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 016",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 16,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000011",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 017",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 17,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000012",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 018",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 18,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000013",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 019",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 19,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000014",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 020",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 20,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000015",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 021",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 21,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000016",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 022",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 22,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000017",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 023",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 23,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000018",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 024",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 24,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000019",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 025",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 25,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000001a",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 026",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 26,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000001b",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 027",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 27,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000001c",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 028",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 28,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000001d",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 029",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 29,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000001e",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 030",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 30,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000001f",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 031",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 31,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000020",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 032",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 32,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000021",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 033",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 33,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000022",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 034",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 34,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000023",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 035",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 35,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000024",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 036",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 36,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000025",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 037",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 37,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000026",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 038",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 38,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000027",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 039",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 39,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000028",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 040",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 40,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000029",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 041",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 41,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000002a",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 042",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 42,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000002b",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 043",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 43,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000002c",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 044",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 44,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000002d",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 045",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 45,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000002e",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 046",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 46,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000002f",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 047",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 47,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000030",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 048",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 48,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000031",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 049",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 49,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000032",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 050",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 50,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000033",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 051",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 51,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000034",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 052",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 52,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000035",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 053",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 53,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000036",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 054",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 54,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000037",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 055",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 55,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000038",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 056",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 56,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000039",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 057",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 57,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000003a",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 058",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 58,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000003b",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 059",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 59,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000003c",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 060",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 60,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000003d",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 061",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 61,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000003e",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 062",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 62,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000003f",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 063",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 63,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000040",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 064",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 64,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000041",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 065",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 65,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000042",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 066",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 66,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000043",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 067",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 67,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000044",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 068",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 68,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000045",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 069",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 69,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000046",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 070",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 70,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000047",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 071",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 71,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000048",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 072",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 72,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000049",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 073",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 73,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000004a",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 074",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 74,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000004b",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 075",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 75,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000004c",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 076",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 76,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000004d",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 077",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 77,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000004e",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 078",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 78,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000004f",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 079",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 79,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000050",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 080",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 80,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000051",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 081",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 81,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000052",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 082",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 82,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000053",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 083",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 83,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000054",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 084",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 84,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000055",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 085",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 85,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000056",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 086",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 86,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000057",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 087",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 87,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000058",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 088",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 88,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000059",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 089",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 89,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000005a",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 090",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 90,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000005b",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 091",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 91,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000005c",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 092",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 92,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000005d",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 093",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 93,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000005e",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 094",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 94,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-00000000005f",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 095",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 95,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000060",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 096",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 96,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000061",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 097",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 97,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000062",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 098",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 98,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000063",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 099",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  },
+  {
+   "cell": 99,
+   "door": "SOUTH",
+   "door_x": 0,
+   "door_y": 0,
+   "door_z": 0,
+   "id": "00000000-0000-4000-8000-000000000064",
+   "last_holder": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "name": "Jar 100",
+   "owner": "339bcfc3-6b46-30db-888e-c562b128e004",
+   "parts": [
+    [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   ],
+   "placed": false,
+   "scale": 16,
+   "world": "world",
+   "x": 0,
+   "y": 64,
+   "z": 0
+  }
+ ],
+ "layout": {
+  "base_y": 64,
+  "gap": 24,
+  "stride": 320
+ },
+ "next_cell": 100,
+ "version": 1
+}

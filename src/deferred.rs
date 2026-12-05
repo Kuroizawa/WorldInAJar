@@ -404,6 +404,28 @@ fn apply_entry(
                 ApplyOutcome::Drop(format!("mirror {uuid} near {pos:?} was not found (already gone)"))
             }
         }
+        Action::RemoveItemWithJarId {
+            pos,
+            jar,
+            below_epoch,
+        } => removal_outcome(crate::recall::apply_remove_item(
+            world,
+            *pos,
+            *jar,
+            *below_epoch,
+            entry.attempts,
+        )),
+        Action::RemoveItemEntity { pos: _, uuid } => {
+            removal_outcome(crate::recall::apply_remove_entity(world, uuid, entry.attempts))
+        }
+    }
+}
+
+fn removal_outcome(result: crate::recall::DeferredRemoval) -> ApplyOutcome {
+    match result {
+        crate::recall::DeferredRemoval::Done => ApplyOutcome::Applied,
+        crate::recall::DeferredRemoval::Retry => ApplyOutcome::Retry,
+        crate::recall::DeferredRemoval::GiveUp(reason) => ApplyOutcome::Drop(reason),
     }
 }
 

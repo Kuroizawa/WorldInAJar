@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::ids::JarId;
 
 const JSON_VERSION: u32 = 1;
 const MAX_NBT_DEPTH: usize = 512;
@@ -423,6 +424,27 @@ pub enum Action {
         /// Entity UUID as 32 lowercase hex digits.
         uuid: String,
     },
+    /// Plan 12 D: deletes every stack of jar `jar` whose item epoch is below `below_epoch` from
+    /// the container block at `pos` once its chunk loads (a recall found the old item in a
+    /// container whose chunk was not loaded). A fresh item of the same jar is never touched.
+    RemoveItemWithJarId {
+        /// Container block coordinates.
+        pos: [i32; 3],
+        /// The recalled jar.
+        jar: JarId,
+        /// Items of `jar` with an epoch below this are stale and removed.
+        below_epoch: u32,
+    },
+    /// Plan 12 D: removes the dropped **item entity** with UUID `uuid` (a recall found the old
+    /// jar item lying in an unloaded chunk; its UUID was recorded when the plugin saw the drop).
+    /// Only entities of the item type are removed, and the action is dropped after a few
+    /// attempts when the entity is not there any more (picked up, despawned).
+    RemoveItemEntity {
+        /// Last known world coordinates `[x, y, z]` of the item entity.
+        pos: [f64; 3],
+        /// Entity UUID as 32 lowercase hex digits.
+        uuid: String,
+    },
 }
 
 impl Action {
@@ -432,14 +454,16 @@ impl Action {
         match self {
             Self::SetBlock { pos, .. }
             | Self::SetBlockEntity { pos, .. }
-            | Self::InsertItem { pos, .. } => (pos[0] >> 4, pos[2] >> 4),
+            | Self::InsertItem { pos, .. }
+            | Self::RemoveItemWithJarId { pos, .. } => (pos[0] >> 4, pos[2] >> 4),
             Self::ClearBlocksIf { positions, .. } => match positions.first() {
                 Some(p) => (p[0] >> 4, p[2] >> 4),
                 None => (0, 0),
             },
             Self::SpawnEntity { pos, .. }
             | Self::DropItem { pos, .. }
-            | Self::RemoveEntity { pos, .. } => {
+            | Self::RemoveEntity { pos, .. }
+            | Self::RemoveItemEntity { pos, .. } => {
                 (floor_div_16(pos[0]), floor_div_16(pos[2]))
             }
         }
@@ -870,6 +894,16 @@ enum WireAction {
         pos: [f64; 3],
         uuid: String,
     },
+    RemoveItemWithJarId {
+        pos: [i32; 3],
+        jar: String,
+        #[serde(default)]
+        below_epoch: u32,
+    },
+    RemoveItemEntity {
+        pos: [f64; 3],
+        uuid: String,
+    },
 }
 
 impl WireAction {
@@ -931,6 +965,19 @@ impl WireAction {
                 pos: *pos,
                 uuid: uuid.clone(),
             },
+            Action::RemoveItemWithJarId {
+                pos,
+                jar,
+                below_epoch,
+            } => Self::RemoveItemWithJarId {
+                pos: *pos,
+                jar: jar.to_string(),
+                below_epoch: *below_epoch,
+            },
+            Action::RemoveItemEntity { pos, uuid } => Self::RemoveItemEntity {
+                pos: *pos,
+                uuid: uuid.clone(),
+            },
         }
     }
 
@@ -975,6 +1022,17 @@ impl WireAction {
                 })
             }
             Self::RemoveEntity { pos, uuid } => Ok(Action::RemoveEntity { pos, uuid }),
+            Self::RemoveItemWithJarId {
+                pos,
+                jar,
+                below_epoch,
+            } => Ok(Action::RemoveItemWithJarId {
+                pos,
+                jar: JarId::parse(&jar)
+                    .ok_or_else(|| CoreError::Parse(format!("invalid jar id '{jar}'")))?,
+                below_epoch,
+            }),
+            Self::RemoveItemEntity { pos, uuid } => Ok(Action::RemoveItemEntity { pos, uuid }),
             Self::DropItem { pos, item } => {
                 let mut components = Vec::with_capacity(item.components.len());
                 for (k, v_b64) in item.components {
@@ -1206,6 +1264,23 @@ mod tests {
                 uuid: "00112233445566778899aabbccddeeff".to_owned(),
             },
         );
+        let id_rm_item = q.push_at(
+            "overworld",
+            17,
+            Action::RemoveItemWithJarId {
+                pos: [-17, 64, 129],
+                jar: JarId::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0),
+                below_epoch: 3,
+            },
+        );
+        let id_rm_entity = q.push_at(
+            "overworld",
+            18,
+            Action::RemoveItemEntity {
+                pos: [-3.5, 64.0, 131.25],
+                uuid: "ffeeddccbbaa99887766554433221100".to_owned(),
+            },
+        );
         q.mark_stuck(
             "overworld",
             Entry {
@@ -1225,7 +1300,10 @@ mod tests {
             "container full",
         );
 
-        assert_eq!(q.len(), 7);
+        assert_eq!(q.len(), 9);
+        // The two plan-12 removals are indexed by the chunk of their position (floor division).
+        assert!(q.has_pending("overworld", -2, 8));
+        assert!(q.has_pending("overworld", -1, 8));
         assert!(q.has_pending("world_in_a_jar", -2, 2));
         assert!(q.has_pending("overworld", 6, -2));
         // RemoveEntity is indexed by the chunk of its position (floor division, negative x).
@@ -1245,7 +1323,7 @@ mod tests {
         let ids: Vec<u64> = taken.iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![id1, id2, id3]);
         assert!(!restored.has_pending("world_in_a_jar", -2, 2));
-        assert_eq!(restored.len(), 4);
+        assert_eq!(restored.len(), 6);
 
         // Push a new entry while chunk is taken, then requeue: requeued entries must come first (E4)
         let id6 = restored.push(
@@ -1267,6 +1345,8 @@ mod tests {
         assert!(restored.remove_by_id(id_drop));
         assert!(!restored.has_pending("overworld", 6, -2));
         assert!(restored.remove_by_id(id_remove));
+        assert!(restored.remove_by_id(id_rm_item));
+        assert!(restored.remove_by_id(id_rm_entity));
         assert!(restored.is_empty());
     }
 }

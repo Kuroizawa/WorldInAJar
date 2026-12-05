@@ -170,14 +170,18 @@ pub struct Config {
 /// `[jar]` configuration section.
 ///
 /// Java: `config.yml` `jar.*`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JarConfig {
     /// Interior edge length in blocks (`jar.scale`, default `32`, clamped `16..=256`).
     pub scale: i32,
     /// Maximum exterior dimension in glass blocks (`jar.max-combined-size`, default `9`, `>= 1`).
     pub max_combined_size: i32,
-    /// Continuous hold minutes for `/jar back` (`jar.last-holder-minutes`, default `5`, `>= 1`).
-    pub last_holder_minutes: i32,
+    /// Continuous hold minutes for `/jar back` (`jar.last-holder-minutes`, default `5`).
+    ///
+    /// Java: an integer clamped to `>= 1`. Port: fractional minutes are accepted (the bot tests
+    /// use `0.05` = 3 s); a non-positive value is `1` like Java's clamp, a positive one is at
+    /// least [`MIN_LAST_HOLDER_MINUTES`]. Read live at every scan, so `/jar reload` applies it.
+    pub last_holder_minutes: f64,
 }
 
 impl Default for JarConfig {
@@ -185,7 +189,7 @@ impl Default for JarConfig {
         Self {
             scale: 32,
             max_combined_size: 9,
-            last_holder_minutes: 5,
+            last_holder_minutes: 5.0,
         }
     }
 }
@@ -649,6 +653,19 @@ fn parse_entity_preview(
     }
 }
 
+/// Smallest accepted positive `jar.last-holder-minutes` (0.01 minutes = 12 ticks).
+pub const MIN_LAST_HOLDER_MINUTES: f64 = 0.01;
+
+/// Java's `max(1, minutes)` for non-positive input; positive fractions are kept (port-only).
+#[must_use]
+pub fn clamp_last_holder_minutes(raw: f64) -> f64 {
+    if !raw.is_finite() || raw <= 0.0 {
+        1.0
+    } else {
+        raw.max(MIN_LAST_HOLDER_MINUTES)
+    }
+}
+
 fn parse_jar(tbl: &Table, out: &mut JarConfig, warnings: &mut Vec<String>) {
     let def = JarConfig::default();
     for (k, v) in tbl {
@@ -661,9 +678,8 @@ fn parse_jar(tbl: &Table, out: &mut JarConfig, warnings: &mut Vec<String>) {
                     parse_i32(v, "jar.max-combined-size", def.max_combined_size, warnings).max(1);
             }
             "last-holder-minutes" => {
-                out.last_holder_minutes =
-                    parse_i32(v, "jar.last-holder-minutes", def.last_holder_minutes, warnings)
-                        .max(1);
+                let raw = parse_f64(v, "jar.last-holder-minutes", def.last_holder_minutes, warnings);
+                out.last_holder_minutes = clamp_last_holder_minutes(raw);
             }
             other => warnings.push(format!("Unknown config key 'jar.{other}'; ignoring.")),
         }
@@ -1165,6 +1181,29 @@ extra = 1
     }
 
     #[test]
+    fn last_holder_minutes_accepts_fractions() {
+        let parse = |toml: &str| Config::from_toml(toml).unwrap();
+        assert_eq!(Config::default().jar.last_holder_minutes, 5.0);
+        let (cfg, w) = parse("[jar]\nlast-holder-minutes = 0.05");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(cfg.jar.last_holder_minutes, 0.05);
+        let (cfg, w) = parse("[jar]\nlast-holder-minutes = 12");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(cfg.jar.last_holder_minutes, 12.0);
+        // Non-positive values are Java's floor of 1; tiny positive values are raised to the minimum.
+        assert_eq!(parse("[jar]\nlast-holder-minutes = 0").0.jar.last_holder_minutes, 1.0);
+        assert_eq!(parse("[jar]\nlast-holder-minutes = -0.5").0.jar.last_holder_minutes, 1.0);
+        assert_eq!(
+            parse("[jar]\nlast-holder-minutes = 0.0001").0.jar.last_holder_minutes,
+            MIN_LAST_HOLDER_MINUTES
+        );
+        // A non-number falls back to the default with a warning.
+        let (cfg, w) = parse("[jar]\nlast-holder-minutes = \"soon\"");
+        assert_eq!(cfg.jar.last_holder_minutes, 5.0);
+        assert_eq!(w.len(), 1);
+    }
+
+    #[test]
     fn clamps_are_enforced_for_all_bounded_keys() {
         let input = r#"
 [jar]
@@ -1208,7 +1247,7 @@ viewer-scan-ticks = 99
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         assert_eq!(cfg.jar.scale, 256);
         assert_eq!(cfg.jar.max_combined_size, 1);
-        assert_eq!(cfg.jar.last_holder_minutes, 1);
+        assert_eq!(cfg.jar.last_holder_minutes, 1.0);
         assert_eq!(cfg.interior.combination_blocks_per_tick, 128);
         assert_eq!(cfg.interior.combination_max_millis_per_tick, 0.25);
         assert_eq!(cfg.preview.update_ticks, 1);

@@ -8,6 +8,7 @@
     clippy::indexing_slicing
 )]
 
+mod back;
 mod carrier;
 mod combine;
 mod commands;
@@ -22,11 +23,13 @@ mod listener;
 mod lore;
 mod permissions;
 mod preview;
+mod recall;
 mod recipes;
 mod selftest;
 mod selftest_entities;
 mod selftest_mirrors;
 mod selftest_preview;
+mod selftest_back;
 mod selftest_spectator;
 mod selftest_transfer;
 mod spectator;
@@ -120,6 +123,9 @@ fn load_inner(context: &Context) -> Result<(), String> {
     });
     permissions::register_all(context)?;
     recipes::register_recipes(&server)?;
+    // The back menu's click handler goes first: it cancels every click of a player with a menu
+    // open before any other handler of the same event looks at it.
+    back::register_events(context)?;
     recipes::register_events(context)?;
     interior::register_events(context)?;
     listener::register_events(context)?;

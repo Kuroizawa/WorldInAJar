@@ -109,6 +109,8 @@ pub struct Ctx {
     pickup_cursor: usize,
     world_cursor: u32,
     death_cursor: u32,
+    /// `windows_opened` at the last `mark` (for `expect_window_opens`).
+    windows_opened_mark: u32,
     /// Labels set by `mark <label>`: `(spawn_log index, remove_log index)`.
     labels: HashMap<String, (usize, usize)>,
     pub passed: usize,
@@ -174,6 +176,7 @@ impl Ctx {
             pickup_cursor: 0,
             world_cursor: worlds,
             death_cursor: deaths,
+            windows_opened_mark: 0,
             labels: HashMap::new(),
             passed: 0,
             failed: 0,
@@ -485,6 +488,45 @@ impl Ctx {
                 bot.click(window, slot, button, mode).await?;
                 Ok(Outcome::Ok)
             }
+            "click_item" => {
+                // click_item <text> [button=0] [mode=0]: a click in the own inventory (window 0) on
+                // the first slot whose item description contains <text>.
+                let needle = a.first().ok_or("click_item <text> [button] [mode]")?.clone();
+                let button: i8 = a.get(1).map_or(Ok(0), |s| s.parse().map_err(|_| "bad button"))?;
+                let mode: i32 = a.get(2).map_or(Ok(0), |s| s.parse().map_err(|_| "bad mode"))?;
+                let slot = lock(&bot.state).inventory.iter().find(|(_, i)| i.describe().contains(&needle)).map(|(k, _)| *k);
+                let Some(slot) = slot else {
+                    return Ok(Outcome::Fail(format!("no inventory item contains \"{needle}\"")));
+                };
+                bot.click(0, slot, button, mode).await?;
+                Ok(Outcome::Pass(format!("clicked window slot {slot}")))
+            }
+            "close_window" => {
+                // close_window: Esc on the open container window (sends Close Container).
+                bot.close_window().await?;
+                Ok(Outcome::Ok)
+            }
+            "truncate" => {
+                // truncate <var> <len>: keeps the first <len> characters of {var} (a UUID: 36).
+                let var = a.first().ok_or("truncate <var> <len>")?.clone();
+                let len: usize = a.get(1).ok_or("truncate <var> <len>")?.parse().map_err(|_| "bad length")?;
+                let cur = self.vars.get(&var).cloned().ok_or_else(|| format!("no variable {var}"))?;
+                let cut: String = cur.chars().take(len).collect();
+                self.vars.insert(var.clone(), cut.clone());
+                Ok(Outcome::Pass(format!("{{{var}}} = \"{cut}\"")))
+            }
+            "click_window" => {
+                // click_window <slot> [button=0] [mode=0]: a click in the open container window.
+                let slot: i16 = a.first().ok_or("click_window <slot> [button] [mode]")?.parse().map_err(|_| "bad slot")?;
+                let button: i8 = a.get(1).map_or(Ok(0), |s| s.parse().map_err(|_| "bad button"))?;
+                let mode: i32 = a.get(2).map_or(Ok(0), |s| s.parse().map_err(|_| "bad mode"))?;
+                let id = lock(&bot.state).window.as_ref().map(|w| w.id);
+                let Some(id) = id else {
+                    return Ok(Outcome::Fail("no container window is open".into()));
+                };
+                bot.click(id, slot, button, mode).await?;
+                Ok(Outcome::Ok)
+            }
             "disconnect" => {
                 bot.disconnect().await;
                 Ok(Outcome::Ok)
@@ -524,6 +566,7 @@ impl Ctx {
                 self.pickup_cursor = s.pickups.len();
                 self.world_cursor = s.world_changes;
                 self.death_cursor = s.deaths;
+                self.windows_opened_mark = s.windows_opened;
                 drop(s);
                 self.log_cursor = self.server_log.as_deref().and_then(|p| std::fs::read(p).ok()).map_or(0, |b| b.len());
                 Ok(Outcome::Ok)
@@ -650,6 +693,82 @@ impl Ctx {
                 Ok(match found {
                     Some(d) => Outcome::Pass(d),
                     None => Outcome::Fail(format!("slot {slot} is {cur}")),
+                })
+            }
+            "expect_window" => {
+                // expect_window <title text> [timeout]: a container window whose title contains the
+                // text is open and its content arrived.
+                let needle = a.first().ok_or("expect_window <title text> [timeout]")?.clone();
+                let t = Self::timeout_arg(&a, 1, 5.0)?;
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        s.window
+                            .as_ref()
+                            .filter(|w| w.content_seen && w.title.contains(&needle))
+                            .map(|w| format!("window {} type {} \"{}\"", w.id, w.kind, w.title))
+                    })
+                    .await;
+                let cur = lock(&self.bot.state)
+                    .window
+                    .as_ref()
+                    .map_or("no window".to_string(), |w| format!("window {} \"{}\" content={}", w.id, w.title, w.content_seen));
+                Ok(match found {
+                    Some(d) => Outcome::Pass(d),
+                    None => Outcome::Fail(format!("expected a window titled \"{needle}\", have: {cur}")),
+                })
+            }
+            "expect_window_slot" => {
+                // expect_window_slot <slot> <text|empty> [timeout]
+                let slot: i16 = a.first().ok_or("expect_window_slot <slot> <text|empty> [timeout]")?.parse().map_err(|_| "bad slot")?;
+                let needle = a.get(1).ok_or("expect_window_slot <slot> <text|empty> [timeout]")?.clone();
+                let t = Self::timeout_arg(&a, 2, 3.0)?;
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        let w = s.window.as_ref()?;
+                        match (needle.as_str(), w.slots.get(&slot)) {
+                            ("empty", None) => Some("empty".to_string()),
+                            (n, Some(i)) if n != "empty" && i.describe().contains(n) => Some(i.describe()),
+                            _ => None,
+                        }
+                    })
+                    .await;
+                let cur = lock(&self.bot.state)
+                    .window
+                    .as_ref()
+                    .map_or("no window".into(), |w| w.slots.get(&slot).map_or("empty".into(), |i| i.describe()));
+                Ok(match found {
+                    Some(d) => Outcome::Pass(d),
+                    None => Outcome::Fail(format!("window slot {slot} is {cur}")),
+                })
+            }
+            "expect_no_window" => {
+                // expect_no_window [timeout]: no container window is open (a close was received).
+                let t = Self::timeout_arg(&a, 0, 3.0)?;
+                let found = self.poll(t, |c| lock(&c.bot.state).window.is_none().then(|| "no window".to_string())).await;
+                let cur = lock(&self.bot.state).window.as_ref().map_or("none".into(), |w| format!("\"{}\"", w.title));
+                Ok(match found {
+                    Some(d) => Outcome::Pass(d),
+                    None => Outcome::Fail(format!("a window is still open: {cur}")),
+                })
+            }
+            "expect_window_opens" => {
+                // expect_window_opens <n> [timeout]: the number of Open Screen packets since the
+                // start (or the last `mark`) is at least n.
+                let n: u32 = a.first().ok_or("expect_window_opens <n> [timeout]")?.parse().map_err(|_| "bad count")?;
+                let t = Self::timeout_arg(&a, 1, 3.0)?;
+                let base = self.windows_opened_mark;
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        (s.windows_opened.saturating_sub(base) >= n).then(|| format!("{} screens opened", s.windows_opened.saturating_sub(base)))
+                    })
+                    .await;
+                let cur = lock(&self.bot.state).windows_opened.saturating_sub(base);
+                Ok(match found {
+                    Some(d) => Outcome::Pass(d),
+                    None => Outcome::Fail(format!("{cur} screens opened since the mark, wanted {n}")),
                 })
             }
             "expect_held" | "expect_held_empty" => {

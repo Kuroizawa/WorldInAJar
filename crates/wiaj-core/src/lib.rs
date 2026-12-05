@@ -22,6 +22,7 @@
 )]
 
 pub mod assembly;
+pub mod back_menu;
 pub mod boundary;
 pub mod carrier_index;
 pub mod config;
@@ -31,6 +32,7 @@ pub mod doomed;
 pub mod doorway;
 pub mod error;
 pub mod face;
+pub mod holder;
 pub mod ids;
 pub mod interaction;
 pub mod interior_geo;

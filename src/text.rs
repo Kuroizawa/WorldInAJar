@@ -114,6 +114,31 @@ pub mod msg {
     pub const NO_SPECTATE_PERMISSION: &str = "§cYou do not have permission to spectate jars.";
     pub const SPECTATE_NOT_READY: &str = "§cThat miniature world is not ready to spectate.";
 
+    // Plan 12: `/jar back` (spec02 §5.8 verbatim) and the strings the port adds (pagination, the
+    // stale-item refusal).
+    pub const BACK_TITLE: &str = "Retrieve Your Jars";
+    pub const BACK_NONE: &str = "§cNo jars remember you as their last holder.";
+    pub const BACK_JAR_GONE: &str = "§cThat jar no longer exists.";
+    pub const BACK_NOT_HOLDER: &str = "§cThat jar no longer remembers you as its last holder.";
+    pub const BACK_RETRIEVED_PREFIX: &str = "§aRetrieved ";
+    pub const BACK_RETRIEVED_SUFFIX: &str = " into your inventory.";
+    pub const BACK_RETRIEVED_UNNAMED: &str = "§aRetrieved a world jar into your inventory.";
+    pub const BACK_LORE_FOOTPRINT_PREFIX: &str = "Footprint: ";
+    pub const BACK_LORE_PLACED_PREFIX: &str = "Placed in ";
+    pub const BACK_LORE_PLACED_INFIX: &str = " at ";
+    pub const BACK_LORE_LOOSE: &str = "Loose as an item";
+    pub const BACK_LORE_CLICK: &str = "Click to retrieve into your inventory";
+    /// New in the port: the pagination row (Java has none).
+    pub const BACK_PREV_PAGE: &str = "§aPrevious page";
+    pub const BACK_NEXT_PAGE: &str = "§aNext page";
+    pub const BACK_PAGE_PREFIX: &str = "§7Page ";
+    pub const BACK_PAGE_INFIX: &str = " of ";
+    /// New in the port: shown in the refreshed menu when the last remembered jar was just
+    /// recalled (there is no way to close the menu from the plugin).
+    pub const BACK_MENU_EMPTY: &str = "§7No more jars remember you. Close this menu.";
+    /// New in the port (plan 12 D): a jar item made before the jar was recalled.
+    pub const JAR_RECALLED_STALE: &str = "§cThis jar was recalled by its owner.";
+
     /// Every constant message in this module, verified by `/jar selftest`.
     pub const ALL_CONSTANTS: &[&str] = &[
         PLAYERS_ONLY,
@@ -193,6 +218,24 @@ pub mod msg {
         SPECTATOR_RETURNED_TO_BODY,
         NO_SPECTATE_PERMISSION,
         SPECTATE_NOT_READY,
+        BACK_TITLE,
+        BACK_NONE,
+        BACK_JAR_GONE,
+        BACK_NOT_HOLDER,
+        BACK_RETRIEVED_PREFIX,
+        BACK_RETRIEVED_SUFFIX,
+        BACK_RETRIEVED_UNNAMED,
+        BACK_LORE_FOOTPRINT_PREFIX,
+        BACK_LORE_PLACED_PREFIX,
+        BACK_LORE_PLACED_INFIX,
+        BACK_LORE_LOOSE,
+        BACK_LORE_CLICK,
+        BACK_PREV_PAGE,
+        BACK_NEXT_PAGE,
+        BACK_PAGE_PREFIX,
+        BACK_PAGE_INFIX,
+        BACK_MENU_EMPTY,
+        JAR_RECALLED_STALE,
     ];
 
     /// Formats `§cThere is not enough empty space for this <W>x<H>x<D> jar assembly.`.
@@ -256,6 +299,34 @@ pub mod msg {
         format!(
             "{ADMIN_INFO_SIZE_PREFIX}{w}x{h}x{d}{ADMIN_INFO_SCALE_INFIX}{scale}{ADMIN_INFO_CELL_INFIX}{cell}"
         )
+    }
+
+    /// Formats `§aRetrieved <name> into your inventory.` (`§aRetrieved a world jar into your
+    /// inventory.` for an unnamed jar), spec02 §5.7.
+    #[must_use]
+    pub fn back_retrieved(name: Option<&str>) -> String {
+        match name {
+            Some(n) => format!("{BACK_RETRIEVED_PREFIX}{n}{BACK_RETRIEVED_SUFFIX}"),
+            None => BACK_RETRIEVED_UNNAMED.to_owned(),
+        }
+    }
+
+    /// Formats the menu lore line `Footprint: <w>x<h>x<d>`.
+    #[must_use]
+    pub fn back_footprint(w: i32, h: i32, d: i32) -> String {
+        format!("{BACK_LORE_FOOTPRINT_PREFIX}{w}x{h}x{d}")
+    }
+
+    /// Formats the menu lore line `Placed in <world> at <x>, <y>, <z>`.
+    #[must_use]
+    pub fn back_placed(world: &str, x: i32, y: i32, z: i32) -> String {
+        format!("{BACK_LORE_PLACED_PREFIX}{world}{BACK_LORE_PLACED_INFIX}{x}, {y}, {z}")
+    }
+
+    /// Formats the page indicator `§7Page <n> of <total>` (1-based).
+    #[must_use]
+    pub fn back_page(page: usize, pages: usize) -> String {
+        format!("{BACK_PAGE_PREFIX}{}{BACK_PAGE_INFIX}{pages}", page.saturating_add(1))
     }
 
     /// Formats `§7Occupants: §e<names or none>`.

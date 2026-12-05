@@ -10,6 +10,7 @@
 //! -> `preview` / `mirrors` (Plan 09 / 10; each only ever locked on its own: closures never lock another state)
 //! -> `transfer` / `entity_transfer` / `carrier` / `isolation` (Plan 07/08; each is only ever locked on its own)
 //! -> `spectators` (Plan 11; only ever locked on its own)
+//! -> `back` (Plan 12; only ever locked on its own)
 //!
 //! `config` is independent and must only be locked long enough to clone or swap the `Arc<Config>`.
 //! Prefer taking only one lock at a time.
@@ -33,6 +34,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use pumpkin_plugin_api::{ItemStack, uuid};
 use wiaj_core::config::Config;
 use wiaj_core::deferred::Queue as DeferredQueue;
+use wiaj_core::holder::HolderTracker;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::pending_ops::PendingOps;
 use wiaj_core::preview::Layer;
@@ -382,6 +384,8 @@ pub struct CarrierState {
     pub visits: HashMap<PlayerId, u32>,
     /// Last tick the round-robin scan ran.
     pub last_scan_tick: u64,
+    /// Last-holder state machine (plan 12 A), fed by the same scan; memory-only like Java's.
+    pub holders: HolderTracker,
 }
 
 /// How long a player has been in the interior world outside every jar (Plan 07 E).
@@ -484,6 +488,31 @@ pub struct SpectatorState {
     pub steady_max: u64,
 }
 
+/// One open `/jar back` menu (plan 12 C). Click events carry no GUI identity, so the menu a player
+/// has open is remembered here: set when the menu is opened, cleared on close / quit / when a click
+/// shows the player is no longer in it.
+#[derive(Clone, Debug)]
+pub struct BackMenu {
+    /// Zero-based page shown.
+    pub page: usize,
+    /// The jars of the page in slot order (`slots[i]` is the jar in window slot `i`).
+    pub jars: Vec<JarId>,
+    /// Number of jars of the whole list when the page was built (decides the arrows).
+    pub total: usize,
+    /// Tick the menu was opened.
+    pub opened_tick: u64,
+    /// A click was accepted and its job is queued: further clicks are swallowed until the job
+    /// replaces the menu (one recall per click, however fast the player clicks).
+    pub busy: bool,
+}
+
+/// State of the `/jar back` service (plan 12 C): the menu every player currently has open.
+#[derive(Debug, Default)]
+pub struct BackState {
+    /// Open menus by player.
+    pub open: HashMap<PlayerId, BackMenu>,
+}
+
 struct State {
     data_folder: String,
     config: Mutex<Arc<Config>>,
@@ -508,6 +537,7 @@ struct State {
     preview: Mutex<PreviewState>,
     mirrors: Mutex<MirrorState>,
     spectators: Mutex<SpectatorState>,
+    back: Mutex<BackState>,
     current_tick: AtomicU64,
 }
 
@@ -539,6 +569,7 @@ pub fn init(data_folder: String) -> Result<(), String> {
         preview: Mutex::new(PreviewState::default()),
         mirrors: Mutex::new(MirrorState::default()),
         spectators: Mutex::new(SpectatorState::default()),
+        back: Mutex::new(BackState::default()),
         current_tick: AtomicU64::new(0),
     };
     STATE
@@ -772,6 +803,15 @@ pub fn with_mirrors<R>(f: impl FnOnce(&mut MirrorState) -> R) -> Option<R> {
 pub fn with_spectators<R>(f: impl FnOnce(&mut SpectatorState) -> R) -> Option<R> {
     let s = STATE.get()?;
     let mut guard = s.spectators.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`BackState`] (Plan 12).
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function or lock another state.
+pub fn with_back<R>(f: impl FnOnce(&mut BackState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.back.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(&mut guard))
 }
 

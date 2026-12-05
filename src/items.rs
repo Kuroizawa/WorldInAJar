@@ -6,7 +6,7 @@ use pumpkin_plugin_api::{ItemStack, PersistentDataHolder};
 use tracing::debug;
 use wiaj_core::assembly::JarAssembly;
 use wiaj_core::ids::JarId;
-use wiaj_core::item_codec;
+use wiaj_core::item_codec::{self, JarClass};
 use wiaj_core::lore;
 
 use crate::{state, text};
@@ -33,6 +33,24 @@ pub fn make_jar(
     scale: i32,
     occupants: &[String],
     name: Option<&str>,
+) -> ItemStack {
+    // Plan 12 D: the item carries the record's current epoch.
+    let epoch = id
+        .and_then(|jar| state::with_repo(|r| r.epoch(jar)).flatten())
+        .unwrap_or(0);
+    make_jar_with_epoch(id, assembly, scale, occupants, name, epoch)
+}
+
+/// [`make_jar`] with an explicit item epoch (written only when above `0`, so items of jars that
+/// were never recalled are byte-identical to the ones made before plan 12).
+#[must_use]
+pub fn make_jar_with_epoch(
+    id: Option<JarId>,
+    assembly: &JarAssembly,
+    scale: i32,
+    occupants: &[String],
+    name: Option<&str>,
+    epoch: u32,
 ) -> ItemStack {
     let normalized = assembly
         .normalized()
@@ -72,6 +90,11 @@ pub fn make_jar(
     );
     if let Some(jar_id) = id {
         stack.set_string(ns, local_key(item_codec::KEY_ID), &jar_id.to_string());
+        if epoch > 0
+            && let Ok(raw) = i32::try_from(epoch)
+        {
+            stack.set_int(ns, local_key(item_codec::KEY_EPOCH), raw);
+        }
     }
 
     stack
@@ -117,14 +140,62 @@ pub fn is_portal_side(stack: &ItemStack) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns the bound [`JarId`] of a jar item, or `None` if unbound, invalid, or not a jar.
-#[must_use]
-pub fn jar_id(stack: &ItemStack) -> Option<JarId> {
+/// The jar id stored on a jar item, whatever its epoch (`None` if unbound, invalid, or not a jar).
+pub fn stored_jar_id(stack: &ItemStack) -> Option<JarId> {
     if !is_jar(stack) {
         return None;
     }
     let raw = stack.get_string(item_codec::NAMESPACE, local_key(item_codec::KEY_ID))?;
     JarId::parse(&raw)
+}
+
+/// The epoch stored on a jar item (`0` when absent).
+#[must_use]
+pub fn item_epoch(stack: &ItemStack) -> u32 {
+    item_codec::item_epoch_from_int(stack.get_int(item_codec::NAMESPACE, local_key(item_codec::KEY_EPOCH)))
+}
+
+/// **The** place that recognizes a jar item (plan 12 D): [`JarClass::Fresh`] for a valid item of
+/// a bound jar, [`JarClass::Stale`] for an older copy of a jar that was recalled since (it must
+/// never act as the jar), [`JarClass::NotJar`] for everything else (also blank jars: they have no
+/// id; use [`is_jar`] for those).
+///
+/// Cost: the structural check and the id read (2 host calls, as before) plus one more read of the
+/// epoch **only** for a jar whose record was recalled at least once.
+#[must_use]
+pub fn classify(stack: &ItemStack) -> JarClass {
+    classify_with(stack, |id| state::with_repo(|r| r.epoch(id)).flatten())
+}
+
+/// [`classify`] with an explicit record-epoch lookup (`None` = unknown jar), for tests.
+#[must_use]
+pub fn classify_with(stack: &ItemStack, record_epoch: impl FnOnce(JarId) -> Option<u32>) -> JarClass {
+    let Some(id) = stored_jar_id(stack) else {
+        return JarClass::NotJar;
+    };
+    match record_epoch(id) {
+        // Never recalled (or unknown): nothing can be stale, skip the extra read.
+        None | Some(0) => JarClass::Fresh(id),
+        Some(record) => item_codec::classify_epoch(id, item_epoch(stack), Some(record)),
+    }
+}
+
+/// Why an item of class `class` may not be placed (plan 12 D): an older copy of a recalled jar is
+/// refused with `§cThis jar was recalled by its owner.` (and deleted by the caller).
+#[must_use]
+pub fn placement_refusal(class: JarClass) -> Option<&'static str> {
+    match class {
+        JarClass::Stale(_) => Some(text::msg::JAR_RECALLED_STALE),
+        JarClass::Fresh(_) | JarClass::NotJar => None,
+    }
+}
+
+/// Returns the bound [`JarId`] of a **valid** jar item, or `None` if unbound, invalid, stale or
+/// not a jar. A stale copy is invisible to every caller (it can never be placed, tracked,
+/// inserted or counted as seen); callers that own the slot additionally [`purge_stale`] it.
+#[must_use]
+pub fn jar_id(stack: &ItemStack) -> Option<JarId> {
+    classify(stack).fresh_id()
 }
 
 /// Returns the clamped scale (`16..=256`) stored on a jar item, falling back to config `jar.scale`.
@@ -297,4 +368,17 @@ pub fn for_each_inventory_item(player: &Player, mut f: impl FnMut(u8, &ItemStack
             f(slot, &stack);
         }
     }
+}
+
+/// Replaces the stale jar copy in player inventory `slot` with nothing (plan 12 D: a stale copy is
+/// deleted on sight). Logs once per copy. `slot` is a player inventory slot (`0..41`).
+pub fn purge_stale_slot(player: &Player, slot: u8, jar: JarId) {
+    player.set_inventory_item(slot, None);
+    debug!("stale copy of jar {jar} removed from {} (slot {slot})", player.get_name());
+}
+
+/// Same for an ender chest slot.
+pub fn purge_stale_ender_slot(player: &Player, slot: u8, jar: JarId) {
+    player.set_ender_chest_item(slot, None);
+    debug!("stale copy of jar {jar} removed from the ender chest of {} (slot {slot})", player.get_name());
 }

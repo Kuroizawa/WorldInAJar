@@ -739,7 +739,8 @@ pub fn force_save_deferred() {
     }
 }
 
-fn force_save_repo() {
+/// Forces an immediate save of `jars.json` if dirty (used by recall: the epoch bump must be durable).
+pub fn force_save_repo() {
     let serialized = state::with_repo(|repo| {
         if repo.is_poisoned() {
             return None;

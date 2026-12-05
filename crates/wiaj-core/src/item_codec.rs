@@ -4,6 +4,7 @@
 
 use crate::assembly::{JarAssembly, JarPart};
 use crate::error::CoreError;
+use crate::ids::JarId;
 
 /// Plugin key namespace (`"worldinajar"`).
 ///
@@ -44,6 +45,12 @@ pub const KEY_PARTS: &str = "worldinajar:jar_parts";
 ///
 /// Java: `JarItems.partsVersionKey`.
 pub const KEY_PARTS_VERSION: &str = "worldinajar:jar_parts_version";
+
+/// Persistent-data key holding the item epoch (INTEGER, written only when `> 0`; absent = `0`).
+///
+/// Port-only (plan 12 D): a recall raises the record's epoch, which makes every jar item made
+/// before it a stale copy.
+pub const KEY_EPOCH: &str = "worldinajar:jar_epoch";
 
 /// Persistent-data key marking a portal-side item (BYTE `1`).
 ///
@@ -206,6 +213,47 @@ pub fn decode_parts(encoded: &[i32]) -> Result<JarAssembly, CoreError> {
     JarAssembly::new(parts)?.normalized()
 }
 
+/// What a stack is, as far as jar items go (plan 12 D). Every place that recognizes a jar item
+/// goes through the plugin's `items::classify`, which builds this value from the item's custom
+/// data and the repository's epoch for the jar.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum JarClass {
+    /// Not a bound jar item (no jar data, or a blank jar without an id).
+    NotJar,
+    /// A valid jar item of the given jar.
+    Fresh(JarId),
+    /// A copy of the jar's item made before the jar was recalled: it must never act as the jar.
+    Stale(JarId),
+}
+
+impl JarClass {
+    /// The jar id of a valid item (`None` for [`JarClass::NotJar`] and [`JarClass::Stale`]).
+    #[must_use]
+    pub const fn fresh_id(self) -> Option<JarId> {
+        match self {
+            Self::Fresh(id) => Some(id),
+            Self::NotJar | Self::Stale(_) => None,
+        }
+    }
+}
+
+/// Classifies a bound jar item: `item_epoch` is the epoch stored on the item (`0` when absent),
+/// `record_epoch` the epoch of the jar's record (`None` when the repository does not know the
+/// jar, which is left to the caller exactly as before plan 12: the item counts as fresh).
+#[must_use]
+pub const fn classify_epoch(id: JarId, item_epoch: u32, record_epoch: Option<u32>) -> JarClass {
+    match record_epoch {
+        Some(record) if item_epoch < record => JarClass::Stale(id),
+        _ => JarClass::Fresh(id),
+    }
+}
+
+/// Reads an item epoch stored as a (possibly negative) integer: anything below zero is `0`.
+#[must_use]
+pub fn item_epoch_from_int(raw: Option<i32>) -> u32 {
+    raw.and_then(|v| u32::try_from(v).ok()).unwrap_or(0)
+}
+
 /// Clamps an item scale to `16..=256`.
 ///
 /// Java: `JarItems.scale` / `JarItems.create`.
@@ -276,6 +324,34 @@ mod tests {
         assert_eq!(clamp_item_scale(32), 32);
         assert_eq!(clamp_item_scale(256), 256);
         assert_eq!(clamp_item_scale(500), 256);
+    }
+
+    #[test]
+    fn epoch_classification() {
+        let id = JarId::from_u128(7);
+        // Unknown record: counts as fresh (call sites decide what an unknown jar means).
+        assert_eq!(classify_epoch(id, 0, None), JarClass::Fresh(id));
+        assert_eq!(classify_epoch(id, 5, None), JarClass::Fresh(id));
+        // Record at epoch 0: every item is fresh.
+        assert_eq!(classify_epoch(id, 0, Some(0)), JarClass::Fresh(id));
+        // After one recall the old (epoch 0) items are stale, the new ones are fresh.
+        assert_eq!(classify_epoch(id, 0, Some(1)), JarClass::Stale(id));
+        assert_eq!(classify_epoch(id, 1, Some(1)), JarClass::Fresh(id));
+        // An item newer than the record (record restored from an older backup) is not stale.
+        assert_eq!(classify_epoch(id, 3, Some(1)), JarClass::Fresh(id));
+        assert_eq!(classify_epoch(id, 1, Some(3)), JarClass::Stale(id));
+        assert_eq!(JarClass::Fresh(id).fresh_id(), Some(id));
+        assert_eq!(JarClass::Stale(id).fresh_id(), None);
+        assert_eq!(JarClass::NotJar.fresh_id(), None);
+    }
+
+    #[test]
+    fn item_epoch_defaults_and_clamps() {
+        assert_eq!(item_epoch_from_int(None), 0);
+        assert_eq!(item_epoch_from_int(Some(-4)), 0);
+        assert_eq!(item_epoch_from_int(Some(0)), 0);
+        assert_eq!(item_epoch_from_int(Some(12)), 12);
+        assert_eq!(KEY_EPOCH, "worldinajar:jar_epoch");
     }
 
     #[test]

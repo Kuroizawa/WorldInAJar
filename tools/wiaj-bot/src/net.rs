@@ -23,7 +23,7 @@ use pumpkin_protocol::java::client::login::{CLoginSuccess, CSetCompression};
 use pumpkin_protocol::java::client::play::{
     CBlockUpdate, CSetEntityMetadata, CChunkBatchEnd, CCombatDeath, CKeepAlive, CLogin, CMultiBlockUpdate,
     CPlayDisconnect, CPlayPing, CPlayerPosition, CRemoveEntities, CRespawn, CSetContainerContent,
-    CSetContainerSlot, CSetHealth, CSetPlayerInventory, CSetSelectedSlot, CSpawnEntity,
+    CSetContainerSlot, CCloseContainer, COpenScreen, CSetHealth, CSetPlayerInventory, CSetSelectedSlot, CSpawnEntity,
     CStartConfiguration, CSystemChatMessage, CTakeItemEntity, CActionBar, CTitleText,
     CEntityPositionSync, CGameEvent, CSetCamera, CUpdateAttributes, CUpdateEntityPos, CUpdateEntityPosRot,
 };
@@ -35,7 +35,7 @@ use pumpkin_protocol::java::server::config::{
 use pumpkin_protocol::java::server::handshake::SHandShake;
 use pumpkin_protocol::java::server::login::{SLoginAcknowledged, SLoginStart};
 use pumpkin_protocol::java::server::play::{
-    SChatCommand, SChunkBatch, SClickSlot, SClientCommand, SConfirmTeleport, SKeepAlive,
+    SChatCommand, SChunkBatch, SClickSlot, SCloseContainer, SClientCommand, SConfirmTeleport, SKeepAlive,
     SPlayPong, SPlayerAction, SPlayerInput, SPlayerLoaded, SPlayerPositionRotation,
     SPlayerRotation, SSetHeldItem, SUseItem, SUseItemOn, SlotActionType, Status,
 };
@@ -150,6 +150,22 @@ pub struct Pickup {
     pub amount: i32,
 }
 
+/// A container window the server opened for the bot (anything but the player's own inventory):
+/// Open Screen, then Set Container Content / Set Slot for its window id (plan 12).
+#[derive(Clone, Debug, Default)]
+pub struct Window {
+    /// Window (sync) id of the Open Screen packet.
+    pub id: i32,
+    /// Protocol window type id (`2` = generic 9x3, `5` = generic 9x6).
+    pub kind: i32,
+    /// Plain text of the title.
+    pub title: String,
+    /// Slots of the whole window (container part first, then the player's inventory).
+    pub slots: BTreeMap<i16, ItemInfo>,
+    /// Whether a content packet for this window arrived.
+    pub content_seen: bool,
+}
+
 #[derive(Default)]
 pub struct State {
     pub entity_id: i32,
@@ -177,6 +193,14 @@ pub struct State {
     /// Player inventory in window-0 slot numbering (36..=44 hotbar, 45 off hand).
     pub inventory: BTreeMap<i16, ItemInfo>,
     pub inv_state_id: i32,
+    /// The open container window (`None` = only the own inventory is open).
+    pub window: Option<Window>,
+    /// State id of the last content / slot packet of the open window (the click revision).
+    pub window_state_id: i32,
+    /// Open Screen packets received.
+    pub windows_opened: u32,
+    /// Close Container packets received.
+    pub windows_closed: u32,
     pub messages: Vec<Message>,
     pub item_entities: Vec<ItemEntity>,
     pub pickups: Vec<Pickup>,
@@ -580,7 +604,15 @@ impl Bot {
     /// Clicks a slot of a container window (window 0 = own inventory). The changed-slot list
     /// is left empty: the server is authoritative and re-syncs the client afterwards.
     pub async fn click(&self, window: i32, slot: i16, button: i8, mode: i32) -> Result<(), String> {
-        let revision = lock(&self.state).inv_state_id;
+        let revision = {
+            let st = lock(&self.state);
+            // A click in the open container window carries that window's state id.
+            if window != 0 && st.window.as_ref().is_some_and(|w| w.id == window) {
+                st.window_state_id
+            } else {
+                st.inv_state_id
+            }
+        };
         let mode = match mode {
             1 => SlotActionType::QuickMove,
             2 => SlotActionType::Swap,
@@ -602,6 +634,16 @@ impl Bot {
             carried_item: OptionalItemStackHash(None),
         })
         .await
+    }
+
+    /// Closes the open container window like the client does on Esc: sends Close Container with
+    /// the window id and forgets the window (plan 12). Fails when no window is open.
+    pub async fn close_window(&self) -> Result<(), String> {
+        let id = lock(&self.state).window.as_ref().map(|w| w.id).ok_or("no container window is open")?;
+        self.transcript.log(&format!(">> close window {id}"));
+        send(&self.writer, &SCloseContainer { window_id: VarInt(id) }).await?;
+        lock(&self.state).window = None;
+        Ok(())
     }
 
     /// Closes the connection (like quitting the game).
@@ -740,6 +782,8 @@ async fn reader_loop(
     let id_health = id_of::<CSetHealth>();
     let id_container_content = id_of::<CSetContainerContent>();
     let id_container_slot = id_of::<CSetContainerSlot>();
+    let id_open_screen = id_of::<COpenScreen>();
+    let id_close_container = id_of::<CCloseContainer>();
     let id_player_inventory = id_of::<CSetPlayerInventory>();
     let id_selected_slot = id_of::<CSetSelectedSlot>();
     let id_spawn_entity = id_of::<CSpawnEntity>();
@@ -918,7 +962,49 @@ async fn reader_loop(
                         st.inventory.iter().map(|(k, i)| format!("{k}:{}", i.describe())).collect();
                     tr.log(&format!("<< inventory content: [{}]", desc.join(", ")));
                 } else {
-                    tr.log(&format!("<< container {} content ({} slots)", c.window_id.0, c.slot_data.len()));
+                    let mut st = lock(&state);
+                    let mut kept = false;
+                    if let Some(w) = st.window.as_mut().filter(|w| w.id == c.window_id.0) {
+                        w.slots.clear();
+                        for (i, item) in c.slot_data.iter().enumerate() {
+                            if let Some(info) = ItemInfo::from_stack(&item.0) {
+                                w.slots.insert(i as i16, info);
+                            }
+                        }
+                        w.content_seen = true;
+                        kept = true;
+                    }
+                    if kept {
+                        st.window_state_id = c.state_id.0;
+                    }
+                    let desc: Vec<String> = st
+                        .window
+                        .as_ref()
+                        .filter(|w| w.id == c.window_id.0)
+                        .map(|w| w.slots.iter().take(54).map(|(k, i)| format!("{k}:{}", i.describe())).collect())
+                        .unwrap_or_default();
+                    tr.log(&format!(
+                        "<< container {} content ({} slots) [{}]",
+                        c.window_id.0,
+                        c.slot_data.len(),
+                        desc.join(", ")
+                    ));
+                }
+            } else if id == id_open_screen {
+                let sync_id = s.get_var_int().map_err(|e| e.to_string())?.0;
+                let kind = s.get_var_int().map_err(|e| e.to_string())?.0;
+                let title = s.get_component(v).map(|c| c.get_text()).map_err(|e| e.to_string())?;
+                tr.log(&format!("<< open screen id={sync_id} type={kind} title=\"{title}\""));
+                let mut st = lock(&state);
+                st.windows_opened += 1;
+                st.window = Some(Window { id: sync_id, kind, title, ..Window::default() });
+            } else if id == id_close_container {
+                let c = CCloseContainer::read(&mut s, v).map_err(|e| e.to_string())?;
+                tr.log(&format!("<< close container {}", c.sync_id.0));
+                let mut st = lock(&state);
+                st.windows_closed += 1;
+                if st.window.as_ref().is_some_and(|w| w.id == c.sync_id.0) {
+                    st.window = None;
                 }
             } else if id == id_container_slot {
                 let c = CSetContainerSlot::read(&mut s, v).map_err(|e| e.to_string())?;
@@ -936,6 +1022,19 @@ async fn reader_loop(
                         Some(i) => st.inventory.insert(c.slot, i),
                         None => st.inventory.remove(&c.slot),
                     };
+                } else {
+                    let mut st = lock(&state);
+                    let mut kept = false;
+                    if let Some(w) = st.window.as_mut().filter(|w| w.id == i32::from(c.window_id)) {
+                        match info {
+                            Some(i) => w.slots.insert(c.slot, i),
+                            None => w.slots.remove(&c.slot),
+                        };
+                        kept = true;
+                    }
+                    if kept {
+                        st.window_state_id = c.state_id.0;
+                    }
                 }
             } else if id == id_player_inventory {
                 let idx = s.get_var_int().map_err(|e| e.to_string())?.0;

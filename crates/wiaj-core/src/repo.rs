@@ -530,7 +530,8 @@ impl JarRepository {
             meta_source.name().map(str::to_owned),
             meta_source.last_holder(),
             meta_source.respawn(),
-        )?;
+        )?
+        .with_epoch(meta_source.epoch());
         self.store_internal(record.clone());
         self.dirty = true;
         Ok(record)
@@ -539,7 +540,14 @@ impl JarRepository {
     /// Inserts or replaces a jar record by id. Does not mark dirty if identical to the stored record.
     ///
     /// Java: `JarRepository.put`.
+    ///
+    /// The item epoch never goes down: a record built from a copy read before a recall keeps the
+    /// stored (higher) epoch, so a recalled jar's old items cannot become valid again (plan 12 D).
     pub fn put(&mut self, record: JarRecord) {
+        let record = match self.records.get(&record.id()) {
+            Some(old) if old.epoch() > record.epoch() => record.with_epoch(old.epoch()),
+            _ => record,
+        };
         if self.records.get(&record.id()) == Some(&record) {
             return;
         }
@@ -939,6 +947,24 @@ impl JarRepository {
             return true;
         }
         false
+    }
+
+    /// Item epoch of a jar (`None` for an unknown id). See [`JarRecord::epoch`].
+    #[must_use]
+    pub fn epoch(&self, id: JarId) -> Option<u32> {
+        self.records.get(&id).map(JarRecord::epoch)
+    }
+
+    /// Raises the item epoch of `id` by one and returns the new value (`None` for an unknown
+    /// id or when the epoch is exhausted). Every jar item made before the call becomes stale.
+    pub fn bump_epoch(&mut self, id: JarId) -> Option<u32> {
+        let existing = self.records.get(&id)?;
+        let next = existing.epoch().checked_add(1)?;
+        let updated = existing.clone().with_epoch(next);
+        // Metadata only (no geometry or index change), like `set_last_holder`.
+        self.records.insert(id, updated);
+        self.dirty = true;
+        Some(next)
     }
 
     /// Returns the saved interior respawn point for `id`, if set.
@@ -1391,6 +1417,15 @@ fn parse_jar_record(value: &Value) -> Result<JarRecord, String> {
         Some(v) => Some(parse_respawn_point(v)?),
     };
 
+    // Plan 12: the item epoch (absent in files written before it existed = 0).
+    let epoch = match obj.get("epoch") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v
+            .as_u64()
+            .and_then(|e| u32::try_from(e).ok())
+            .ok_or_else(|| "field 'epoch' must be a non-negative 32-bit integer".to_owned())?,
+    };
+
     JarRecord::new_with_meta(
         id,
         owner,
@@ -1410,6 +1445,7 @@ fn parse_jar_record(value: &Value) -> Result<JarRecord, String> {
         last_holder,
         respawn,
     )
+    .map(|r| r.with_epoch(epoch))
     .map_err(|e| e.to_string())
 }
 
@@ -1510,6 +1546,9 @@ fn record_to_json(record: &JarRecord) -> Value {
             Value::String(holder.to_string()),
         );
     }
+    if record.epoch() > 0 {
+        obj.insert("epoch".to_owned(), Value::from(record.epoch()));
+    }
     if let Some(respawn) = record.respawn() {
         let mut r = Map::new();
         r.insert(
@@ -1539,6 +1578,66 @@ mod tests {
 
     fn pid(n: u128) -> PlayerId {
         PlayerId::from_u128(n)
+    }
+
+    fn epoch_test_repo() -> (JarRepository, JarId) {
+        let mut repo = JarRepository::empty();
+        let id = JarId::from_u128(0xe90c);
+        repo.create(id, Some(pid(1)), "world", 1, 64, 2, Face::East, 32, &JarAssembly::single())
+            .unwrap();
+        (repo, id)
+    }
+
+    #[test]
+    fn epoch_starts_at_zero_bumps_and_survives_every_derived_record() {
+        let (mut repo, id) = epoch_test_repo();
+        assert_eq!(repo.epoch(id), Some(0));
+        assert_eq!(repo.epoch(JarId::from_u128(1)), None);
+        assert_eq!(repo.bump_epoch(JarId::from_u128(1)), None);
+        assert_eq!(repo.bump_epoch(id), Some(1));
+        assert_eq!(repo.bump_epoch(id), Some(2));
+        assert!(repo.take_dirty());
+        let rec = repo.by_id(id).unwrap().clone();
+        assert_eq!(rec.epoch(), 2);
+        // Every `with_*` / pickup / move keeps the epoch.
+        assert_eq!(rec.picked_up().unwrap().epoch(), 2);
+        assert_eq!(rec.moved_to("world", 5, 64, 5, None).unwrap().epoch(), 2);
+        assert_eq!(rec.with_name(Some("x".to_owned())).unwrap().epoch(), 2);
+        assert_eq!(rec.with_last_holder(Some(pid(4))).unwrap().epoch(), 2);
+        assert_eq!(rec.without_portal().unwrap().epoch(), 2);
+        assert_eq!(rec.with_respawn(None).unwrap().epoch(), 2);
+        assert_eq!(rec.with_portal(0, 0, 0, Some(Face::North)).unwrap().epoch(), 2);
+    }
+
+    #[test]
+    fn put_never_lowers_the_epoch() {
+        let (mut repo, id) = epoch_test_repo();
+        let before_recall = repo.by_id(id).unwrap().clone();
+        assert_eq!(repo.bump_epoch(id), Some(1));
+        // A record built from a copy read before the recall (a pickup that raced it).
+        repo.put(before_recall.picked_up().unwrap());
+        assert_eq!(repo.epoch(id), Some(1));
+        assert!(!repo.by_id(id).unwrap().placed());
+        // A higher epoch is accepted.
+        repo.put(repo.by_id(id).unwrap().clone().with_epoch(4));
+        assert_eq!(repo.epoch(id), Some(4));
+    }
+
+    #[test]
+    fn epoch_json_is_backward_compatible() {
+        let (mut repo, id) = epoch_test_repo();
+        // Epoch 0 is not written: files stay identical to the ones from before plan 12.
+        assert!(!repo.to_json().contains("epoch"));
+        repo.bump_epoch(id);
+        let json = repo.to_json();
+        assert!(json.contains("\"epoch\": 1"), "{json}");
+        let loaded = JarRepository::from_json(&json).unwrap().repo;
+        assert_eq!(loaded.epoch(id), Some(1));
+        // A file without the key loads as epoch 0.
+        let old = JarRepository::from_json(&JarRepository::empty().to_json()).unwrap().repo;
+        assert_eq!(old.len(), 0);
+        let (plain, pid_) = epoch_test_repo();
+        assert_eq!(JarRepository::from_json(&plain.to_json()).unwrap().repo.epoch(pid_), Some(0));
     }
 
     #[test]

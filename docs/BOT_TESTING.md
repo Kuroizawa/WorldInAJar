@@ -107,6 +107,10 @@ Actions:
 | `drop [stack]` | Q / Ctrl-Q with the held item (the bot predicts the removal locally, like the vanilla client) |
 | `swap_hands` | F |
 | `click <window> <slot> [button=0] [mode=0]` | container click (window 0 = own inventory: 36–44 hotbar, 9–35 main, 45 off hand; modes 0 pickup, 1 shift, 2 swap, 4 throw, 6 pickup-all) |
+| `click_item <text> [button=0] [mode=0]` | a click in the own inventory (window 0) on the first slot whose item description contains `<text>` |
+| `click_window <slot> [button=0] [mode=0]` | a click in the **open container window** (the last Open Screen packet; FAIL when none is open), same modes as `click` (plan 12) |
+| `close_window` | Esc on the open container window: sends Close Container and forgets the window (plan 12) |
+| `truncate <var> <len>` | keeps the first `<len>` characters of `{var}` (a UUID captured from a longer chat line: 36) |
 | `respawn` | the respawn button after a death |
 | `disconnect` / `reconnect [delay=1s]` | quit / quit and join again as the same player |
 | `pickup [radius=6] [timeout=5s]` | walk onto the nearest item entity that appeared since the last `mark`, following it, until the server reports this bot picked something up (PASS/FAIL) |
@@ -122,6 +126,10 @@ Assertions (all poll until they hold or the timeout, default in brackets, runs o
 | `expect_no_chat <text> [2s]` | no such message arrives during the duration |
 | `expect_inv <text> [5s]` / `expect_no_inv <text> [5s]` | an inventory item's description (`key xN name="…" lore=[…] data={…}`) contains / no item contains `<text>` |
 | `expect_slot <slot> <text\|empty> [3s]` | window-0 slot content |
+| `expect_window <title text> [5s]` | a container window whose title contains the text is open and its content packet arrived (plan 12) |
+| `expect_window_slot <slot> <text\|empty> [3s]` | slot of the open container window (the container part first, then the player's inventory: slot 54+ in a 9x6 window) |
+| `expect_no_window [3s]` | no container window is open (the bot sent Close Container, or the server did) |
+| `expect_window_opens <n> [3s]` | at least `n` Open Screen packets arrived since the last `mark` |
 | `expect_held <text> [3s]` / `expect_held_empty [3s]` | the selected hotbar slot |
 | `expect_gamemode <survival\|creative\|adventure\|spectator> [5s]` | the bot's game mode (login packet, respawn packet or a game-event "change game mode") is that mode; the failure lists every change seen |
 | `expect_camera <self\|other> [5s]` | the last `CSetCamera` of the server names another entity (`other`: a spectator locked onto someone) / the bot itself or nothing (`self`) |
@@ -142,6 +150,13 @@ Assertions (all poll until they hold or the timeout, default in brackets, runs o
 | `expect_scale_seen <type> <v> [tol=0.001] [timeout]` | the server has sent scale `<v>` for some entity of `<type>` (also one that was removed again) |
 | `expect_entity_moves <type> <cmp> <n> [timeout]` | the live entity of `<type>` with the most position updates after its spawn has `n` of them |
 | `expect_entity_profile <type> [count=<n>] [timeout]` | mannequins whose metadata carried a resolvable profile (the server's own default profile counts: the bot cannot tell it from the plugin's skin packet) |
+
+**Scenario headers** (read by `scripts/bot-test.sh` before the server starts, comments for the bot):
+
+| Header | Effect |
+|---|---|
+| `# config: jar.last-holder-minutes=0.05` | the dotted key and TOML value are written to the throwaway server's `plugins/data/WorldInAJar/config.toml` (strings need their quotes: `# config: interior.world="x"`); every key not named keeps its default. One line per key. |
+| `# file: jars.json=fixtures/back_pages_jars.json` | copies a fixture (path relative to the scenario's directory) to `plugins/data/WorldInAJar/<name>` before the server starts, e.g. a pre-seeded repository. The fixtures of plan 12 name the default bot (`BOT_NAME=WiajBot`). |
 
 Example (from `tools/wiaj-bot/scenarios/jar_lifecycle.scn`):
 
@@ -194,6 +209,8 @@ get a jar id (`cmd jar admin info` then `capture_chat jar_id "Id: "`).
 | `preview_exterior` | the exterior miniature (plan 09): blank jar = portal face only; build inside (gold, emerald, glass, barrier, a 3x3x3 stone cube with an enclosed centre) → exit → exactly the visible blocks as scaled block displays with decoded block state, scale and translation; one spawn per display; static jar = no packets; portal face flips with metadata only; walk away → removed, back → shown once; break one block → 28; pick up → removed; re-place; relog → shown again without duplicates |
 | `spectate_inspect` | plan 11, one bot: shift-right-click (`click 0 36 1 1`) a jar item -> spectator mode (the game-mode event is observed), inside the interior, `/jar exit` -> body position and survival again, inspect again and fly out of the bounds (`walk` beyond the wall) -> automatic return, quit while inspecting in creative mode and rejoin -> restored on join with creative, once more after the clean-up |
 | `spectate_follow` (+ `spectate_follow.bot2`) | plan 11, two bots: A carries a jar that B is inside; B right-clicks the interior door wall -> spectator at A (`CSetCamera` on another entity, re-sent every tick), sneak -> back inside; A drops the jar -> B returned at once; B quits while following and rejoins -> restored on join; `/jar exit` while following; A places the jar -> B returned inside the placed jar; A quits while carrying -> B returned; no sleeping stand-in is left behind (`expect_entities mannequin == 0`); the follower costs at most 4 host calls per tick (`jar selftest phases`) |
+| `jar_back` | plan 12, one bot, `# config: jar.last-holder-minutes=0.05`: `/jar back` before any jar is remembered; hold a jar -> the promotion log line after ~3 s (not before); the menu (name, three lore lines, a never-held jar is not listed); every click is cancelled (Ctrl-Q from the bottom inventory keeps the stack); recall of a placed jar (glass gone, item given, `Retrieved a world jar...`, menu refreshed with `Loose as an item`); recall again from the inventory state (`/clear` finds exactly one, epoch 2); Esc, then normal inventory clicks; a stale copy given with `/give` (custom data without the epoch) is deleted by the carrier scan; the console `jar selftest` with a player online (`recall_container_strip`) |
+| `jar_back_pages` | plan 12, one bot, `# file: jars.json=...` with 100 pre-seeded carried jars "Jar 001".."Jar 100": three pages, previous/next arrows and the `Page n of 3` indicator, clicks on the indicator / empty slots / the inventory do nothing, navigation back and forth, recall of a jar whose location is unknown (epoch 1, then 2: the item is replaced in place), `Your inventory is full.` for another jar with 2240 stones in the inventory while the held jar can still be recalled |
 
 ### Two bots (plan 11)
 
@@ -273,10 +290,13 @@ the drop). Both bots stand at the same spawn point, so `anchor` and relative coo
   is dropped without removes). A block that changes while the *same* bot watches from outside cannot
   be tested: the only way to change the interior is to be inside, and every trip is a world change.
   The incremental update is covered by the `preview_incremental` selftest instead.
-- **No GUI semantics.** Container windows other than the player inventory are logged but not
-  stored; no anvil rename, crafting result or chest reading yet.
-- **No config overrides / restarts.** A scenario cannot edit `plugins/data/WorldInAJar/config.toml`
-  or restart/kill the server mid-scenario.
+- **Few GUI semantics.** Since plan 12 the bot stores the open container window (title, type, all slots
+  of the last content / slot packets) and can click in it and close it (`expect_window*`,
+  `click_window`, `close_window`). It does not model a cursor stack, drags, anvil rename, crafting results
+  or chest windows of real blocks (a chest window would work with the same steps, the bot just has no
+  scenario for it).
+- **Config before the start only.** A scenario can set config keys and seed data files through its headers
+  (see above), but cannot edit them or restart/kill the server mid-scenario.
 - Assertions are only as good as the cursors: `expect_chat` consumes messages in arrival order;
   `mark` before an action whose effects you check.
 - Observed flakiness while building the harness: a fixed walk to the spawn point of a scattered

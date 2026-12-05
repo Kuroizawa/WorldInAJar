@@ -105,6 +105,7 @@ pub struct JarRecord {
     name: Option<String>,
     last_holder: Option<PlayerId>,
     respawn: Option<RespawnPoint>,
+    epoch: u32,
 }
 
 impl JarRecord {
@@ -194,7 +195,24 @@ impl JarRecord {
             name,
             last_holder,
             respawn,
+            epoch: 0,
         })
+    }
+
+    /// Item epoch of the jar (`0` until the first recall). Jar items carry the epoch they were
+    /// made with; an item whose epoch is lower than the record's is a stale copy (plan 12 D).
+    ///
+    /// Port-only: Java has no such concept.
+    #[must_use]
+    pub const fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// Returns a copy with item epoch `epoch` (every other field unchanged).
+    #[must_use]
+    pub fn with_epoch(mut self, epoch: u32) -> Self {
+        self.epoch = epoch;
+        self
     }
 
     /// Stable jar identifier.
@@ -483,6 +501,7 @@ impl JarRecord {
             self.last_holder,
             self.respawn,
         )
+        .map(|r| r.with_epoch(self.epoch))
     }
 
     /// Returns a new unplaced record retaining the last world and coordinates.
@@ -508,6 +527,7 @@ impl JarRecord {
             self.last_holder,
             self.respawn,
         )
+        .map(|r| r.with_epoch(self.epoch))
     }
 
     /// Returns a new record with the given portal cell and face (re-validated).
@@ -541,6 +561,7 @@ impl JarRecord {
             self.last_holder,
             self.respawn,
         )
+        .map(|r| r.with_epoch(self.epoch))
     }
 
     /// Returns a new record with `door = None` and portal coordinates zeroed to `(0, 0, 0)`.
@@ -566,6 +587,7 @@ impl JarRecord {
             self.last_holder,
             self.respawn,
         )
+        .map(|r| r.with_epoch(self.epoch))
     }
 
     /// Returns a new record with an updated custom name (re-validated).
@@ -589,6 +611,7 @@ impl JarRecord {
             self.last_holder,
             self.respawn,
         )
+        .map(|r| r.with_epoch(self.epoch))
     }
 
     /// Returns a new record with an updated last holder (re-validated).
@@ -612,6 +635,7 @@ impl JarRecord {
             last_holder,
             self.respawn,
         )
+        .map(|r| r.with_epoch(self.epoch))
     }
 
     /// Returns a new record with an updated respawn point (re-validated).
@@ -635,6 +659,7 @@ impl JarRecord {
             self.last_holder,
             respawn,
         )
+        .map(|r| r.with_epoch(self.epoch))
     }
 
     /// Selects the default exposed portal cell on `assembly` for `face`.

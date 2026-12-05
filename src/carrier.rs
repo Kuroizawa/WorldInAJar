@@ -21,7 +21,9 @@ use pumpkin_plugin_api::{Player, Server};
 use tracing::debug;
 use wiaj_core::carrier_index::Holder;
 use wiaj_core::ids::{JarId, PlayerId};
+use wiaj_core::holder::{self, Promote};
 use wiaj_core::interior_geo::CellGeo;
+use wiaj_core::item_codec::JarClass;
 use wiaj_core::record::JarRecord;
 use wiaj_core::transfer::CONTAINER_TOP_OFFSET;
 
@@ -145,6 +147,8 @@ pub fn on_death(player: &Player) {
     if held.is_empty() {
         return;
     }
+    // Whatever they carried is on the ground now: their hold timers end (Java: not seen again).
+    state::with_carrier(|c| c.holders.forget_player(pid));
     let world = player.get_world().get_name();
     let p = player.get_position();
     for (jar, ender) in held {
@@ -196,9 +200,14 @@ fn scan_player(player: &Player, include_ender: bool) -> ScanResult {
         let Some(stack) = player.get_inventory_item(slot) else {
             continue;
         };
-        if let Some(id) = items::jar_id(&stack) {
-            sync_item_name(id, &stack);
-            out.inventory.insert(id);
+        match items::classify(&stack) {
+            JarClass::Fresh(id) => {
+                sync_item_name(id, &stack);
+                out.inventory.insert(id);
+            }
+            // Plan 12 D: an older copy of a recalled jar is deleted on sight.
+            JarClass::Stale(id) => items::purge_stale_slot(player, slot, id),
+            JarClass::NotJar => {}
         }
     }
     if include_ender {
@@ -207,9 +216,13 @@ fn scan_player(player: &Player, include_ender: bool) -> ScanResult {
             let Some(stack) = player.get_ender_chest_item(slot) else {
                 continue;
             };
-            if let Some(id) = items::jar_id(&stack) {
-                sync_item_name(id, &stack);
-                out.ender.insert(id);
+            match items::classify(&stack) {
+                JarClass::Fresh(id) => {
+                    sync_item_name(id, &stack);
+                    out.ender.insert(id);
+                }
+                JarClass::Stale(id) => items::purge_stale_ender_slot(player, slot, id),
+                JarClass::NotJar => {}
             }
         }
     }
@@ -242,6 +255,12 @@ fn apply_scan(pid: PlayerId, result: &ScanResult) {
         doomed::saw(id);
     }
     let now = state::current_tick();
+    // Plan 12 A: the same observation feeds the last-holder state machine (no second scan).
+    // Only the inventory counts (Java: not the ender chest, not open containers).
+    let held: Vec<JarId> = result.inventory.iter().copied().collect();
+    for promote in observe_holders(pid, &held, now, holder_threshold_ticks()) {
+        apply_promotion(&promote);
+    }
     state::with_repo(|r| {
         for &id in &result.inventory {
             r.record_sighting(id, Holder::Player(pid), now);
@@ -260,6 +279,32 @@ fn apply_scan(pid: PlayerId, result: &ScanResult) {
             }
         }
     });
+}
+
+/// The current `jar.last-holder-minutes` as a tick threshold (read live: a reload applies it at
+/// the next visit, which Java never did).
+#[must_use]
+pub fn holder_threshold_ticks() -> u64 {
+    holder::hold_threshold_ticks(state::config().jar.last_holder_minutes)
+}
+
+/// One visit of `pid` by the carrier scan, as seen by the holder state machine: pure state, makes
+/// no host call and touches neither the repository nor the config (plan 12 F `holder_tracker_idle`).
+#[must_use]
+pub fn observe_holders(pid: PlayerId, held: &[JarId], now: u64, threshold_ticks: u64) -> Vec<Promote> {
+    state::with_carrier(|c| c.holders.visit(pid, held, now, threshold_ticks)).unwrap_or_default()
+}
+
+/// Records a promotion as the jar's last holder unless the repository already says so (Java:
+/// `holding.playerId != repository.lastHolder`). A jar that no longer exists is ignored.
+fn apply_promotion(p: &Promote) {
+    let changed = state::with_repo(|r| r.set_last_holder(p.jar, Some(p.player))).unwrap_or(false);
+    if changed {
+        debug!(
+            "jar {} has a new last holder: {} (held for {} ticks)",
+            p.jar, p.player, p.held_ticks
+        );
+    }
 }
 
 /// `Job::ScanPlayer`: scans `player` now and places the jars named by the triggering click.
@@ -336,6 +381,7 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
 /// Forgets per-player scan bookkeeping (player quit).
 pub fn forget_player(pid: PlayerId) {
     state::with_carrier(|c| {
+        c.holders.forget_player(pid);
         c.visits.remove(&pid);
         c.entity_players.retain(|_, p| *p != pid);
         if c.scan_last == Some(pid) {

@@ -1301,3 +1301,111 @@ client:** that the vanilla client really renders the carrier's view and ignores 
 detaches the client's camera first. **Not reachable by the bot:** killing the server mid-session (steps 20 and 22
 are manual; the file round trip and the join restore are covered by `spectators_roundtrip` and the rejoin step of
 `spectate_inspect`).
+
+## Plan 12 — Jar recall: last-holder tracking and the `/jar back` menu
+
+A player who keeps a jar item in their inventory for `jar.last-holder-minutes` becomes the jar's **last
+holder** (saved in `jars.json`, never cleared, only replaced). `/jar back` opens a chest menu "Retrieve Your
+Jars" with every jar that remembers the player; clicking one **recalls** it: the jar item goes into the
+player's inventory and the old copies the plugin can reach are removed.
+
+### How it works, and where it differs from Java
+
+* **Tracking rides on the carrier scan** (4 players per 20 ticks, no second scan). Possession is measured in
+  ticks between observations: a jar counts as held when it was in the inventory at every visit. Interrupting
+  (drop, container, ender chest, quit, death) resets the timer; the timers are memory-only like in Java. The
+  cursor item cannot be read, so a jar carried on the cursor between two visits counts as absent. The
+  threshold is read **live** (`/jar reload` applies it), and fractional minutes are accepted
+  (`last-holder-minutes = 0.05` = 3 s; a non-positive value is Java's floor of 1).
+* **Recall is recovery, never duplication.** Before anything changes the plugin checks the jar, the last
+  holder, readiness and that there is a free inventory slot (or a copy of the jar to replace in place). Then
+  it removes the copies it can reach (the requester's and every other online player's inventory and ender
+  chest, the container block or the item entity the location index names) and **raises the jar's item
+  epoch**: every item made before that is a *stale copy* and is deleted wherever the plugin meets it (the
+  carrier scan, the lore sweeps, a click on it, placing it). A stale copy can never be placed
+  (`This jar was recalled by its owner.`), combined or used as a blank jar. A copy the plugin could not reach
+  (unloaded chunk, offline player's inventory, shulker box, item frame...) therefore cannot become a second
+  working jar. Containers and item entities in **unloaded** chunks are cleaned by deferred actions
+  (`RemoveItemWithJarId`, `RemoveItemEntity`) when their chunk loads.
+* **Placed jars**: the record becomes "carried", the glass comes down (glass in an unloaded chunk through a
+  deferred action: Java left it behind), occupants stay inside.
+* **Pagination** (Java: the first 54 jars only): 45 jars per page, bottom row with `Previous page` /
+  `Next page` arrows and `Page n of m` (only when there is more than one page).
+* **The menu cannot be closed by the plugin.** Java closes it on a click. The v0.1 API has no close call
+  (`Player::close_handled_screen` is not exported; v0.2 has `close-inventory`). Sending the close-container
+  packet would close the client's side only and leave the server believing the menu is open, which makes the
+  player's own-inventory clicks dead until they open and close it once. So after a click the menu is
+  **refreshed** (a new menu replaces the old one): page buttons show the other page, a recall shows the list
+  again (the recalled jar is still remembered; it now says `Loose as an item`). Esc closes it.
+* A click never acts inside the click event: it is queued and runs one tick later.
+
+### Manual test script
+
+Use `jar.last-holder-minutes = 0.1` (6 s) in `config.toml`, or wait 5 minutes where it says "hold".
+
+1. `/jar back` without any jar: `No jars remember you as their last holder.`
+2. `/jar create`, place it, break it, pick it up, **hold it** for the threshold. `/jar admin info` inside the
+   jar shows `Last holder: <you>`. Without holding long enough (drop and pick up again every few seconds), it
+   never becomes your jar.
+3. Place the jar. `/jar back`: one entry with the jar's name (or `World in a Jar`) and the lore
+   `Footprint: 1x1x1`, `Placed in <world> at x, y, z`, `Click to retrieve into your inventory`. Every click
+   in the menu does nothing to your own items (try shift-click, number keys, drag, throw, the bottom
+   inventory), you cannot take the entries.
+4. **Recall a placed jar**: click the entry. The glass is gone, the jar item is in your inventory,
+   `Retrieved a world jar into your inventory.` (`Retrieved <name> into your inventory.` for a named jar),
+   and the menu shows the list again with `Loose as an item`. A friend inside the jar is still inside.
+5. **Recall from each place** (a friend `F` is the last holder's second player; you are the holder, then
+   hand the jar over):
+   1. *Your own inventory*: click the entry: still exactly one jar item (`/clear <you> glass 0` counts 1), also
+      with a full inventory.
+   2. *A friend's inventory*: give the jar to `F`, click the entry: `F`'s jar vanishes without a message, you
+      get the jar. `/clear F glass 0` finds none.
+   3. *A chest in a loaded chunk*: put the jar into a chest, walk a few blocks away (so the chest keeps being
+      known: open the chest once with the jar in it), recall: the chest no longer holds the jar.
+   4. *Dropped on the ground* (drop it with Q): the item entity is removed (the plugin knows it for drops it
+      made itself; for a thrown drop the entity id is unknown and the old item is **stale** instead): either
+      way picking the old item up gives nothing usable (`/jar admin info` and placing show the stale
+      behaviour in step 7).
+   5. *In an unloaded area*: put the jar in a chest, go 200+ blocks away so the chunk unloads, recall from
+      there (the menu has no distance limit). The log says `1 queued`. Walk back: when the chunk loads the
+      stale copy in the chest is removed (`stale copy ... removed from the container` lines, or when you open
+      the chest the jar is gone / disappears when you touch it).
+6. **Full inventory**: fill all 36 slots without the jar and recall another jar: `Your inventory is full.`,
+   nothing changed. With the jar already in the inventory the recall still works (it replaces the item).
+7. **A stale copy** (made before the last recall; creative middle-click, or a jar left in an unreachable
+   place): in the inventory it disappears within ~1 s (log `stale copy of jar ... removed`); in a chest it
+   cannot be taken (the click is cancelled) and the chest is swept the next tick; placing it:
+   `This jar was recalled by its owner.` and the item is deleted; right-clicking another jar with it while
+   sneaking does not combine.
+8. **More than 45 jars**: have 46+ jars remember you (e.g. a prepared `jars.json`, see
+   `tools/wiaj-bot/scenarios/fixtures/back_pages_jars.json`). Page 1 shows 45 entries and a `Next page`
+   arrow in the last slot, the indicator in the middle; page 2 the rest with `Previous page`. Recalling from
+   page 2 keeps you on page 2.
+9. **Permission**: without `WorldInAJar:back`: `You do not have permission.`; the console: `Players only.`
+10. **Close/quit**: press Esc in the menu, then use your inventory normally (clicks work). Quit with the menu
+    open and rejoin: no menu, no errors in the log. Open the menu, click a recall and press Esc at once:
+    the recall still happens, no menu reopens.
+11. **Restart**: recall, kill the server (`kill -9`) right away, start it: the old copies are still stale (the
+    epoch is written before the recall returns).
+
+### Selftest lines added by this plan
+
+`holder_tracker_idle` (an idle visit leaves no state and costs microseconds; promotion needs exactly the
+threshold; the threshold follows the config), `epoch_classify` (stale / fresh / not a jar, the placement
+refusal), `back_menu_layout` (0, 1, 45, 46 and 100 jars), and, when a player is online in a loaded chunk,
+`recall_container_strip` (a scratch barrel: the deferred removal deletes exactly the stale copy; the immediate
+sweep every copy).
+
+### What the bot covers and what it cannot
+
+`scenarios/jar_back.scn` (one bot, 54 assertions, threshold 0.05 minutes through the `# config:` header):
+promotion after about 3 s (`held for 65 ticks`), the menu contents (name, lore, a second jar that was never
+held is not listed), every click cancelled (a Ctrl-Q from the bottom inventory does nothing), recall of a
+placed jar (glass gone, item given, menu refreshed), recall from the inventory (still one item), Esc, a stale
+copy given with `/give` deleted by the scan, and the console selftest with a player online.
+`scenarios/jar_back_pages.scn` (100 pre-seeded jars through the `# file:` header: three pages, arrows, the
+indicator, navigation back and forth, recall from page 3 of a jar whose location is unknown, the full-inventory
+refusal and in-place replacement). **Not reachable by the bot:** another player's inventory, chests, dropped
+items and unloaded chunks as the place of the old copy (steps 5.2–5.5 are manual; the container sweep is
+covered by `recall_container_strip`), the stale-copy click in a chest (needs a chest window), and what a
+vanilla client shows (titles, lore colours, the refresh flicker).

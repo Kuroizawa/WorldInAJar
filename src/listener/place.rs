@@ -17,6 +17,7 @@ use tracing::debug;
 use wiaj_core::assembly::JarAssembly;
 use wiaj_core::face::Face;
 use wiaj_core::interaction::{footprint_cells, placement_origin};
+use wiaj_core::item_codec::JarClass;
 use wiaj_core::record::JarRecord;
 
 use crate::interior::palette;
@@ -85,6 +86,15 @@ fn handle_glass(server: &Server, mut event: EventData<BlockPlaceEvent>) -> Event
         }
         return event;
     };
+    // Plan 12 D: a copy of the jar's item made before the jar was recalled is refused and
+    // deleted (the placement is cancelled, so the host does not consume it itself).
+    let class = items::classify(&stack);
+    if let (JarClass::Stale(id), Some(refusal)) = (class, items::placement_refusal(class)) {
+        event.cancelled = true;
+        remove_stale_from_hands(&event.player, id);
+        text::send_player(&event.player, refusal);
+        return event;
+    }
     let world = event.player.get_world();
     let world_name = world.get_name();
 
@@ -230,6 +240,17 @@ fn sync_name(
         && record.name() != Some(name)
     {
         repo.rename(record.id(), Some(name));
+    }
+}
+
+/// Deletes every stale copy of jar `jar` from the two hands.
+fn remove_stale_from_hands(player: &Player, jar: wiaj_core::ids::JarId) {
+    for hand in [Hand::Right, Hand::Left] {
+        if let Some(stack) = player.get_item_in_hand(hand)
+            && items::classify(&stack) == JarClass::Stale(jar)
+        {
+            player.set_item_in_hand(hand, None);
+        }
     }
 }
 
