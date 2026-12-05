@@ -255,7 +255,8 @@ iteration of the plugin API, the scenario is **SKIPPED, loudly** (a `SKIP` line,
 | `containment_ring` | a ring of one (a jar carried by its own occupant): entry refused, every exit path leaves through the ring-safe fallback, no routes (loop cut), `containment_ring_safe` selftest |
 | `voice_absent` / `voice_disabled` | no PumpkinVoice / `voice.enabled=false`: `messages=probes` (at most one probe per 10 s), `builds=0`, no table |
 | `dh_policy` | the fixture: found, policy set (render distance 0), renewal reports 1, after `dhfixture reset` the next renewal reports 0 and the policy is set again |
-| `dh_real` | the real support plugin; **SKIPPED** while the server build cannot load it (plugin API iteration mismatch) |
+| `dh_real` | the real support plugin: link ready, one renewed policy. Needs a build of the fork whose plugin API matches the server (the WIT pin of its branch `fix/pumpkin-0.2.2-pins` merged in), copied to `target/dh-plugin/`; a build the server refuses makes the scenario **SKIPPED**, loudly |
+| `place_refused` | a 2x1x1 jar placed where its second block is occupied: the refusal message twice, the item still held, then a normal placement once the obstacle is gone (the client-side re-sync of the hand needs a real client) |
 | `dh_disabled` | `distant-horizons.enabled=false`: no message at all |
 
 Selftest commands used: `jar selftest voice`, `jar selftest dh` (the `SELFTEST VOICE …` / `SELFTEST DH …` lines), `jar selftest containment_ring_safe`.

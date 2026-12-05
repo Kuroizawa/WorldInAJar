@@ -1,6 +1,6 @@
 [package]
 name = "wiaj-core"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 description = "Pure, server-independent logic of World in a Jar (geometry, planning, records). No Pumpkin dependency; unit-tested natively."
 

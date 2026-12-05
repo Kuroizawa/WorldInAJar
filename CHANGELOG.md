@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.1
+
+### Fixed
+
+- **A refused placement no longer makes the jar look lost.** When a jar could not be placed (not
+  enough room for the assembly, jar still being changed, storage unavailable, invalid item), the
+  server kept the item but the client had already taken it off its own stack, so it stayed
+  invisible until the slot was touched or the player relogged. Both hands are now sent again after
+  every refused placement. Scenario `place_refused`.
+
+### Verified
+
+- The real `DistantHorizonsSupportPumpkin` plugin (fork build with the plugin API pinned to the
+  server's WIT) loads next to this plugin and accepts the policy: scenario `dh_real` passes instead
+  of being skipped.
+
 ## 1.1.0
 
 Two optional, soft integrations and the containment-loop fixes. Neither integration is a declared

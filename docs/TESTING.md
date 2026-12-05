@@ -1801,3 +1801,12 @@ With the real `DistantHorizonsSupportPumpkin` built from the fork branch `feat/d
 
 How the routed voice *sounds* (loudness, muffle, direction from the hip/block/ceiling), the per-player volume sliders
 applying to relayed voice, and that a Distant Horizons client stops drawing LODs for the interior world.
+
+## 1.1.1 — refused placement keeps the jar visible (manual, real client, survival)
+
+1. Combine two jars, break the combined jar and pick the item up. Put a block where its second
+   part would go and right-click to place it. Expected: `There is not enough empty space for this
+   2x1x1 jar assembly.`, no glass appears, and **the jar is still visible in your hand** (before
+   1.1.1 it vanished from the hotbar until the slot was clicked).
+2. Repeat the click five times quickly. Expected: still exactly one jar in the hand.
+3. Remove the obstacle and place it. Expected: `Jar placed.` and the hand is empty.

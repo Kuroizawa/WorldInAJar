@@ -1,0 +1,91 @@
+# A refused placement keeps the jar (owner bug report: "the item disappears when there is not
+# enough room"): a 2x1x1 jar is placed where its second block is occupied -> the refusal message,
+# no glass, the item still in the hand; after the obstacle is gone the same item places normally.
+# The server never removed the item: the visible loss was the client's own prediction of the
+# placement, which a cancelled place event did not correct. The plugin now re-sends both hands;
+# the bot predicts nothing, so it can only assert the server side (manual step in docs/TESTING.md).
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]                  # drops of the destroyed vegetation (seeds ...) must not be auto-collected into the hotbar
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_chat "Created a blank World Jar."
+cmd jar create
+expect_chat "Created a blank World Jar."
+expect_held "World in a Jar"
+
+# --- place A (hotbar 0) two blocks north; its portal faces south
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+
+# --- attach B (hotbar 1) to A's east face, standing south-east of A
+hotbar 1
+expect_held "World in a Jar"
+move ~1.5 ~ ~-0.5
+wait 3t
+sneak on
+wait 2t
+use_on ~0 ~ ~-2 east
+expect_chat "Jar attached. Its interior is being prepared in the background."
+sneak off
+expect_held_empty
+soft expect_block ~1 ~ ~-2 glass
+
+# --- enter through A's portal and look at the record
+wait 1s
+move ~0.5 ~ ~0.5
+wait 3t
+use_on ~0 ~ ~-2 south
+expect_world_change
+expect_far $outside 64
+wait 10t
+cmd jar admin info
+expect_chat "Size: 2x1x1"
+expect_chat "Occupants: {bot}"
+cmd jar exit
+expect_world_change
+expect_near $outside 2.5
+wait 10t
+move ~0.5 ~ ~0.5
+wait 3t
+
+# --- break the combined jar (no sneak): the whole jar comes back as one item
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~1 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_inv "Footprint: 2x1x1"
+soft expect_block ~1 ~ ~-2 air
+
+# --- the block east of the target is occupied: refused, nothing placed, the jar stays in the hand
+wait 10t
+move ~0.5 ~ ~0.5
+hotbar_find "Footprint: 2x1x1"
+cmd setblock ~1 ~ ~-2 minecraft:stone
+wait 5t
+use_on ~0 ~-1 ~-2 up
+expect_chat "There is not enough empty space for this 2x1x1 jar assembly."
+expect_held "Footprint: 2x1x1"
+expect_no_chat "Jar placed." 1s
+# --- again, twice in a row: still one jar, still held
+use_on ~0 ~-1 ~-2 up
+expect_chat "There is not enough empty space for this 2x1x1 jar assembly."
+expect_held "Footprint: 2x1x1"
+# --- obstacle removed: the very same item places
+cmd setblock ~1 ~ ~-2 minecraft:air
+wait 5t
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+expect_held_empty
+soft expect_block ~0 ~ ~-2 glass
+soft expect_block ~1 ~ ~-2 glass
+expect_no_log "ERROR"

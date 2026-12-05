@@ -73,7 +73,22 @@ impl EventHandler<BlockPlaceEvent> for JarPlaceHandler {
         if event.cancelled {
             return event;
         }
-        handle_glass(&server, event)
+        let event = handle_glass(&server, event);
+        if event.cancelled {
+            // The client already predicted the placement and took one item off its own stack;
+            // the host does not correct that for a cancelled event (its stack is unchanged, so it
+            // syncs nothing): without this the jar looks gone until the slot is touched.
+            resync_hands(&event.player);
+        }
+        event
+    }
+}
+
+/// Sends the server's content of both hands to the client again (no change on the server).
+fn resync_hands(player: &Player) {
+    for hand in [Hand::Right, Hand::Left] {
+        let stack = player.get_item_in_hand(hand);
+        player.set_item_in_hand(hand, stack);
     }
 }
 
