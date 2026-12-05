@@ -1,0 +1,25 @@
+[workspace]
+members = [".", "crates/wiaj-core"]
+resolver = "3"
+
+[package]
+name = "world-in-a-jar"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Persistent, enterable miniature worlds inside craftable glass jars (Pumpkin MC port)."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wiaj-core = { path = "crates/wiaj-core" }
+pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", tag = "0.2.2+26.3-26.60" }
+tracing = "0.1"
+
+[profile.release]
+lto = true
+opt-level = 3
+codegen-units = 1
+panic = "abort"
+strip = true

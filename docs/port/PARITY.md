@@ -1,0 +1,133 @@
+# World in a Jar — Java → Pumpkin parity list and build order
+
+Source of truth for Java behavior: `~/IdeaProjects/WorldInAJar` (v1.2.1) and the
+behavioral specs in `docs/port/java-spec/`. Target: Pumpkin `0.2.2+26.3-26.60` (WASM plugin,
+`pumpkin-plugin-api` at the same git tag, WIT v0.1). Platform facts are in `docs/port/research/`
+and distilled in `.agents/skills/pumpkin-plugin-dev/`.
+
+Status legend: **1:1** same behavior · **ADAPTED** same user-visible feature, different mechanism ·
+**PARTIAL** reduced behavior (reason given) · **DROPPED** not possible / not meaningful on Pumpkin.
+
+## 1. Architecture decisions forced by Pumpkin (read before any plan)
+
+| # | Pumpkin fact | Decision |
+|---|---|---|
+| D1 | Chunks load only around players; block writes to unloaded chunks vanish, reads return air; no force-load API; no chunk events. | The plugin never edits unloaded interior chunks. Every structural change (create, combine, detach) allocates a **fresh cell index** (Java already does this) and the cell is **materialized by the plugin's `ChunkGenerator`** from a *cell blueprint* the first time its chunks are generated. |
+| D2 | Interior chunks are unloaded whenever nobody is inside. | Each jar has a **snapshot** of its interior (palette + RLE block states + block-entity NBT) kept by the plugin (`data/cells/<cell>.bin`, LRU in memory). It is refreshed incrementally while the jar is occupied and finalized when the last occupant leaves. Snapshots are the input for blueprints (combine/detach copies) **and** for the exterior preview. Bedrock markers are not needed: readiness = "record exists"; the generator is authoritative. |
+| D3 | Custom worlds are not reloaded on restart; generator choice not remembered; a player who quits inside a custom world rejoins in the default overworld at the same coordinates; respawn world is chosen by dimension. | `on_load` always calls `create_world` + `set_chunk_generator` first. Sessions (`player → jar, position, yaw, pitch`) are **persisted**; on join / respawn the plugin teleports the player back into the jar (or to the jar door if the jar is gone). |
+| D4 | Handlers stall the server tick; one guest call at a time; no threads; no timeouts; a panic or host error kills the plugin. | No `player-move-event`, no packet events. One repeating 1-tick task drives everything through budgeted work queues (block reads/writes, packets, occlusion tracing are all sliced by count **and** by elapsed time). All code is panic-free (`Result`/`Option`, checked arithmetic, no indexing without bounds checks). "Async" Java work becomes incremental state machines. |
+| D5 | `send_packet` supports spawn-entity, entity-metadata (raw bytes), remove-entities, relative moves; **drops** teleport-entity, update-attributes, player-info, equipment, bundles. Real display entities are global and saved to disk. | Previews use **per-viewer client-side display entities via raw packets**. Player markers are text displays (name) plus an optional scaled item-display player head — not skinned mannequins. Jumps > 8 blocks re-spawn the marker. Bedrock clients get no previews. |
+| D6 | Recipe outputs keep only item id + count. | Recipes output marker items (`minecraft:structure_void` → World Jar, `minecraft:debug_stick` → Jar Portal Side) that are converted into the real custom items by an inventory sweep right after crafting. |
+| D7 | No API to drop an item stack, read an item entity's stack, or write the cursor item. | Items are delivered straight into inventories; when there is no room the action is refused (never lost, never duplicated). Features that need item entities are PARTIAL/DROPPED (see table). |
+| D8 | `player-interact-event` has no face/hand/item and can fire 1–4 times per click; event priority is ignored. | Clicks are resolved with `player.ray_trace_block` and de-duplicated per player per tick. |
+| D9 | Game rules, weather and spawn are shared by all worlds (`level_info` is global). | `interior.mob-spawning` and interior weather isolation cannot be per-world → PARTIAL. |
+| D10 | Permission nodes must be `"<plugin name>:<node>"`. GourdPerms only calls `player.set_permission`. | Nodes are `WorldInAJar:enter` etc., registered with defaults via the built-in API. That is the whole (soft) GourdPerms integration: no dependency entry, works with or without it. |
+| D11 | Config convention on Pumpkin is TOML in `plugins/data/<Plugin>/`. | `config.toml` with the same key structure as Java `config.yml`; data in `jars.json`, `sessions.json`, `spectators.json` (atomic write, debounced). |
+
+## 2. Parity table
+
+### Items and crafting
+| Java feature | Status | Notes |
+|---|---|---|
+| World Jar item (glass, name, lore with footprint + occupants, unstackable, PDC id/scale/parts) | 1:1 | custom data via `set_custom_data`; `max_stack_size=1` component |
+| Legacy 4-int `jar_parts` decoding | DROPPED | no legacy items exist on Pumpkin |
+| Jar Portal Side item | 1:1 | |
+| Crafting recipes (7 glass U-shape; 2×2 panes) | ADAPTED | D6 marker conversion |
+| Jars rejected as crafting/anvil ingredients | ADAPTED | recipes match item type only → sweep restores/refuses; see plan 02 |
+| Anvil rename persists jar name | ADAPTED | name read from the item whenever the plugin sees it (place, sweep) |
+| Lore occupant refresh (`JarItemLoreService`) | 1:1 | throttled |
+| Jar item entities never merge | DROPPED | unstackable items do not merge; no stack access anyway |
+
+### Commands and permissions
+| Java feature | Status | Notes |
+|---|---|---|
+| `/jar create, give, list, reload, exit, back, admin info/enter/exit`, aliases `worldinajar`, `wiaj` | 1:1 | per-subcommand permission checked in handler; all messages verbatim |
+| Tab completion | 1:1 | literals by tree; player/jar-name suggestions |
+| Permissions enter/exit/back/create/give/list/reload/admin (+children) | ADAPTED | D10 naming |
+| `/jar reload` | 1:1 | plus: actually re-applies all live-safe keys |
+
+### Interior world
+| Java feature | Status | Notes |
+|---|---|---|
+| Shared void interior world, spiral cell layout, stride/gap/base-y | 1:1 | D1/D3 |
+| Barrier shell per assembly (`InteriorBoundary`) | ADAPTED | built by generator from blueprint |
+| Built/boundary bedrock markers, repair job | DROPPED | not needed (D2) |
+| Budgeted world job queue | ADAPTED | used for snapshot scans and live-cell edits only |
+| Region copy on combine/detach (blocks) | ADAPTED | snapshot → blueprint → generator |
+| Region copy of block entities (chest contents…) | ADAPTED | NBT captured in snapshot, applied after first load of the new cell |
+| Region copy moves non-player entities | PARTIAL | only when the source cell is loaded; otherwise entities stay behind and are lost with the old cell |
+| Destroy old cell (wipe) | ADAPTED | old cell index is abandoned (never reused); snapshot file deleted |
+| Sessions, entry/exit locations, occupants | 1:1 | persisted (D3) |
+| Mob spawning toggle, weather lock | PARTIAL | D9 |
+| Chunk tickets | DROPPED | D1 |
+
+### Placing, breaking, portals, combining
+| Java feature | Status | Notes |
+|---|---|---|
+| Place jar item → glass footprint, portal faces player | 1:1 | |
+| Break glass → whole jar picked up; sneak-break → detach part | ADAPTED | item goes to inventory (D7); refused with message when full |
+| Interior boundary unbreakable | 1:1 | |
+| Right-click portal face → enter; right-click interior wall → exit | 1:1 | D8 ray trace |
+| Doorway clogged check (`DoorwayCollision`) | 1:1 | collision shapes from `get_block_state` |
+| Install/remove Jar Portal Side | 1:1 | |
+| Combine jars (all validations, candidates, portal adoption) | 1:1 | planning is synchronous but tiny; copy via D2 |
+| Detach part | 1:1 | |
+| Explosion / piston protection of jar glass | ADAPTED | events are coarse → footprint integrity repair sweep |
+| Jar deletion after failed combination when item vanished | PARTIAL | only inventories/containers the API can read are searched |
+
+### Transfers
+| Java feature | Status | Notes |
+|---|---|---|
+| Players walking through the portal (both directions), cooldowns | ADAPTED | tick-polled positions instead of move events |
+| Carried jar: exit ejects to carrier / starts spectating | 1:1 | |
+| Living entities walking through portals | PARTIAL | only between loaded chunks; cross-world teleport of non-players is unsupported by the host → DROPPED unless verified working |
+| Item entities through portals, hopper delivery | DROPPED | D7 |
+| Cursor item → carried jar insertion | DROPPED | D7 (no cursor write) |
+| `realWorldAnchor` (placed / carried / container / dropped) | PARTIAL | dropped-item anchor = last known position |
+
+### Isolation
+| Java feature | Status | Notes |
+|---|---|---|
+| Teleport boundary guard (redirect in, cancel out) | ADAPTED | cancel + corrective teleport next tick |
+| Respawn inside jar, bed sets per-jar respawn | ADAPTED | corrective teleport after respawn (D3) |
+| Death / world-change / gamemode bookkeeping | 1:1 | |
+
+### Previews
+| Java feature | Status | Notes |
+|---|---|---|
+| Exterior miniature of the interior (block displays inside the glass) | ADAPTED | source = snapshot (D2); per-viewer packets (D5); incremental diff instead of full respawn |
+| Exterior portal face marker | 1:1 | |
+| Interior view of outside blocks, floor, wall surfaces | ADAPTED | best effort when outside chunks are loaded; last scene cached |
+| Occlusion culling (`PreviewOcclusion`) | 1:1 | traced incrementally under a time budget |
+| Occupant / outside-player markers | PARTIAL | D5: name tag + head instead of skinned mannequin |
+| Sleeping bodies for spectators | PARTIAL | marker only |
+| `entity-preview: protocol` (ProtocolLib mirror of real entities) | DROPPED | no packet interception budget; key accepted with a warning |
+| Viewer distance, caps, update/refresh tick settings | 1:1 | |
+| Distant Horizons integration | DROPPED | no DHSupport on Pumpkin |
+
+### Spectating and recall
+| Java feature | Status | Notes |
+|---|---|---|
+| Shift-right-click jar in inventory → inspect interior in spectator mode | ADAPTED | detection via inventory-click event; restore on exit/quit/join, persisted recovery |
+| Follow-carrier spectating from inside a carried jar, sneak to leave | 1:1 | `set_camera` availability decides lock mode |
+| `/jar back` menu, last-holder tracking, recall | ADAPTED | chest GUI without GUI identity → per-player open-menu state; adds pagination; recall searches only API-visible locations |
+
+## 3. Build order (one Neon task per plan file in `docs/port/plans/`)
+
+| Step | Plan | Depends on | Delivers |
+|---|---|---|---|
+| 00 | (done) scaffold | — | workspace, `wiaj-core`, `scripts/dev.sh`, smoke run |
+| 01 | `01-core.md` | 00 | all pure logic + ported unit tests in `wiaj-core` |
+| 02 | `02-bootstrap-config-items-commands.md` | 01 | config, repository persistence, permissions, items, recipes, `/jar create/give/list/reload`, console selftest |
+| 03 | `03-interior-world.md` | 02 | world + generator + blueprints + snapshots + sessions, `/jar exit`, `/jar admin *` |
+| 04 | `04-place-break-enter-exit.md` | 03 | place/pickup, enter/exit by click, portal side, integrity repair |
+| 05 | `05-combine-detach.md` | 04 | combine and detach |
+| 06 | `06-transfers-isolation.md` | 04 | walk-through portals, carried jars, teleport/respawn isolation |
+| 07 | `07-preview-exterior.md` | 03 | virtual entity layer, exterior miniature, viewer tracking |
+| 08 | `08-preview-interior-markers.md` | 07 | outside view, occlusion, markers |
+| 09 | `09-spectator.md` | 06, 08 | inspect / follow-carrier |
+| 10 | `10-recall-back.md` | 04 | holder tracking, `/jar back` |
+| 11 | `11-hardening-release.md` | all | perf audit, panic audit, README/docs, version 1.0.0 |
+
+Every step must end with: `scripts/dev.sh test` green, `scripts/dev.sh smoke` green (with the
+step's selftest commands) and no warnings from `cargo build --release`.
