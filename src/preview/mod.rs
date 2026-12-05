@@ -15,6 +15,7 @@
 pub mod exterior;
 pub mod interior;
 pub mod mirrors;
+pub mod outside;
 pub mod virtual_;
 
 use wiaj_core::ids::{JarId, PlayerId};
@@ -25,12 +26,14 @@ pub use exterior::Scene;
 pub use exterior::{tick_sample, tick_viewers};
 pub use interior::InteriorPreview;
 pub use mirrors::MirrorState;
+pub use outside::OutsideCacheState;
 pub use virtual_::{EntityData, EntityKind, SceneId, flush_all, tick_send};
 
 /// `PreviewService.refresh` (spec04 §5.3).
 pub fn refresh(jar: JarId) {
     exterior::refresh(jar);
     interior::refresh(jar);
+    outside::on_refresh(jar);
 }
 
 /// `PreviewService.invalidate`: the scene is resampled.
@@ -43,6 +46,7 @@ pub fn invalidate(jar: JarId) {
 pub fn remove(jar: JarId) {
     exterior::remove(jar);
     interior::remove(jar);
+    outside::forget(jar);
 }
 
 /// `PreviewService.seal`: a carried jar has no exterior viewers; its interior scene is rebuilt
@@ -50,17 +54,20 @@ pub fn remove(jar: JarId) {
 pub fn seal(jar: JarId) {
     exterior::remove(jar);
     interior::remove(jar);
+    outside::forget(jar);
 }
 
-/// Whether the interior view wants block-change notifications (see `hooks::preview::active`).
+/// Whether the preview wants block-change notifications (see `hooks::preview::active`): the
+/// interior view of an occupied jar, or any placed jar whose outside cache stays current.
 #[must_use]
 pub fn interior_active() -> bool {
-    interior::is_active()
+    interior::is_active() || outside::wants_events()
 }
 
 /// `PreviewService.transportBlock`: an outside block changed.
 pub fn transport_block(world: &str, pos: [i32; 3]) {
     interior::transport_block(world, pos);
+    outside::transport_block(world, pos);
 }
 
 /// Scanner hook: a section of `jar`'s snapshot changed.
@@ -122,6 +129,7 @@ pub fn on_reload() {
         p.candidates.clear();
     });
     mirrors::on_reload();
+    outside::on_reload();
 }
 
 /// Counters of the preview (selftest / diagnostics).

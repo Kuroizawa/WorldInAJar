@@ -696,6 +696,7 @@ pub fn force_save() {
     force_save_sessions();
     force_save_deferred();
     content::flush_dirty(true);
+    crate::preview::outside::flush(true);
 }
 
 /// Forces an immediate save of `deferred.json` if dirty (also used by selftest).

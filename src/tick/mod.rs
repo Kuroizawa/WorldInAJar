@@ -204,6 +204,8 @@ const PHASES: &[Phase] = &[
     ("preview_sample", preview::tick_sample),
     ("interior_viewers", preview::interior::tick_viewers),
     ("interior_sample", preview::interior::tick_sample),
+    // The persisted outside cache: captures of unviewed jars, dirty writes (idle: two checks).
+    ("outside_capture", preview::outside::tick),
     ("preview_send", preview::tick_send),
     ("integrity", listener::protect::tick_integrity_sweep),
     ("carrier", carrier::tick_scan),
@@ -221,6 +223,7 @@ pub const PHASE_COUNT: usize = PHASES.len();
 /// the average and the maximum microseconds per phase since the previous call.
 pub fn log_phase_times() {
     spectator::log_stats();
+    preview::outside::log_summary();
     let names: Vec<&str> = PHASES.iter().map(|&(name, _)| name).collect();
     let lines = state::with_tick(|t| t.phase_times.take_report(&names));
     if let Some([avg, max]) = lines {

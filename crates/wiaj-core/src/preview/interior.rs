@@ -523,6 +523,8 @@ pub struct InteriorJob {
     blocks: Vec<OutsideSample>,
     truncated: bool,
     unchanged: bool,
+    /// Only the block states are wanted (the outside cache): the job ends after the read stage.
+    capture_only: bool,
 }
 
 impl InteriorJob {
@@ -550,8 +552,26 @@ impl InteriorJob {
             blocks: Vec::new(),
             truncated: false,
             unchanged: false,
+            capture_only: false,
             p: params,
         }
+    }
+
+    /// A job that only **reads** the block states (offsets, then floor cells) and ends: the
+    /// capture of the outside cache. `prev` is the cached state list; a read equal to it ends
+    /// with [`JobOutput::unchanged`] set (nothing to write).
+    #[must_use]
+    pub fn capture(params: JobParams, prev: Option<Arc<Vec<u16>>>) -> Self {
+        let mut job = Self::new(
+            JobParams {
+                max_blocks: params.max_blocks.max(1),
+                scale: params.scale.max(1),
+                ..params
+            },
+            prev,
+        );
+        job.capture_only = true;
+        job
     }
 
     /// Current stage.
@@ -629,14 +649,69 @@ impl InteriorJob {
         }
         self.reads = self.reads.saturating_add(made);
         if self.cursor >= total {
-            if self.prev.as_ref().is_some_and(|prev| prev.as_slice() == self.states.as_slice()) {
-                self.unchanged = true;
-                self.stage = Stage::Done;
-            } else {
-                self.stage = Stage::Facts;
-            }
+            self.end_read();
         }
         made
+    }
+
+    /// Every entry is in: ends early when nothing changed, else moves on (or ends, for a
+    /// capture-only job).
+    fn end_read(&mut self) {
+        if self.prev.as_ref().is_some_and(|prev| prev.as_slice() == self.states.as_slice()) {
+            self.unchanged = true;
+            self.stage = Stage::Done;
+        } else if self.capture_only {
+            self.stage = Stage::Done;
+        } else {
+            self.stage = Stage::Facts;
+        }
+    }
+
+    /// Feeds the whole state list (offsets first, then floor cells, exactly what [`Self::read`]
+    /// collects) instead of reading the world: the **outside cache** path. Everything after the
+    /// read stage then runs unchanged, so the result equals a live sampling that saw the same
+    /// states. Returns `false` (and changes nothing) when the job already started or `states`
+    /// has the wrong length.
+    pub fn load_states(&mut self, states: &[u16]) -> bool {
+        let total = self.total_entries();
+        if self.stage != Stage::Read || self.cursor != 0 || !self.states.is_empty() || states.len() != total {
+            return false;
+        }
+        self.states.extend_from_slice(states);
+        self.cursor = total;
+        self.end_read();
+        true
+    }
+
+    /// Replaces the early-exit baseline before the first read.
+    pub fn set_prev(&mut self, prev: Option<Arc<Vec<u16>>>) {
+        if self.cursor == 0 {
+            self.prev = prev;
+        }
+    }
+
+    /// The states read so far (complete once the stage is past [`Stage::Read`]).
+    #[must_use]
+    pub fn states(&self) -> &[u16] {
+        &self.states
+    }
+
+    /// The occlusion / placement key of the job ([`occlusion_key`]).
+    #[must_use]
+    pub const fn key(&self) -> u64 {
+        self.p.key
+    }
+
+    /// The sampling offsets of the job.
+    #[must_use]
+    pub fn offsets(&self) -> &Arc<[[i32; 3]]> {
+        &self.p.offsets
+    }
+
+    /// The number of floor cells (entries after the offsets).
+    #[must_use]
+    pub fn floor_len(&self) -> usize {
+        self.floor_cells.len()
     }
 
     /// Distinct non-air states read whose preview facts are not recorded yet.

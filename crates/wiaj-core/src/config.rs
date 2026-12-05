@@ -132,6 +132,9 @@ packets-per-tick = 512
 snapshot-reads-per-tick = 16384
 # Maximum memory in MiB for the in-memory jar snapshot cache (LRU evicted).
 snapshot-cache-mb = 64
+# Maximum memory in MiB for the in-memory cache of the outside world around placed jars (the
+# persisted copy that lets the interior view draw the outside while its chunks are unloaded).
+outside-cache-mb = 32
 # Interval in ticks between viewer-proximity scans.
 viewer-scan-ticks = 5
 "#;
@@ -421,6 +424,9 @@ pub struct PerformanceConfig {
     pub snapshot_reads_per_tick: i32,
     /// Max in-memory snapshot cache budget in MiB (`snapshot-cache-mb`, default `64`, clamped `8..=1024`).
     pub snapshot_cache_mb: i32,
+    /// Max in-memory budget in MiB of the persisted outside-world cache of placed jars
+    /// (`outside-cache-mb`, default `32`, clamped `4..=512`).
+    pub outside_cache_mb: i32,
     /// Interval in ticks between viewer scans (`viewer-scan-ticks`, default `5`, clamped `1..=40`).
     pub viewer_scan_ticks: i32,
 }
@@ -432,6 +438,7 @@ impl Default for PerformanceConfig {
             packets_per_tick: 512,
             snapshot_reads_per_tick: 16384,
             snapshot_cache_mb: 64,
+            outside_cache_mb: 32,
             viewer_scan_ticks: 5,
         }
     }
@@ -1018,6 +1025,15 @@ fn parse_performance(tbl: &Table, out: &mut PerformanceConfig, warnings: &mut Ve
                 )
                 .clamp(8, 1024);
             }
+            "outside-cache-mb" => {
+                out.outside_cache_mb = parse_i32(
+                    v,
+                    "performance.outside-cache-mb",
+                    def.outside_cache_mb,
+                    warnings,
+                )
+                .clamp(4, 512);
+            }
             "viewer-scan-ticks" => {
                 out.viewer_scan_ticks = parse_i32(
                     v,
@@ -1241,6 +1257,7 @@ max-millis-per-tick = 100.0
 packets-per-tick = 1
 snapshot-reads-per-tick = 99999999
 snapshot-cache-mb = 99999
+outside-cache-mb = 99999
 viewer-scan-ticks = 99
 "#;
         let (cfg, warnings) = Config::from_toml(input).unwrap();
@@ -1267,6 +1284,20 @@ viewer-scan-ticks = 99
         assert_eq!(cfg.performance.packets_per_tick, 16);
         assert_eq!(cfg.performance.snapshot_reads_per_tick, 1_048_576);
         assert_eq!(cfg.performance.snapshot_cache_mb, 1024);
+        assert_eq!(cfg.performance.outside_cache_mb, 512);
         assert_eq!(cfg.performance.viewer_scan_ticks, 40);
+    }
+
+    #[test]
+    fn outside_cache_mb_default_and_clamp() {
+        assert_eq!(Config::default().performance.outside_cache_mb, 32);
+        let (low, _) = Config::from_toml("[performance]\noutside-cache-mb = 0\n").unwrap();
+        assert_eq!(low.performance.outside_cache_mb, 4);
+        let (mid, w) = Config::from_toml("[performance]\noutside-cache-mb = 100\n").unwrap();
+        assert_eq!(mid.performance.outside_cache_mb, 100);
+        assert!(w.is_empty());
+        let (bad, w) = Config::from_toml("[performance]\noutside-cache-mb = \"x\"\n").unwrap();
+        assert_eq!(bad.performance.outside_cache_mb, 32);
+        assert!(!w.is_empty());
     }
 }

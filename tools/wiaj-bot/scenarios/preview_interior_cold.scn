@@ -1,0 +1,150 @@
+# The persisted outside cache (fix: the outside was void when its chunks were not loaded).
+#
+#   The interior view samples the outside world only while its chunks are loaded. A plugin cannot
+#   read region files or load chunks, so it keeps its own copy of the surroundings of every
+#   placed jar (`outside/<jar id>.wjo`, block state strings) and draws the scene from it when the
+#   area is not loaded: after a relog or restart with the player inside, or when everybody left
+#   the area.
+#
+# jar scale 32, outside radius 12, door facing south. J = the jar block = anchor + (0, 0, -2).
+# Pattern (offsets from J): gold (-2,0,0), emerald (0,0,-4), iron (2,0,2); a stone wall plane
+# further east so the occlusion test has something to cull.
+#
+# The jar stands far from the spawn so that its chunks are certainly unloaded while the bot is
+# inside it and while it is offline.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+cmd tp ~800 ~ ~800
+wait 4s
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd setblock ~-2 ~ ~-2 minecraft:gold_block
+wait 3t
+cmd setblock ~ ~ ~-6 minecraft:emerald_block
+wait 3t
+cmd setblock ~2 ~ ~ minecraft:iron_block
+wait 3t
+cmd fill ~4 ~-2 ~-5 ~4 ~2 ~1 minecraft:stone
+wait 10t
+cmd jar create
+expect_held "World in a Jar"
+
+# --- 1. the placement is captured at once (the placer stands there, the chunks are loaded) and
+# written a moment later; nothing is read twice
+mark
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+expect_log "outside capture of jar" 5s
+expect_log "outside cache of jar" 5s
+wait 10t
+
+# --- 2. in: live sampling (the outside is loaded), the scene appears
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+expect_display_block gold_block == 1 5s
+expect_display_block emerald_block == 1
+expect_display_block iron_block == 1
+expect_display_block glass_pane == 3
+expect_display_block nether_portal == 1
+
+# --- 3. the scene is lost while the bot is inside and the outside chunks are unloaded (what a
+# server restart or the 5 minute expiry of an abandoned scene does; `jar reload` drops every
+# scene): it is drawn again from the cache, there is nothing else to draw it from
+mark
+console jar reload
+expect_log "built from outside cache" 10s
+expect_display_block gold_block == 1 5s
+expect_display_block emerald_block == 1
+expect_display_block iron_block == 1
+expect_display_block glass_pane == 3
+expect_display_block nether_portal == 1
+expect_display_block stone >= 20
+expect_display_scale ≈ 32 tol=0.001
+# the same translation as a live sample: min corner = cell + offset * 32
+expect_display_offset nether_portal gold_block -63.995 0.005 -31 tol=0.01
+expect_display_offset gold_block emerald_block 64 0 -128 tol=0.01
+expect_display_offset emerald_block iron_block 64 0 192 tol=0.01
+cmd jar admin info
+expect_chat "Occupants: {bot}" 3s
+
+# --- 3b. relog while INSIDE: the session restore brings the bot back into the jar; the outside
+# is unloaded; the scene (kept in memory) is shown again, complete
+mark
+reconnect 4s
+expect_world_change 5s
+wait 10t
+expect_display_block gold_block == 1 5s
+expect_display_block emerald_block == 1
+expect_display_block iron_block == 1
+expect_display_block glass_pane == 3
+cmd jar admin info
+expect_chat "Occupants: {bot}" 3s
+expect_no_log "no outside cache"
+
+# --- 4. out; a block changes outside while the bot stands next to the jar (an exterior viewer):
+# the periodic capture picks it up (iron -> redstone), without anybody inside
+cmd jar exit
+expect_world_change
+wait 15t
+mark
+cmd setblock ~2 ~ ~ minecraft:redstone_block
+expect_log "tick(s), Stored" 12s
+wait 5t
+
+# --- 5. in, relog inside again: the cache holds the NEW block
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+expect_display_block redstone_block == 1 5s
+expect_display_block iron_block == 0
+mark
+console jar reload
+expect_log "built from outside cache" 10s
+expect_display_block redstone_block == 1 5s
+expect_display_block iron_block == 0
+expect_display_block gold_block == 1
+expect_display_block emerald_block == 1
+
+# --- 6. a jar that was never captured (cache deleted): nothing breaks, the surfaces are drawn,
+# the occupant is told nothing, one debug line is logged
+console jar selftest outside_drop
+expect_log "dropped the cache of 1 placed jar" 3s
+mark
+console jar reload
+expect_log "no outside cache" 10s
+expect_display_block glass_pane == 3 5s
+expect_display_block nether_portal == 1
+expect_display_block gold_block == 0
+expect_no_chat "cache" 2s
+cmd jar admin info
+expect_chat "Occupants: {bot}" 3s
+expect_no_log "built from outside cache"
+
+# --- 7. out and in again: the area is loaded, the live sampling captures it again; a relog then
+# draws it from the new cache
+cmd jar exit
+expect_world_change
+wait 15t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+expect_display_block gold_block == 1 5s
+mark
+console jar reload
+expect_log "built from outside cache" 10s
+expect_display_block gold_block == 1 5s
+expect_display_block redstone_block == 1
+
+# --- 8. the cost lines of the cache (capture reads / time, file size, decode time)
+mark
+console jar selftest phases
+expect_log "SELFTEST INFO outside_cache" 3s

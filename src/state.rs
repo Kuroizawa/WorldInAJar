@@ -7,7 +7,7 @@
 //!
 //! `repo` -> `sessions` -> `interior` -> `snapshots` -> `scanner` -> `deferred` -> `palette` -> `storage` -> `tick`
 //! -> `combine` (the combine table is only ever locked on its own)
-//! -> `preview` / `mirrors` (Plan 09 / 10; each only ever locked on its own: closures never lock another state)
+//! -> `preview` / `mirrors` / `outside` (Plan 09 / 10 and the outside cache; each only ever locked on its own: closures never lock another state)
 //! -> `transfer` / `entity_transfer` / `carrier` / `isolation` (Plan 07/08; each is only ever locked on its own)
 //! -> `spectators` (Plan 11; only ever locked on its own)
 //! -> `back` (Plan 12; only ever locked on its own)
@@ -46,7 +46,7 @@ use wiaj_core::item_track::{EventLog, Pending, Table};
 use wiaj_core::transfer::Cooldowns;
 
 use crate::combine::PendingOp;
-use crate::preview::{EntityData, InteriorPreview, MirrorState, SceneId, Scene};
+use crate::preview::{EntityData, InteriorPreview, MirrorState, OutsideCacheState, SceneId, Scene};
 use crate::tick::ScheduledJob;
 
 /// Snapshot of an online player's world and pose, refreshed at most once per server tick.
@@ -535,6 +535,7 @@ struct State {
     carrier: Mutex<CarrierState>,
     isolation: Mutex<IsolationState>,
     preview: Mutex<PreviewState>,
+    outside: Mutex<OutsideCacheState>,
     mirrors: Mutex<MirrorState>,
     spectators: Mutex<SpectatorState>,
     back: Mutex<BackState>,
@@ -567,6 +568,7 @@ pub fn init(data_folder: String) -> Result<(), String> {
         carrier: Mutex::new(CarrierState::default()),
         isolation: Mutex::new(IsolationState::default()),
         preview: Mutex::new(PreviewState::default()),
+        outside: Mutex::new(OutsideCacheState::default()),
         mirrors: Mutex::new(MirrorState::default()),
         spectators: Mutex::new(SpectatorState::default()),
         back: Mutex::new(BackState::default()),
@@ -785,6 +787,16 @@ pub fn with_isolation<R>(f: impl FnOnce(&mut IsolationState) -> R) -> Option<R> 
 pub fn with_preview<R>(f: impl FnOnce(&mut PreviewState) -> R) -> Option<R> {
     let s = STATE.get()?;
     let mut guard = s.preview.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`OutsideCacheState`] (the persisted outside cache).
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function, perform file I/O or lock
+/// another state.
+pub fn with_outside<R>(f: impl FnOnce(&mut OutsideCacheState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.outside.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(&mut guard))
 }
 

@@ -15,6 +15,8 @@
 //! * [`scene`]     - the interior scene as keyed displays and its incremental diff (Plan 10);
 //! * [`mirror`]    - the mirror registry, source selection, round-robin movement (Plan 10);
 //! * [`outbox`]    - the per-tick packet budget with fairness across viewers;
+//! * [`outside_cache`] - the persisted copy of the outside around a placed jar (`WJO1`), so the
+//!   interior view can be drawn while the outside chunks are unloaded;
 //! * [`viewer`]    - viewer geometry (spec04 §7.1).
 
 pub mod diff;
@@ -23,6 +25,7 @@ pub mod interior;
 pub mod layer;
 pub mod mirror;
 pub mod outbox;
+pub mod outside_cache;
 pub mod sample;
 pub mod scene;
 pub mod transform;

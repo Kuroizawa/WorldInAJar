@@ -26,7 +26,7 @@ use crate::interior::{content, palette, scanner};
 use crate::permissions::{self, perm};
 use crate::text::{self, msg};
 use crate::tick::{self, Budget, Job};
-use crate::{combine, deferred, doomed, hooks, interior, items, recipes, selftest_back, selftest_entities, selftest_mirrors, selftest_preview, selftest_spectator, selftest_transfer, state, storage};
+use crate::{combine, deferred, doomed, hooks, interior, items, recipes, selftest_back, selftest_entities, selftest_mirrors, selftest_outside, selftest_preview, selftest_spectator, selftest_transfer, state, storage};
 
 const STEP_TICK_ADVANCES: u32 = 1;
 const STEP_WAIT_ASYNC: u32 = 2;
@@ -402,6 +402,9 @@ pub fn run(server: &Server) {
     record_check(&mut ok, &mut fail, "mirror_cycle", selftest_mirrors::check_mirror_cycle(server));
     record_check(&mut ok, &mut fail, "sleeper_flow", selftest_mirrors::check_sleeper_flow(server));
     record_check(&mut ok, &mut fail, "interior_scan_cost", selftest_mirrors::check_scan_cost(server));
+    // Outside cache checks.
+    record_check(&mut ok, &mut fail, "outside_cache_roundtrip", selftest_outside::check_roundtrip());
+    record_check(&mut ok, &mut fail, "outside_cache_idle", selftest_outside::check_idle(server));
     // Plan 11 checks.
     record_check(&mut ok, &mut fail, "spectators_roundtrip", selftest_spectator::check_roundtrip());
     record_check(&mut ok, &mut fail, "spectator_hooks", selftest_spectator::check_hooks(server));

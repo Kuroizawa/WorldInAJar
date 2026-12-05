@@ -1409,3 +1409,96 @@ refusal and in-place replacement). **Not reachable by the bot:** another player'
 items and unloaded chunks as the place of the old copy (steps 5.2–5.5 are manual; the container sweep is
 covered by `recall_container_strip`), the stale-copy click in a chest (needs a chest window), and what a
 vanilla client shows (titles, lore colours, the refresh flicker).
+
+## Fix — the outside cache: the interior view while the outside chunks are not loaded
+
+**What was wrong.** The outside seen from inside a jar was sampled only while the outside chunks
+were loaded, and the last scene lived in memory only (dropped after 6000 ticks). After a relog or a
+server restart with the player inside a jar, or whenever the area was never sampled while loaded,
+there was nothing to draw: void behind the glass. A plugin cannot read region files (the WASI
+sandbox only exposes its own data folder), cannot load chunks and must not run commands, so the
+chunk cannot be "read cold" from the world. **What was built:** the plugin keeps its **own copy of
+the surroundings of every placed jar** (`plugins/data/WorldInAJar/outside/<jar id>.wjo`: the block
+states the interior view samples, stored as block state strings) and draws the scene from it when
+the area is not loaded.
+
+When the copy is taken (always only while **every** chunk of the area is loaded):
+placement; a player entering the jar (the synchronous entry read); every rescan of an occupied jar;
+a block placed / broken inside the sampling box (about 1 s later, at most every second);
+at most once per `preview.block-refresh-ticks` while a player stands within
+`preview.exterior.viewer-distance` of the jar. Memory is bounded by `performance.outside-cache-mb`
+(default 32, 4..512). The file is deleted when the jar is picked up, deleted, combined or detached,
+and ignored (and deleted) when the jar moved, grew or the radius changed.
+
+### Manual test script
+
+1. **Capture on placement.** Place a jar on terrain with a few distinct blocks next to it. Within
+   about two seconds `plugins/data/WorldInAJar/outside/<jar id>.wjo` exists (a few hundred bytes up
+   to a few kilobytes) and, with the log at `debug`, `outside capture of jar <id>: 7154 reads ...
+   Stored` and `outside cache of jar <id> saved (N bytes ...)` appear.
+2. **Restart while inside.** Enter the jar, wait until the surroundings are drawn, then stop the server
+   (`stop`) while you are still inside and start it again. Rejoin: you are brought back into the
+   jar and, within about a second, the outside is drawn again (the same giant blocks as before). Log:
+   `outside chunks [...] are not loaded ... drawing from the outside cache` and
+   `interior scene for jar <id> built from outside cache (N blocks)`. Before the fix the glass showed
+   only void.
+3. **The area stays unloaded.** With a friend inside the jar, walk far away from it (further than the
+   server's view distance). The friend still sees the outside, unchanged.
+4. **Changes reach a friend inside.** While your friend is inside and you stand next to the jar, place or
+   break a block within 12 blocks of it: after about a second the friend's view changes (the jar's
+   outside chunks are loaded by you, so this is a live rescan; `outside capture of jar <id> ...
+   Stored` shows the copy was refreshed too). Walk away: the friend keeps the new state.
+5. **Staleness (expected).** Change a block near the jar, then leave without anybody inside or near.
+   Everything changed while nobody was within the viewer distance and no block event fired (a
+   piston, growth, fluids, `/setblock` from the console, another plugin) is unknown to the copy until
+   someone comes near again (the next refresh, at most 100 ticks after you arrive, or the entry
+   read when somebody walks into the jar).
+6. **Lifecycle.** Pick the jar up: the `.wjo` file is gone. Place it elsewhere: a new file appears.
+   Combine two jars: the combined jar gets a new file, the absorbed jar's file is gone. `/jar admin
+   delete` removes it as well.
+7. **A jar with no copy.** Stop the server, delete `outside/*.wjo`, start it and rejoin while inside a
+   jar: the surfaces (glass, panes, portal) are drawn and the outside is empty; nothing is shown in
+   chat, the log has one debug line `... there is no outside cache; showing the surfaces only`. Walk out
+   and in again: the copy is made at the entry and from then on a relog shows the outside.
+8. **A damaged file.** Overwrite a `.wjo` with garbage and restart: the server log has one `ERROR
+   Outside cache ... is corrupt and was moved to ....corrupt-<time>`; the next entry or refresh builds
+   a new one. No jar data is touched.
+9. **Cost.** `/jar selftest phases` prints `phase_times` with `outside_capture` (about 0.2 us idle) and
+   `SELFTEST INFO outside_cache: last capture N reads in X us ...`.
+
+### Cost (measured with the defaults: radius 12, jar scale 32, 1x1x1 jar, 2 ms tick budget)
+
+* **Capture**: 7154 block reads (the sampling offsets; one `get_block_state_id` each) take about 1.1 to
+  1.5 ms of read time, spread over 3 to 4 ticks by the shared tick budget (units of 512 reads, a
+  quarter of the budget). A capture that finds nothing changed writes nothing.
+* **File** (`outside/<jar id>.wjo`): 615 bytes for a flat platform, about 2.1 KB for the bot's small
+  mixed terrain, 11.8 KB for the worst synthetic pattern (a different block every 7 entries); the
+  encode takes 0.5 to 1 ms and happens at most once per second per jar, outside the capture. Memory:
+  14.3 KB per cached jar for the default radius (7154 entries x 2 bytes + overhead), so the default
+  32 MB hold about 2 000 jars.
+* **Scene from the cache**: 0.3 to 0.4 ms when the copy is in memory, 1.2 to 1.3 ms in one tick when
+  it is also read and decoded from the file first (about 0.7 ms of that is the file). The same
+  pipeline as a live sample then runs (grid, occlusion with its own LRU, selection, diff): the result is
+  identical, which `scene_from_cache_equals_scene_sampled_live` asserts.
+* **Idle** (no player near a jar, nothing changed): the phase `outside_capture` returns after two
+  checks: zero host calls, no allocation (`outside_cache_idle`). With a player near a jar it looks
+  every tenth tick and runs one capture per jar per `preview.block-refresh-ticks` (100).
+* **Block events**: while any jar is placed, the place / break handlers resolve the world name of a
+  block event (two host calls) so that a change inside a jar's box can mark the copy dirty; before,
+  they did so only while somebody was inside a jar.
+
+### Selftest lines added by this fix
+
+`outside_cache_roundtrip` (the real palette strings and file round trip, a cache of another
+placement, a corrupt file and `forget` — the corrupt file is logged as a warning in this check),
+`outside_cache_idle` (the capture phase makes zero host calls and holds nothing while no jar is
+viewed, wanted or dirty). `/jar selftest outside_drop` deletes the cache of every placed jar (used by
+the bot scenario to observe a jar that was never captured).
+
+### What the bot covers and what it cannot
+
+`scenarios/preview_interior_cold.scn` (56 assertions, see `docs/BOT_TESTING.md`). **Not reachable by
+the bot:** a real server restart (the harness cannot stop the server mid-scenario; the scenario uses
+`/jar reload`, which drops every scene and flushes the cache, and a relog, which together are what the
+expiry of a kept scene and a restart do to the scene state), two players for the "friend inside while
+somebody changes the outside" case (step 4 above), and the look of the result on a real client.

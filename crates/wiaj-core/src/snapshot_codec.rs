@@ -420,7 +420,7 @@ pub fn decode(
 }
 
 #[inline]
-fn write_varint(out: &mut Vec<u8>, mut val: u32) {
+pub(crate) fn write_varint(out: &mut Vec<u8>, mut val: u32) {
     loop {
         let mut byte = (val & 0x7F) as u8;
         val >>= 7;
@@ -445,25 +445,30 @@ const fn zigzag_decode_i32(v: u32) -> i32 {
 }
 
 #[inline]
-fn write_zigzag_i32(out: &mut Vec<u8>, v: i32) {
+pub(crate) fn write_zigzag_i32(out: &mut Vec<u8>, v: i32) {
     write_varint(out, zigzag_encode_i32(v));
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    const fn new(data: &'a [u8]) -> Self {
+    pub(crate) const fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
-    const fn remaining(&self) -> usize {
+    /// The bytes not read yet.
+    pub(crate) fn rest(&self) -> &'a [u8] {
+        self.data.get(self.pos..).unwrap_or(&[])
+    }
+
+    pub(crate) const fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.pos)
     }
 
-    fn read_u8(&mut self) -> Result<u8, CoreError> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8, CoreError> {
         let b = self
             .data
             .get(self.pos)
@@ -473,7 +478,7 @@ impl<'a> Reader<'a> {
         Ok(b)
     }
 
-    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], CoreError> {
+    pub(crate) fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], CoreError> {
         let end = self
             .pos
             .checked_add(len)
@@ -486,7 +491,7 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
-    fn read_varint(&mut self) -> Result<u32, CoreError> {
+    pub(crate) fn read_varint(&mut self) -> Result<u32, CoreError> {
         let mut result: u32 = 0;
         let mut shift: u32 = 0;
         for _ in 0..5 {
@@ -504,7 +509,7 @@ impl<'a> Reader<'a> {
         Err(CoreError::Parse("varint too long".to_owned()))
     }
 
-    fn read_zigzag_i32(&mut self) -> Result<i32, CoreError> {
+    pub(crate) fn read_zigzag_i32(&mut self) -> Result<i32, CoreError> {
         Ok(zigzag_decode_i32(self.read_varint()?))
     }
 

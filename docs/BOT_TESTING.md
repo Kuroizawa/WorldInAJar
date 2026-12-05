@@ -205,6 +205,7 @@ get a jar id (`cmd jar admin info` then `capture_chat jar_id "Id: "`).
 | `jar_portal` | per-phase tick timings (`jar selftest phases`), non-portal face ignored, walk-through enter and exit, right-click enter and inner-wall exit, teleport guard (`/tp` inside the interior world, `execute in … tp` out of it), death inside a jar → respawn inside, relog inside a jar, portal side remove / pick up / install on another face |
 | `jar_combine` | two jars, sneak-attach on a face, enter the 2x1x1 jar, break → one combined item, re-place, sneak-break the part without the portal → detached jar item |
 | `preview_interior` | the outside world seen from inside (plan 10): glass floor/ceiling, three panes and the portal, giant blocks (scale 32) at the exact offsets from the cell, a block behind a wall is culled, an unchanged scene sends nothing, the periodic rescan keeps the last scene while the outside chunks are unloaded, re-entering with nothing changed stops after the reads (`unchanged true`), re-entering after an outside block changed corrects the scene by a diff |
+| `preview_interior_cold` | the persisted outside cache: a jar far from the spawn; the placement is captured and written (`outside capture of jar`, `outside cache of jar ... saved`); inside, the scene is lost (`jar reload`) while the outside chunks are unloaded and is **built from the cache** (`built from outside cache`: all marker blocks, the occlusion cull, scale 32, the exact translations of a live sample); a relog inside shows it again; a block changed outside while the bot stands next to the jar is captured (`tick(s), Stored`) and shows after the next scene loss; `jar selftest outside_drop` + `jar reload` = a jar that was never captured: surfaces only, `no outside cache` in the log, no chat, no error; out and in again recaptures |
 | `mirrors_mobs` | mirrors (plan 10): `jar selftest mirror_demo` spawns a real cow whose scale attribute is 1/16, which moves 10+ times and is removed again; a cow through the portal, going in and out, picking the jar up and relogging leave no mirror entity behind |
 | `preview_exterior` | the exterior miniature (plan 09): blank jar = portal face only; build inside (gold, emerald, glass, barrier, a 3x3x3 stone cube with an enclosed centre) → exit → exactly the visible blocks as scaled block displays with decoded block state, scale and translation; one spawn per display; static jar = no packets; portal face flips with metadata only; walk away → removed, back → shown once; break one block → 28; pick up → removed; re-place; relog → shown again without duplicates |
 | `spectate_inspect` | plan 11, one bot: shift-right-click (`click 0 36 1 1`) a jar item -> spectator mode (the game-mode event is observed), inside the interior, `/jar exit` -> body position and survival again, inspect again and fly out of the bounds (`walk` beyond the wall) -> automatic return, quit while inspecting in creative mode and rejoin -> restored on join with creative, once more after the clean-up |
@@ -235,6 +236,14 @@ the drop). Both bots stand at the same spawn point, so `anchor` and relative coo
   (leave, change a block, enter again). A block changing while the bot watches from inside, and
   every mirror of a real player or mob (the miniature of an occupant needs an outside viewer, the
   giant of an outside player or mob needs a player outside), need two clients.
+* **The outside cache** (`preview_interior_cold`): the jar is placed 800 blocks from the spawn
+  (`cmd tp ~800 ~ ~800`, then `anchor`) so that its chunks are certainly unloaded while the bot is
+  inside. The scene is lost with `console jar reload` (it drops every scene and flushes the cache
+  file, which is what a restart or the 5 minute expiry of an abandoned scene does to the scene
+  state; a plain `reconnect` keeps the scene in memory and shows it again) and must come back from
+  the cache: `expect_log "built from outside cache"`. `console jar selftest outside_drop` deletes the
+  cache of every placed jar, i.e. makes a jar that was never captured. The harness cannot restart
+  the server itself.
 * Two bots **can** be run by hand against one server (two `wiaj-bot` processes with different
   `--name` and scenarios that wait for each other; `scripts/bot-test.sh` starts only one). That
   was done for plan 10 with `InnerBot` (inside) and `OuterBot` (outside): the outside bot saw one

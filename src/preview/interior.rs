@@ -32,6 +32,7 @@ use wiaj_core::record::JarRecord;
 use wiaj_core::scan_budget::{self, SCANNER_SHARE, UnitRequest};
 
 use crate::interior::{palette, world};
+use crate::preview::outside;
 use crate::preview::virtual_::{EntityData, EntityKind, SceneId, note_host_calls};
 use crate::state::{self, PlayerSnapshot, PreviewState};
 use crate::tick::{self, Budget};
@@ -105,6 +106,10 @@ pub struct InScene {
     /// sampling must start at once, while the outside chunks the player just left are still
     /// loaded.
     expecting: bool,
+    /// The running job was fed from the outside cache (no live reads).
+    job_from_cache: bool,
+    /// The "no outside cache at all" note was logged for this scene.
+    cold_noted: bool,
 }
 
 impl InScene {
@@ -151,6 +156,13 @@ impl InScene {
     #[must_use]
     pub const fn is_sealed(&self) -> bool {
         self.sealed
+    }
+
+    /// Whether the scene samples the outside itself right now (viewers inside, or somebody about
+    /// to enter): the outside cache's capture phase leaves such a jar alone.
+    #[must_use]
+    pub fn samples_live(&self) -> bool {
+        !self.sealed && (!self.viewers.is_empty() || self.expecting)
     }
 }
 
@@ -282,6 +294,8 @@ pub fn create_scene(
         cap_warned: false,
         waiting_for_chunks: false,
         expecting: true,
+        job_from_cache: false,
+        cold_noted: false,
     };
     // The surfaces exist at once; the outside blocks follow when the first job is done.
     for item in &surfaces {
@@ -524,6 +538,11 @@ pub fn tick_viewers(server: &Server, _budget: &mut Budget) {
                     detach_viewer(p, v);
                 }
             }
+            // Nobody is entering any jar: a kept scene samples nothing live any more (the outside
+            // cache's capture phase keeps its copy of the area current instead).
+            for s in p.interior.scenes.values_mut() {
+                s.expecting = false;
+            }
             expire_scenes(p, now);
         });
         return;
@@ -710,7 +729,38 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64) {
 }
 
 
-/// A fresh sampling job over the outside world around `origin` (offsets memoized in the state).
+/// The parameters of a sampling job over the outside world around `origin` (offsets memoized in
+/// the state).
+pub(super) fn make_params(
+    cfg: &wiaj_core::config::Config,
+    world_name: &str,
+    origin: [i32; 3],
+    scale: i32,
+    assembly: &JarAssembly,
+    min_y: i32,
+) -> JobParams {
+    let radius = cfg.preview.interior.outside_radius;
+    let (offsets, key) = state::with_preview(|p| {
+        let offsets = p.interior.offsets.get(radius, assembly.width(), assembly.height(), assembly.depth());
+        (offsets, occlusion_key(world_name, origin, radius, scale, assembly))
+    })
+    .unwrap_or_else(|| (Arc::from(Vec::new()), 0));
+    let occ = &cfg.preview.interior.occlusion;
+    JobParams {
+        assembly: assembly.clone(),
+        scale,
+        radius,
+        origin,
+        min_y,
+        max_y: min_y.saturating_add(WORLD_HEIGHT),
+        max_blocks: usize::try_from(cfg.preview.interior.max_blocks.max(0)).unwrap_or(0),
+        occlusion: occ.enabled.then_some((occ.eye_spacing, occ.max_eye_points)),
+        offsets,
+        key,
+    }
+}
+
+/// A fresh sampling job over the outside world around `origin`.
 fn make_job(
     cfg: &wiaj_core::config::Config,
     world_name: &str,
@@ -720,28 +770,7 @@ fn make_job(
     min_y: i32,
     prev: Option<Arc<Vec<u16>>>,
 ) -> InteriorJob {
-    let radius = cfg.preview.interior.outside_radius;
-    let (offsets, key) = state::with_preview(|p| {
-        let offsets = p.interior.offsets.get(radius, assembly.width(), assembly.height(), assembly.depth());
-        (offsets, occlusion_key(world_name, origin, radius, scale, assembly))
-    })
-    .unwrap_or_else(|| (Arc::from(Vec::new()), 0));
-    let occ = &cfg.preview.interior.occlusion;
-    InteriorJob::new(
-        JobParams {
-            assembly: assembly.clone(),
-            scale,
-            radius,
-            origin,
-            min_y,
-            max_y: min_y.saturating_add(WORLD_HEIGHT),
-            max_blocks: usize::try_from(cfg.preview.interior.max_blocks.max(0)).unwrap_or(0),
-            occlusion: occ.enabled.then_some((occ.eye_spacing, occ.max_eye_points)),
-            offsets,
-            key,
-        },
-        prev,
-    )
+    InteriorJob::new(make_params(cfg, world_name, origin, scale, assembly, min_y), prev)
 }
 
 /// Longest the synchronous first read of a scene may take (a designed exception to the tick
@@ -801,6 +830,12 @@ pub fn prepare_entry(server: &Server, rec: &JarRecord) {
         reads = reads.saturating_add(made as u64);
     }
     drop(outside);
+    if job.stage() != Stage::Read {
+        // The area was read completely, live: the outside cache keeps this copy (the player is
+        // about to leave these chunks).
+        let layout = outside::layout_of_job(rec.world(), rec.outside_origin(), cfg.preview.interior.outside_radius, rec.scale(), rec.assembly(), &job);
+        outside::note_read(id, layout, job.states());
+    }
     let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     state::with_scanner(|s| s.read_cost.observe(u32::try_from(reads).unwrap_or(u32::MAX), ns));
     state::with_tick(|t| t.exempt_ns = t.exempt_ns.saturating_add(ns));
@@ -836,20 +871,43 @@ struct Ctx {
     surfaces: Vec<InteriorItem>,
     prev: Option<Arc<Vec<u16>>>,
     viewer_pos: [f64; 3],
+    /// The job taken from the scene was fed from the outside cache.
+    from_cache: bool,
 }
 
-struct Run {
+/// The read allowance of one tick (budget share, configured cap, starvation guard).
+pub(super) struct Run {
     started: Instant,
     share_ns: u64,
     config_cap: u32,
     reads_used: u32,
-    scanned_any: bool,
-    denied: bool,
+    pub(super) scanned_any: bool,
+    pub(super) denied: bool,
     starved_ticks: u32,
 }
 
 impl Run {
-    fn may_start_unit(&mut self, budget: &Budget) -> bool {
+    /// A tick's allowance: `share` of the whole budget, at most `config_cap` reads, and one unit
+    /// regardless after `starved_ticks` ticks that could not afford any.
+    pub(super) fn new(budget: &Budget, share: f64, config_cap: u32, starved_ticks: u32) -> Self {
+        Self {
+            started: Instant::now(),
+            share_ns: (budget.total().as_nanos() as f64 * share) as u64,
+            config_cap,
+            reads_used: 0,
+            scanned_any: false,
+            denied: false,
+            starved_ticks,
+        }
+    }
+
+    /// Records `reads` reads made.
+    pub(super) fn used(&mut self, reads: u32) {
+        self.reads_used = self.reads_used.saturating_add(reads);
+        self.scanned_any = true;
+    }
+
+    pub(super) fn may_start_unit(&mut self, budget: &Budget) -> bool {
         let used_ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let remaining_ns = u64::try_from(budget.remaining().as_nanos()).unwrap_or(u64::MAX);
         let cost = state::with_scanner(|s| s.read_cost).unwrap_or_default();
@@ -902,19 +960,17 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
     }
     let interior_world = world::world_name();
     let starved = state::with_preview(|p| p.interior.starved_ticks).unwrap_or(0);
-    let mut run = Run {
-        started: Instant::now(),
-        share_ns: (budget.total().as_nanos() as f64 * SHARE) as u64,
-        config_cap: u32::try_from(cfg.performance.snapshot_reads_per_tick.max(1024)).unwrap_or(16_384),
-        reads_used: 0,
-        scanned_any: false,
-        denied: false,
-        starved_ticks: starved,
-    };
+    let mut run = Run::new(
+        budget,
+        SHARE,
+        u32::try_from(cfg.performance.snapshot_reads_per_tick.max(1024)).unwrap_or(16_384),
+        starved,
+    );
     let mut chunk_cache: HashMap<(String, i32, i32), bool> = HashMap::new();
     let mut pure_floor = MIN_PURE_UNITS;
 
     for jid in todo {
+        let job_t0 = Instant::now();
         // Take the running job out of the scene or start a new one.
         let taken = state::with_preview(|p| {
             let scene = p.interior.scenes.get_mut(&jid)?;
@@ -927,6 +983,7 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                 surfaces: scene.surfaces.clone(),
                 prev: scene.prev_states.clone(),
                 viewer_pos: [0.0; 3],
+                from_cache: scene.job_from_cache,
             };
             if let Some(job) = scene.job.take() {
                 return Some((Work::Resume(Box::new(job)), ctx));
@@ -954,6 +1011,7 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
             continue;
         };
 
+        let mut from_cache = matches!(work, Work::Resume(_)) && ctx.from_cache;
         let mut job = match work {
             Work::Resume(job) => *job,
             Work::Start => {
@@ -977,31 +1035,69 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                 }
             }
             if !all_loaded {
-                // Keep the last scene; try again at the next refresh.
-                state::with_preview(|p| {
-                    if let Some(s) = p.interior.scenes.get_mut(&jid) {
-                        s.job = None;
-                        s.waiting_for_chunks = true;
+                // The outside is not loaded: draw it from the plugin's own persisted copy of the
+                // area (it cannot read region files), if one exists.
+                let layout = outside::layout_of_job(&ctx.world, ctx.origin, cfg.preview.interior.outside_radius, ctx.scale, &ctx.assembly, &job);
+                let cached = outside::lookup(jid, &layout, job.offsets());
+                let fed = cached.and_then(|states| {
+                    if job.cursor() != 0 {
+                        // A half-read job (the chunks went away meanwhile) starts over from the cache.
+                        let min_y = outside.get_min_y();
+                        note_host_calls(1);
+                        job = make_job(&cfg, &ctx.world, ctx.origin, ctx.scale, &ctx.assembly, min_y, ctx.prev.clone());
                     }
+                    job.load_states(&states).then_some(())
                 });
+                if fed.is_none() {
+                    // No copy (never captured, or another layout): keep the last scene, try again
+                    // at the next refresh. One debug line per scene, nothing for the player.
+                    let first = state::with_preview(|p| {
+                        p.interior.scenes.get_mut(&jid).is_some_and(|s| {
+                            s.job = None;
+                            s.waiting_for_chunks = true;
+                            !std::mem::replace(&mut s.cold_noted, true)
+                        })
+                    })
+                    .unwrap_or(false);
+                    if first {
+                        debug!(
+                            "interior preview of jar {jid}: outside chunks {missing:?} of '{}' are not loaded and there is no outside cache; showing the surfaces only (tick {now})",
+                            ctx.world
+                        );
+                    }
+                    debug!(
+                        "interior preview of jar {jid}: outside chunks {missing:?} of '{}' are not loaded at tick {now}; keeping the last scene",
+                        ctx.world
+                    );
+                    continue;
+                }
+                from_cache = true;
                 debug!(
-                    "interior preview of jar {jid}: outside chunks {missing:?} of '{}' are not loaded at tick {now}; keeping the last scene",
+                    "interior preview of jar {jid}: outside chunks {missing:?} of '{}' are not loaded at tick {now}; drawing from the outside cache",
                     ctx.world
                 );
-                continue;
-            }
-            state::with_preview(|p| {
-                if let Some(s) = p.interior.scenes.get_mut(&jid) {
-                    s.waiting_for_chunks = false;
-                    if s.job_started == 0 || job.cursor() == 0 {
+                state::with_preview(|p| {
+                    if let Some(s) = p.interior.scenes.get_mut(&jid) {
+                        s.waiting_for_chunks = false;
                         s.job_started = now;
+                        s.cold_noted = false;
                     }
-                }
-            });
+                });
+            } else {
+                state::with_preview(|p| {
+                    if let Some(s) = p.interior.scenes.get_mut(&jid) {
+                        s.waiting_for_chunks = false;
+                        if s.job_started == 0 || job.cursor() == 0 {
+                            s.job_started = now;
+                        }
+                    }
+                });
+            }
         }
 
         // Reads: units of 512, each checked against the budget and the measured cost.
         let mut reads_this_job = 0u32;
+        let reading_live = job.stage() == Stage::Read && !from_cache;
         while job.stage() == Stage::Read {
             if !run.may_start_unit(budget) {
                 break;
@@ -1017,13 +1113,17 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
             let made_u32 = u32::try_from(made).unwrap_or(u32::MAX);
             let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             state::with_scanner(|s| s.read_cost.observe(made_u32, ns));
-            run.reads_used = run.reads_used.saturating_add(made_u32);
-            run.scanned_any = true;
+            run.used(made_u32);
             reads_this_job = reads_this_job.saturating_add(made_u32);
             note_host_calls(u64::from(made_u32));
             state::with_preview(|p| p.interior.reads_total = p.interior.reads_total.saturating_add(u64::from(made_u32)));
         }
         drop(outside);
+        if reading_live && job.stage() != Stage::Read {
+            // Every state was read live: the outside cache keeps the newest copy.
+            let layout = outside::layout_of_job(&ctx.world, ctx.origin, cfg.preview.interior.outside_radius, ctx.scale, &ctx.assembly, &job);
+            outside::note_read(jid, layout, job.states());
+        }
 
         // Pure stages in slices.
         if job.stage() == Stage::Facts {
@@ -1099,6 +1199,7 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                 if let Some(s) = p.interior.scenes.get_mut(&jid) {
                     s.prev_states = Some(states);
                     s.job = None;
+                    s.job_from_cache = false;
                     if warn_now {
                         s.cap_warned = true;
                     }
@@ -1113,6 +1214,19 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                 "interior preview of jar {jid}: {} reads, {} blocks, {} ticks, cache hit {}, unchanged {}",
                 report.reads, report.blocks, report.ticks, report.cache_hit, report.unchanged
             );
+            if from_cache {
+                outside::note_scene_from_cache(report.unchanged);
+                if report.unchanged {
+                    debug!("interior scene for jar {jid} already matches the outside cache");
+                } else {
+                    debug!(
+                        "interior scene for jar {jid} built from outside cache ({} blocks, {} us of this tick, {} tick(s))",
+                        report.blocks,
+                        job_t0.elapsed().as_micros(),
+                        report.ticks
+                    );
+                }
+            }
             if warn_now {
                 warn!(
                     "Jar {jid} has more visible blocks than preview.interior.max-blocks ({}); the outside view is truncated.",
@@ -1123,6 +1237,7 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
             state::with_preview(|p| {
                 if let Some(s) = p.interior.scenes.get_mut(&jid) {
                     s.job = Some(job);
+                    s.job_from_cache = from_cache;
                 }
             });
         }
