@@ -18,7 +18,7 @@ Status legend: **1:1** same behavior · **ADAPTED** same user-visible feature, d
 | D4 | Handlers stall the server tick; one guest call at a time; no threads; no timeouts; a panic or host error kills the plugin. | No `player-move-event`, no packet events. One repeating 1-tick task drives everything through budgeted work queues (block reads/writes, packets, occlusion tracing are all sliced by count **and** by elapsed time). All code is panic-free (`Result`/`Option`, checked arithmetic, no indexing without bounds checks). "Async" Java work becomes incremental state machines. |
 | D5 | `send_packet` supports spawn-entity, entity-metadata (raw bytes), remove-entities, relative moves; **drops** teleport-entity, update-attributes (scale), player-info, equipment, bundles. Packet interception exists but is untyped, cancel-only and per-packet expensive. Real entities spawned through the API are living, accept the scale attribute (verified on the server: zombie, villager, pig, armor stand, mannequin; 0.03125 and 16 both accepted), can have AI disabled, be teleported and removed. | One preview backend, no `entity-preview` switch. **Blocks**: per-viewer client-side block displays via raw packets (scaled through display metadata). **Entities and players**: real NPC entities spawned by the plugin as mirrors — same entity type as the source (players → `mannequin`), scale attribute set through the API, AI off, no gravity, invulnerable, silent, moved every tick. Mirrors are tagged with entity custom data and swept on load and periodically so a crash never leaves orphans. No packet interception. Bedrock clients get no block previews. |
 | D6 | Recipe outputs keep only item id + count. | Recipes output marker items (`minecraft:structure_void` → World Jar, `minecraft:debug_stick` → Jar Portal Side) that are converted into the real custom items by an inventory sweep right after crafting. |
-| D7 | No API to drop an item stack, read an item entity's stack, or write the cursor item. | Items are delivered straight into inventories; when there is no room the action is refused (never lost, never duplicated). Features that need item entities are PARTIAL/DROPPED (see table). |
+| D7 | No direct API to drop an item stack, read an item entity's stack, or write the cursor item. Verified workarounds (`docs/port/research/pumpkin-workarounds.md`): **drop** = spawn a helper mob holding the stack and kill it with a guaranteed drop chance (the real stack is dropped, nothing re-serialized; works in unloaded chunks and custom worlds); **read** = a helper mob with pick-up enabled collects the item entity and the plugin reads its hand (needs a ticking chunk and the global `mobGriefing` rule), or one `execute if data entity` test to recognize a jar item; **cursor** cannot be written at all. | Items are real again: jars and other stacks can be dropped at a position, item entities reaching a portal are captured and re-dropped (or put into a hopper) on the other side, deliveries into unloaded places go through D12. The cursor gesture is replaced by "hover the jar and press a hotbar key (1–9) or F". Nothing is ever duplicated or lost: the source is removed only after the destination write succeeded. |
 | D8 | `player-interact-event` has no face/hand/item and can fire 1–4 times per click; event priority is ignored. | Clicks are resolved with `player.ray_trace_block` and de-duplicated per player per tick. |
 | D9 | Game rules, weather and spawn are shared by all worlds (`level_info` is global). | `interior.mob-spawning` and interior weather isolation cannot be per-world → PARTIAL. |
 | D10 | Permission nodes must be `"<plugin name>:<node>"`. GourdPerms only calls `player.set_permission`. | Nodes are `WorldInAJar:enter` etc., registered with defaults via the built-in API. That is the whole (soft) GourdPerms integration: no dependency entry, works with or without it. |
@@ -31,13 +31,13 @@ Status legend: **1:1** same behavior · **ADAPTED** same user-visible feature, d
 | Java feature | Status | Notes |
 |---|---|---|
 | World Jar item (glass, name, lore with footprint + occupants, unstackable, PDC id/scale/parts) | 1:1 | custom data via `set_custom_data`; `max_stack_size=1` component |
-| Legacy 4-int `jar_parts` decoding | DROPPED | no legacy items exist on Pumpkin |
+| Legacy 4-int `jar_parts` decoding | 1:1 | kept for completeness |
 | Jar Portal Side item | 1:1 | |
 | Crafting recipes (7 glass U-shape; 2×2 panes) | ADAPTED | D6 marker conversion |
 | Jars rejected as crafting/anvil ingredients | ADAPTED | recipes match item type only → sweep restores/refuses; see plan 02 |
 | Anvil rename persists jar name | ADAPTED | name read from the item whenever the plugin sees it (place, sweep) |
 | Lore occupant refresh (`JarItemLoreService`) | 1:1 | throttled |
-| Jar item entities never merge | DROPPED | unstackable items do not merge; no stack access anyway |
+| Jar item entities never merge | ADAPTED | guaranteed by `max_stack_size=1` (unstackable items never merge) |
 
 ### Commands and permissions
 | Java feature | Status | Notes |
@@ -52,22 +52,22 @@ Status legend: **1:1** same behavior · **ADAPTED** same user-visible feature, d
 |---|---|---|
 | Shared void interior world, spiral cell layout, stride/gap/base-y | 1:1 | D1/D3 |
 | Barrier shell per assembly (`InteriorBoundary`) | ADAPTED | built by generator from blueprint |
-| Built/boundary bedrock markers, repair job | DROPPED | not needed (D2) |
+| Built/boundary bedrock markers, repair job | ADAPTED | purpose (know a cell is built and current) is served by the generator, which is always authoritative |
 | Budgeted world job queue | ADAPTED | used for snapshot scans and live-cell edits only |
 | Region copy on combine/detach (blocks) | ADAPTED | snapshot → blueprint → generator |
 | Region copy of block entities (chest contents…) | ADAPTED | NBT captured in snapshot, applied after first load of the new cell |
 | Region copy moves non-player entities | ADAPTED | entities are part of the interior snapshot (captured while the jar is occupied); the new cell gets them as deferred spawns (D12) |
 | Destroy old cell (wipe) | ADAPTED | old cell index is abandoned (never reused); snapshot file deleted |
 | Sessions, entry/exit locations, occupants | 1:1 | persisted (D3) |
-| Mob spawning toggle | ADAPTED | game rule is global (D9) → natural spawns inside the interior world are cancelled through the entity-spawn event when `interior.mob-spawning=false` |
+| Mob spawning toggle | ADAPTED | natural spawns fire no cancellable event → when `interior.mob-spawning=false` the interior world is generated with the void biome (empty spawn lists, no rain); applies to cells generated after the change |
 | Interior weather lock | ADAPTED | per-player clear weather for occupants instead of a world rule |
-| Chunk tickets | DROPPED | D1 |
+| Chunk tickets | ADAPTED | purpose (work on unloaded cells) is served by snapshots + deferred queue (D2, D12) |
 
 ### Placing, breaking, portals, combining
 | Java feature | Status | Notes |
 |---|---|---|
 | Place jar item → glass footprint, portal faces player | 1:1 | |
-| Break glass → whole jar picked up; sneak-break → detach part | ADAPTED | item goes to inventory (D7); refused with message when full |
+| Break glass → whole jar picked up; sneak-break → detach part | 1:1 | the jar item drops at the block like in Java (D7 drop) |
 | Interior boundary unbreakable | 1:1 | |
 | Right-click portal face → enter; right-click interior wall → exit | 1:1 | D8 ray trace |
 | Doorway clogged check (`DoorwayCollision`) | 1:1 | collision shapes from `get_block_state` |
@@ -82,9 +82,9 @@ Status legend: **1:1** same behavior · **ADAPTED** same user-visible feature, d
 |---|---|---|
 | Players walking through the portal (both directions), cooldowns | ADAPTED | tick-polled positions instead of move events |
 | Carried jar: exit ejects to carrier / starts spectating | 1:1 | |
-| Living entities walking through portals | ADAPTED | host cannot move non-players across worlds → capture state, remove, respawn on the other side; when the destination chunk is unloaded the spawn is deferred (D12) |
-| Item entities through portals, hopper delivery | DROPPED | D7 |
-| Cursor item → carried jar insertion | DROPPED | D7 (no cursor write) |
+| Living entities walking through portals | ADAPTED | host cannot move non-players across worlds → re-created on the other side with everything the API exposes (name, health, equipment, age, colour, owner, profession…); villager trades, wolf variant, effects and the UUID are lost; unloaded destination → D12 |
+| Item entities through portals, hopper delivery | ADAPTED | D7 capture + re-drop; hopper touching the inside of the portal receives first (container API); unloaded destination → D12 |
+| Cursor item → carried jar insertion | ADAPTED | cursor cannot be written → hover the carried jar and press 1–9 / F to send that slot's stack into the jar |
 | `realWorldAnchor` (placed / carried / container / dropped) | ADAPTED | dropped-item anchor = last known position, refreshed whenever the item is seen again |
 
 ### Isolation
@@ -101,11 +101,11 @@ Status legend: **1:1** same behavior · **ADAPTED** same user-visible feature, d
 | Exterior portal face marker | 1:1 | |
 | Interior view of outside blocks, floor, wall surfaces | ADAPTED | best effort when outside chunks are loaded; last scene cached |
 | Occlusion culling (`PreviewOcclusion`) | 1:1 | traced incrementally under a time budget |
-| Occupant / outside-player markers | ADAPTED | D5: real scaled `mannequin` NPCs (skin depends on Pumpkin honoring the mannequin profile — to be verified in game; falls back to the default skin) |
+| Occupant / outside-player markers | ADAPTED | D5: real scaled `mannequin` NPCs; the skin is sent per viewer as a metadata packet carrying the player's profile (to be verified in game; default skin otherwise) |
 | Sleeping bodies for spectators | PARTIAL | marker only |
 | `entity-preview: protocol` (mirror of real mobs/entities into the other view) | ADAPTED | D5: real scaled NPC mirrors polled each tick instead of packet interception; this is the only backend, the `entity-preview` key is ignored |
 | Viewer distance, caps, update/refresh tick settings | 1:1 | |
-| Distant Horizons integration | DROPPED | no DHSupport on Pumpkin |
+| Distant Horizons integration | ADAPTED | the plugin speaks the DH server protocol itself on the `distant_horizons:msg` channel and caps LOD distance while a player is inside (to be verified with a DH client) |
 
 ### Spectating and recall
 | Java feature | Status | Notes |
