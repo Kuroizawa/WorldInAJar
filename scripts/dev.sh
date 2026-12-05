@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Development helper for the World in a Jar Pumpkin plugin.
-#   scripts/dev.sh test          - native unit tests of the pure crate (wiaj-core)
+#   scripts/dev.sh test          - native unit tests of the pure crate (wiaj-core), release profile
 #   scripts/dev.sh build         - release build of the wasm plugin
 #   scripts/dev.sh deploy        - build + copy the wasm into run/plugins/
 #   scripts/dev.sh smoke [secs]  - deploy, boot the server headless, feed console commands
@@ -16,7 +16,7 @@ HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
 cmd="${1:-}"; shift || true
 case "$cmd" in
   test)
-    cd "$ROOT" && cargo test -p wiaj-core --target "$HOST_TARGET" "$@"
+    cd "$ROOT" && cargo test --release -p wiaj-core --target "$HOST_TARGET" "$@"
     ;;
   build)
     cd "$ROOT" && cargo build --release

@@ -93,6 +93,9 @@ src/items.rs  src/commands/  src/interior/  src/listener/  src/preview/  src/spe
 Naming: Rust module per Java service, same method names in snake_case where practical, so a
 reviewer can diff behavior against the spec.
 
+- **R13 Always the release profile.** Every cargo invocation uses `--release` (`scripts/dev.sh`
+  already does): tests, clippy, builds. Never build the debug profile and never run `cargo clean`.
+
 ## 5. Testing without a client
 No Minecraft client can join during your task. Therefore:
 - Everything testable as pure logic must be in `wiaj-core` with tests (port the Java tests 1:1).

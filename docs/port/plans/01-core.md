@@ -209,7 +209,7 @@ functions may allocate freely (called once per user action).
 ## Acceptance
 1. `scripts/dev.sh test` passes; test count ≥ the number of Java test cases in spec01 (state both
    numbers in your report).
-2. `cargo build --release` at the workspace root succeeds with zero warnings; `cargo clippy -p
+2. `cargo build --release` at the workspace root succeeds with zero warnings; `cargo clippy --release -p
    wiaj-core --target "$(rustc -vV | sed -n 's/^host: //p')" -- -D warnings` passes (install
    nothing; if clippy is unavailable say so).
 3. `grep -rn "unwrap()\|expect(\|panic!\|unreachable!\|todo!" crates/wiaj-core/src` shows hits
