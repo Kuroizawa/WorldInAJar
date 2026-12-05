@@ -356,6 +356,9 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
     let mut foreign_arrivals: Vec<(PlayerId, JarId)> = Vec::new();
     let mut illegal_exits: Vec<(PlayerId, Session)> = Vec::new();
     let mut left_ids: Vec<PlayerId> = Vec::new();
+    // Plan 11: players in plugin-driven spectator mode are legitimately in a foreign world or
+    // outside every jar; the isolation follow-ups leave them alone (empty list most of the time).
+    let spectating = crate::spectator::recovery_ids();
 
     for snap in &players {
         if !budget.time_left() {
@@ -391,7 +394,7 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                     }
                     // Plan 07 D1 fallback: a player appears in a jar without a session and
                     // without a permitted teleport -> the guard did not see the move.
-                    if prev_jar.is_none() && !policy::is_permitted(snap.id) {
+                    if prev_jar.is_none() && !policy::is_permitted(snap.id) && !spectating.contains(&snap.id) {
                         foreign_arrivals.push((snap.id, jar_id));
                     }
                     inside_ids.push(snap.id);
@@ -404,7 +407,7 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                 None => {
                     // Plan 06 C2: a player standing in an abandoned cell that is being relocated
                     // keeps their session until the relocation teleport lands.
-                    if crate::combine::is_relocating_position(snap.pos) {
+                    if crate::combine::is_relocating_position(snap.pos) || spectating.contains(&snap.id) {
                         continue;
                     }
                     // Player is in the interior world outside every jar cell: keep no session.
@@ -433,7 +436,7 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                     let jar = session.jar;
                     // Plan 07 D1 fallback: a confirmed occupant is outside without a permitted
                     // exit -> remember the session so the move can be undone after the loop.
-                    if confirmed {
+                    if confirmed && !spectating.contains(&snap.id) {
                         illegal_exits.push((snap.id, session));
                     }
                     Some(jar)
@@ -642,6 +645,12 @@ impl EventHandler<PlayerJoinEvent> for InteriorJoinHandler {
     ) -> pumpkin_plugin_api::events::EventData<PlayerJoinEvent> {
         crate::lore::refresh_player(&server, &event.player);
         let player_id = state::player_id_from_uuid(event.player.get_id());
+        // §A.9 step 2: a player with a spectator recovery skips the session restore; the
+        // recovery brings them back (and decides whether they are inside a jar afterwards).
+        if crate::hooks::spectator::has_recovery(player_id) {
+            crate::hooks::spectator::on_join(player_id);
+            return event;
+        }
         // A persisted session is "pending" until the restore teleport landed: without this the
         // 5-tick session sync would drop it (the player joins in the default world) before
         // `Job::RestoreSession` runs (Plan 07 D6, spec03 §A.9).

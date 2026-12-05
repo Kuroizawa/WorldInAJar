@@ -1,0 +1,127 @@
+# Plan 11 (two bots): the OCCUPANT (WiajBot2) of spectate_follow.scn. See there.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+console tellraw @a "SYNC_B_READY"
+anchor
+expect_chat "SYNC_A_PLACED" 60s
+move ~0.5 ~ ~0.5
+wait 10t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+save_pos inside
+console tellraw @a "SYNC_B_INSIDE"
+expect_chat "SYNC_A_CARRYING" 60s
+wait 10t
+expect_gamemode survival 1s
+
+# --- start following: right-click the interior exit wall of the carried jar
+mark
+use_on $inside:0,1,1.5 north
+expect_gamemode spectator
+expect_chat "You are now inside the player carrying this jar. Sneak to return."
+expect_world_change
+expect_camera other
+expect_near ~0.5 ~ ~0.5 3
+wait 10t
+expect_log "follows"
+console tellraw @a "SYNC_B_SPECTATING1"
+expect_chat "SYNC_A_MOVED" 40s
+wait 10t
+expect_camera other 1s
+# cost of a follower: at most 4 host calls per tick (the plugin prints SELFTEST FAIL above that)
+console jar selftest phases
+expect_log "SELFTEST INFO spectator_calls"
+expect_no_log "SELFTEST FAIL"
+
+# --- round 1: sneak returns inside the jar in the original game mode
+mark
+sneak on
+expect_chat "You returned inside the jar."
+expect_gamemode survival
+expect_world_change
+sneak off
+wait 10t
+expect_far ~0.5 ~ ~0.5 64
+cmd jar admin info
+expect_chat "State: carried as an item"
+expect_entities mannequin == 0 8s         # the sleeping stand-in of the body is gone again
+console tellraw @a "SYNC_B_RETURNED1"
+
+# --- round 2: the carrier drops the jar
+wait 10t
+mark
+use_on $inside:0,1,1.5 north
+expect_gamemode spectator
+expect_world_change
+expect_camera other
+wait 10t
+console tellraw @a "SYNC_B_SPECTATING2"
+expect_chat "You returned inside the jar." 40s   # the carrier's drop returns B at once
+expect_gamemode survival
+console tellraw @a "SYNC_B_RETURNED2"
+expect_chat "SYNC_A_CARRYING2" 40s
+
+# --- round 2b: quit while following, rejoin: restored on join
+wait 10t
+mark
+use_on $inside:0,1,1.5 north
+expect_gamemode spectator
+expect_world_change
+wait 10t
+console tellraw @a "SYNC_B_SPECTATING2B"
+wait 10t
+reconnect 1s
+expect_chat "You returned inside the jar." 10s
+expect_gamemode survival
+wait 10t
+cmd jar admin info
+expect_chat "State: carried as an item"
+console tellraw @a "SYNC_B_RETURNED2B"
+
+# --- round 3: /jar exit while following
+wait 10t
+mark
+use_on $inside:0,1,1.5 north
+expect_gamemode spectator
+expect_world_change
+wait 10t
+console tellraw @a "SYNC_B_SPECTATING3"
+expect_chat "SYNC_A_READY3" 40s
+cmd jar exit
+expect_chat "You returned inside the jar."
+expect_gamemode survival
+console tellraw @a "SYNC_B_RETURNED3"
+
+# --- round 4: the carrier places the jar
+wait 10t
+mark
+use_on $inside:0,1,1.5 north
+expect_gamemode spectator
+expect_world_change
+wait 10t
+console tellraw @a "SYNC_B_SPECTATING4"
+expect_chat "You returned inside the jar." 40s
+expect_gamemode survival
+expect_world_change
+wait 10t
+cmd jar admin info
+expect_chat "State: placed at"
+console tellraw @a "SYNC_B_RETURNED4"
+
+# --- round 5: the carrier picked the jar up again and quits
+expect_chat "SYNC_A_CARRYING5" 40s
+wait 10t
+mark
+use_on $inside:0,1,1.5 north
+expect_gamemode spectator
+expect_world_change
+wait 10t
+console tellraw @a "SYNC_B_SPECTATING5"
+expect_chat "You returned inside the jar." 15s
+expect_gamemode survival
+cmd jar admin info
+expect_chat "State: carried as an item"
+expect_connected 1s

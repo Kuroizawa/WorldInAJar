@@ -184,7 +184,12 @@ impl CommandHandler for AdminExitHandler {
             return Ok(1);
         };
 
-        // Spectator recovery restore will be hooked in before force-exit in a later plan.
+        // §C.2 / JarCommand: a spectator return point is restored before anything else.
+        let pid = state::player_id_from_uuid(player.get_id());
+        if crate::spectator::has_recovery(pid) {
+            crate::spectator::restore_player(&server, pid);
+            return Ok(1);
+        }
         if player.get_world().get_name() != interior::world_name() {
             text::send_player(&player, msg::NOT_INSIDE_JAR);
             return Ok(1);

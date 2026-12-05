@@ -25,6 +25,8 @@ pub const JARS_FILE: &str = "jars.json";
 pub const SESSIONS_FILE: &str = "sessions.json";
 /// Persisted deferred-action queue file name under the plugin data folder.
 pub const DEFERRED_FILE: &str = "deferred.json";
+/// Persisted spectator return points (Plan 11, spec03 §C.12).
+pub const SPECTATORS_FILE: &str = "spectators.json";
 /// Journal of in-flight structural operations (Plan 07 F).
 pub const PENDING_OPS_FILE: &str = "pending_ops.json";
 /// Subdirectory under the plugin data folder holding binary `cells/<cell>.wjs` snapshots.
@@ -376,6 +378,63 @@ pub fn load_sessions() {
             state::with_sessions(|s| *s = Sessions::new());
         }
     }
+}
+
+/// Loads `spectators.json` into the spectator state (Plan 11, spec03 §C.12).
+///
+/// - Missing file: no recoveries.
+/// - Valid file: every valid entry is installed, every invalid entry is skipped with the warning
+///   `Skipping invalid spectator recovery <key>: <message>`.
+/// - Unparseable file: quarantined (`*.corrupt-<unix time>`), an error is logged, and no recovery
+///   is loaded (R8: the file is never overwritten while it is unreadable).
+///
+/// `default_world` is the first world's name (the default of `fallback.world`).
+pub fn load_spectators(default_world: &str) -> usize {
+    use wiaj_core::spectator_codec;
+    let loaded = match read_text(SPECTATORS_FILE) {
+        Ok(None) => spectator_codec::Decoded::default(),
+        Ok(Some(text)) => match spectator_codec::decode(&text, default_world) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                let moved_to = match quarantine(SPECTATORS_FILE) {
+                    Ok(new_name) => new_name,
+                    Err(q_err) => {
+                        error!("Failed to quarantine corrupt {SPECTATORS_FILE}: {q_err}");
+                        format!("{SPECTATORS_FILE} (quarantine failed)")
+                    }
+                };
+                error!(
+                    "{SPECTATORS_FILE} is corrupt and was moved to {moved_to}; no spectator return points were loaded ({err})"
+                );
+                spectator_codec::Decoded::default()
+            }
+        },
+        Err(err) => {
+            error!("Failed to read {SPECTATORS_FILE}: {err}; no spectator return points were loaded");
+            spectator_codec::Decoded::default()
+        }
+    };
+    for warning in &loaded.warnings {
+        warn!("{warning}");
+    }
+    let count = loaded.recoveries.len();
+    state::with_spectators(|s| {
+        s.recoveries = loaded.recoveries;
+        s.active.clear();
+        s.validation_after.clear();
+    });
+    count
+}
+
+/// Writes `spectators.json` **synchronously** (`.tmp` + fsync + rename): the return point must be
+/// on disk before the player's game mode or position changes (spec03 §C.3 step 5, §D 7).
+/// `Err` = the file could not be written (logged as `Could not save spectators.json: <msg>`).
+pub fn save_spectators() -> io::Result<()> {
+    let text = state::with_spectators(|s| wiaj_core::spectator_codec::encode(&s.recoveries))
+        .ok_or_else(|| io::Error::other("plugin state is not initialized"))?;
+    write_atomic(SPECTATORS_FILE, &text).inspect_err(|err| {
+        error!("Could not save {SPECTATORS_FILE}: {err}");
+    })
 }
 
 /// Loads `deferred.json` into global state (Plan 04 E5).

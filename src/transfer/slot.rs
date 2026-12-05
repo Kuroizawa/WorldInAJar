@@ -66,10 +66,18 @@ pub fn source_slot(button: i32) -> Option<u8> {
 
 impl EventHandler<InventoryClickEvent> for SlotInsert {
     fn handle(&self, server: Server, mut event: EventData<InventoryClickEvent>) -> EventData<InventoryClickEvent> {
-        if event.cancelled || event.window_type.is_some() || !matches!(event.click_type, ClickType::NumberKey) {
+        if event.cancelled || event.window_type.is_some() {
             return event;
         }
-        if on_swap_click(&server, &event) {
+        // `NumberKey`: hover a carried jar and press a hotbar key / F (plan 08). `ShiftRight`: a
+        // shift-right click on a jar item in the own inventory inspects it (plan 11, spec03 §A.26
+        // step 3). Both consume (cancel) the click.
+        let consumed = match event.click_type {
+            ClickType::NumberKey => on_swap_click(&server, &event),
+            ClickType::ShiftRight => crate::spectator::on_inventory_click(&event),
+            _ => false,
+        };
+        if consumed {
             event.cancelled = true;
         }
         event

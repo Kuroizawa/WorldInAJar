@@ -56,6 +56,8 @@ pub mod sessions;
 pub mod shell;
 pub mod snapshot;
 pub mod snapshot_codec;
+pub mod spectator_codec;
+pub mod spectator_logic;
 pub mod spectator_recovery;
 pub mod transfer;
 pub mod workstation;

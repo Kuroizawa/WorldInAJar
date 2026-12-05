@@ -4,6 +4,10 @@
 #     scenario   name or path of a .scn file (default: every tools/wiaj-bot/scenarios/*.scn)
 #     --no-build reuse the last plugin wasm and bot binary
 #     -v         echo the bot transcript live to stderr
+#     A scenario <name>.scn may have a companion <name>.bot2 (not a .scn, so it is not run on its
+#     own): a second bot "<BOT_NAME>2" plays it at the same time on the same server. The two
+#     scenarios synchronize through the shared chat (`console tellraw @a "TOKEN"` in one,
+#     `expect_chat TOKEN` in the other). The run fails when either bot fails.
 #   env: BOT_PORT (default 25600), BOT_NAME (default WiajBot), BOT_RUST_LOG (server log filter,
 #        default "info,pumpkin_wasm_host_common=debug" so the plugin's debug lines are visible)
 #
@@ -42,10 +46,11 @@ if [ ${#scenarios[@]} -eq 0 ]; then
   for f in "$SCN_DIR"/*.scn; do scenarios+=("$f"); done
 fi
 
-SERVER_PID=""; BOT_PID=""
+SERVER_PID=""; BOT_PID=""; BOT2_PID=""
 cleanup() {
   local rc=$?
   if [ -n "$BOT_PID" ] && kill -0 "$BOT_PID" 2>/dev/null; then kill "$BOT_PID" 2>/dev/null || true; fi
+  if [ -n "$BOT2_PID" ] && kill -0 "$BOT2_PID" 2>/dev/null; then kill "$BOT2_PID" 2>/dev/null || true; fi
   stop_server
   exec 3>&- 2>/dev/null || true
   exit $rc
@@ -144,8 +149,24 @@ for scn in "${scenarios[@]}"; do
     --console "$OUT/console" --server-log "$OUT/server.log" \
     --transcript "$RESULTS/$base.transcript" --report "$RESULTS/$base.report" "${verbose[@]}" &
   BOT_PID=$!
+  second="${scn%.scn}.bot2"
+  if [ -f "$second" ]; then
+    sleep 1   # the first bot is in the world before the second one joins
+    "$BOT_BIN" --scenario "$second" --port "$PORT" --name "${NAME}2" \
+      --console "$OUT/console" --server-log "$OUT/server.log" \
+      --transcript "$RESULTS/$base.bot2.transcript" --report "$RESULTS/$base.bot2.report" \
+      > "$RESULTS/$base.bot2.out" 2>&1 &
+    BOT2_PID=$!
+  fi
   wait "$BOT_PID"; rc=$?
   BOT_PID=""
+  if [ -n "$BOT2_PID" ]; then
+    wait "$BOT2_PID"; rc2=$?
+    BOT2_PID=""
+    echo "-- second bot (${NAME}2), companion scenario $(basename "$second")"
+    sed 's/^/[bot2] /' "$RESULTS/$base.bot2.out"
+    if [ "$rc2" -ne 0 ]; then rc=1; fi
+  fi
   set -e
   stop_server
   exec 3>&- 2>/dev/null || true

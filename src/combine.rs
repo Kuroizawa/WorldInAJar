@@ -245,7 +245,7 @@ fn finish(server: &Server, op: &PendingOp) {
             interior::destroy_cell(target.cell());
             // 11.2: spectators, repository, previews, source interior.
             if let Some(src) = source {
-                hooks::spectator::placed(combined.id());
+                hooks::spectator::placed(server, combined.id());
                 let _ = state::with_repo(|r| r.remove(src.id()));
                 hooks::preview::remove(src.id());
                 interior::destroy(server, src);

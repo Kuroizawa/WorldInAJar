@@ -150,8 +150,12 @@ pub fn run_phase(server: &Server, players: &[PlayerSnapshot], now: u64) -> Phase
         Vec::new()
     };
 
+    // Plan 11: a spectator (following a carrier, or flying through a jar) never walks through a
+    // portal; its own restore decides where it goes.
+    let spectating = crate::spectator::recovery_ids();
+
     for (snap, (prev, on_cooldown)) in players.iter().zip(tracked) {
-        if on_cooldown || !snap.pos.iter().all(|c| c.is_finite()) {
+        if on_cooldown || !snap.pos.iter().all(|c| c.is_finite()) || spectating.contains(&snap.id) {
             continue;
         }
         if snap.world_name == interior_world {

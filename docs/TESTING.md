@@ -1199,3 +1199,105 @@ a carried jar): while the only player is inside a jar the outside chunks are unl
 is nothing outside to mirror or to resample. This was checked with two bots run by hand
 (`InnerBot` inside, `OuterBot` outside): the miniature (scale 1/16, profile entry, 21 position
 updates) and the giant (scale 16, moving with the friend) appeared as described above.
+
+## Plan 11 — Spectating: follow the carrier, inspect a jar from the inventory
+
+Two ways into spectator mode, both with a persisted return point (`plugins/data/WorldInAJar/spectators.json`,
+written **before** the game mode or the position change):
+
+* **Follow the carrier** (`FOLLOW_CARRIER`): a player inside a jar that somebody **carries** right-clicks the
+  interior door wall (the wall that exits a placed jar). Instead of being ejected they become a spectator whose
+  camera is locked onto the carrier. Sneaking returns them inside the jar.
+* **Inspect** (`INSPECT_JAR`): **shift-right-click** a jar item in your own inventory (needs
+  `WorldInAJar:enter`): you fly around inside the jar as a spectator. Flying out of the jar's bounds, or
+  `/jar exit`, returns you to your body.
+
+A sleeping mannequin marks the body (inside the jar for a follower, outside for an inspector). Spectators are
+not listed under "Players inside" and get no mirror of their own.
+
+### Deliberate deviations from Java (Plan 11)
+
+* **The carrier check is not per tick.** Java looked into the carrier's inventory every tick. A tick costs at
+  most 4 host calls per spectator here, so the check is driven by the carrier scan: every click / drop / pickup
+  of the carrier that involves a jar, `PlayerDropItemEvent`, the carrier's death and quit return the follower at
+  once; anything else (a command that clears the item, ...) is noticed within 20-40 ticks (the tick requests a
+  scan of every followed carrier every 20 ticks).
+* **Camera lock.** `Player::set_camera_entity_id` is re-sent every tick (Java `lockCamera`); the host itself moves
+  the spectator to the camera target every tick while both are in the same world. When the carrier changes
+  world the host drops the camera and the plugin teleports the spectator after the carrier (at most every 5 ticks)
+  and latches again.
+* **Detached teleports.** The entry teleport of an inspection is not instantaneous; the bounds check ignores the
+  player while they are not yet in the interior world (up to 100 ticks, then the entry counts as failed).
+* **Mirrors, walk-through and the isolation follow-ups ignore players with a spectator return point** (Java
+  had no such check; the walk-through would otherwise race the restore).
+* The saved game mode is restored **unconditionally** (Java parity), even if the player changed it themselves.
+
+### Manual test script (two players; A carries, B is inside)
+
+1. **A:** `/jar create`, place the jar, tell **B** to right-click the portal face to enter.
+   **B:** you are inside. Expected: no message.
+2. **A:** break the jar (it becomes an item in your inventory) and keep it in the inventory (not in a chest).
+   **B:** still inside the (now carried) jar.
+3. **B:** right-click the wall that contains the door (the wall you came through, from inside). Expected:
+   `You are now inside the player carrying this jar. Sneak to return.`; you are a spectator, your view is **A's
+   view**; a sleeping copy of you lies inside the jar (visible to anybody inside it).
+4. **A:** walk, jump, turn. **B:** the view follows A; moving the mouse / WASD does not detach you.
+5. **B:** sneak. Expected: `You returned inside the jar.`; survival (or the mode you had) again, standing where
+   you stood when you clicked the wall; the sleeping copy is gone.
+6. Repeat 3, then **A** presses Q on the jar (or puts it into a chest, or dies, or quits): **B** gets
+   `You returned inside the jar.` at once.
+7. Repeat 3, then **B** types `/jar exit` (or an admin types `/jar admin exit`): same message.
+8. Repeat 3, then **A** places the jar (anywhere): **B** returns inside the (now placed) jar.
+9. Repeat 3, then **A** attaches the held jar to another jar (combine): **B** is returned into the combined
+   interior at the same relative spot.
+10. **A** loses the jar to a plain `/clear A`: **B** is returned within about 1-2 seconds.
+11. Three players: with **C** also carrying a copy of the item (creative `/give`), B follows the one whose UUID
+    string is smaller.
+12. **A** stands in a second jar's interior and **B** follows: B arrives in that interior (a foreign jar is
+    fine), sneaking returns B to the first jar. **A** walks out of that jar: B keeps following into the
+    overworld (the camera is re-latched after a moment).
+
+### Inspect (one player)
+
+13. Put a jar item in the inventory (not placed). Shift-right-click it. Expected: `You are spectating the
+    miniature world. Fly outside its boundary to return.`; spectator mode inside the interior; your body (a
+    sleeping copy) lies where you stood.
+14. Without `WorldInAJar:enter`: `You do not have permission to spectate jars.` and nothing else happens.
+15. A placed jar has no item. A jar item whose jar is being combined / detached or whose interior is not ready:
+    `That miniature world is not ready to spectate.`
+16. Fly out of the jar (through any wall): `You returned to your body.` and your original game mode.
+17. `/jar exit` while inspecting: same message. Sneaking does **not** end an inspection.
+18. Inspect while in creative / adventure: the mode comes back after the return. Inspect while already in
+    spectator mode: `That miniature world is not ready to spectate.`
+19. The "Players inside" lore of the item does not list the inspector.
+
+### Crash and restart recovery
+
+20. Start an inspection or a follow, then **kill the server process** (`kill -9`). Start it again and join: you are
+    returned (`You returned to your body.` / `You returned inside the jar.`) with your old game mode within a
+    second of joining. The log says `1 spectator return point(s) loaded`.
+21. Quit while spectating and rejoin: same result, also when the carrier is offline then.
+22. Delete the jar's record while a follower is away (`/jar admin` has no delete: stop the server, remove the
+    entry from `jars.json`): on join the player gets `That jar no longer exists. You were moved to a safe
+    location.` and stands where the jar was placed last (first world's spawn when it was never placed).
+23. A corrupt `spectators.json` is moved to `spectators.json.corrupt-<time>` with an error line and nobody is
+    stuck: players spectating at that moment keep their game mode until they use `/gamemode`.
+
+### Selftest lines added by this plan
+
+`spectators_roundtrip` (codec through a real file, the real save / load path, an offline restore changes
+nothing), `spectator_idle` (the tick phase makes zero host calls and costs well under 1 microsecond with nobody
+spectating). `/jar selftest phases` prints `SELFTEST INFO spectator_calls: ... at most 4 per spectator per steady
+tick`; a larger value is a `SELFTEST FAIL`.
+
+### What the bot covers and what it cannot
+
+`scenarios/spectate_inspect.scn` (one bot, 42 assertions: inspect, `/jar exit`, `/jar admin exit`, fly out, quit
+and rejoin while inspecting) and `scenarios/spectate_follow.scn` + `spectate_follow.bot2` (two bots, 27 + 51
+assertions: follow, sneak, drop, quit and rejoin while following, `/jar exit`, the carrier places the jar, the
+carrier quits; the camera packets are observed and the 4-calls-per-tick bound is asserted). See `docs/BOT_TESTING.md`. **Not verifiable without a real
+client:** that the vanilla client really renders the carrier's view and ignores WASD while the camera is attached
+(only the `CSetCamera` packets are observed), the look of the sleeping stand-in and its skin, and that sneaking
+detaches the client's camera first. **Not reachable by the bot:** killing the server mid-session (steps 20 and 22
+are manual; the file round trip and the join restore are covered by `spectators_roundtrip` and the rejoin step of
+`spectate_inspect`).

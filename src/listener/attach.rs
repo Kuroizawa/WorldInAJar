@@ -360,7 +360,7 @@ fn apply_attachment(input: &AttachInput<'_>) {
 
     // Step 7 + 9.
     if let Some(src) = source.as_ref() {
-        hooks::spectator::prepare_attachment(src.id(), combined.id(), offsets.source_offset);
+        hooks::spectator::prepare_attachment(server, src, &combined, offsets.source_offset);
     }
     hooks::preview::remove(target.id());
 

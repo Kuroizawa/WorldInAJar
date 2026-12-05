@@ -1,0 +1,113 @@
+# Plan 11: inspecting a jar from the inventory (spectator mode inside the interior).
+#   create + place + pick up a jar -> shift-right-click the item in the inventory
+#   -> spectator mode (game-mode event observed), inside the interior, the "spectating" message
+#   -> /jar exit -> back at the body in the original game mode
+#   -> inspect again -> fly out of the jar bounds -> automatic return
+#   -> inspect again -> quit while inspecting -> rejoin -> restored on join with the old mode
+#   -> once more after the clean-up (the state of the earlier sessions is gone)
+# The bot looks north (-Z); the jar stands 2 blocks north of the anchor.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+
+# --- a jar item with an id: place a jar, break it again
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed. Right-click the side facing you to enter."
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_slot 36 "World in a Jar"
+expect_gamemode survival 1s
+wait 5t
+save_pos body                             # the pickup walked the bot: this is the body
+
+# --- 1. shift-right-click the jar item (window 0, slot 36, button 1, mode 1 = quick move)
+mark
+click 0 36 1 1
+expect_gamemode spectator
+expect_chat "You are spectating the miniature world. Fly outside its boundary to return."
+expect_world_change
+expect_far $body 64
+wait 10t
+save_pos inside
+print_state
+# the plugin agrees: we are inside a jar, in spectator mode, hidden from the lore
+cmd jar admin info
+expect_chat "State: carried as an item"
+# The jar item stays in the inventory (the click was cancelled, nothing was moved).
+expect_slot 36 "World in a Jar"
+
+# --- /jar exit restores the body position and the original game mode
+mark
+cmd jar exit
+expect_chat "You returned to your body."
+expect_gamemode survival
+expect_world_change
+wait 10t
+expect_near $body 1.5
+cmd jar admin info
+expect_chat "You are not inside a jar."
+expect_no_log "ERROR"
+# the sleeping stand-in of the body is gone again (it is removed once the body's chunk is loaded)
+expect_entities mannequin == 0 8s
+
+# --- 2. inspect again, then fly out of the bounds: automatic return
+mark
+click 0 36 1 1
+expect_gamemode spectator
+expect_chat "You are spectating the miniature world. Fly outside its boundary to return."
+expect_world_change
+wait 10t
+save_pos inside2
+mark
+walk $inside2:0,0,60 1.0
+expect_chat "You returned to your body."
+expect_gamemode survival
+expect_world_change
+wait 10t
+expect_near $body 1.5
+expect_entities mannequin == 0 8s
+
+# --- 3. quit while inspecting: restored on join, original game mode (creative this time)
+cmd gamemode creative
+expect_gamemode creative
+wait 5t
+mark
+click 0 36 1 1
+expect_gamemode spectator
+expect_world_change
+wait 10t
+mark
+reconnect 1s
+expect_chat "You returned to your body." 8s
+expect_gamemode creative
+wait 10t
+expect_near $body 1.5
+cmd jar admin info
+expect_chat "You are not inside a jar."
+cmd gamemode survival
+expect_gamemode survival
+
+# --- 4. a second click right after the return still works (the state was cleaned up)
+wait 10t
+mark
+click 0 36 1 1
+expect_gamemode spectator
+cmd jar exit
+expect_chat "You returned to your body."
+expect_gamemode survival
+expect_no_log "Could not"
+expect_connected 1s

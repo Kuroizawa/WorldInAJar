@@ -90,7 +90,7 @@ pub fn delete_jar(server: &Server, id: JarId) {
     let Some(jar) = state::with_repo(|r| r.by_id(id).cloned()).flatten() else {
         return;
     };
-    hooks::spectator::deleted(id);
+    hooks::spectator::deleted(server, &jar);
     let _ = state::with_repo(|r| r.remove(id));
     hooks::preview::remove(id);
     interior::destroy(server, &jar);

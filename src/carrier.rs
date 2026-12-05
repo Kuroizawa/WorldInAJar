@@ -125,7 +125,7 @@ pub fn request_scan(player: PlayerId, hint: ScanHint) {
 
 /// A player dropped a jar with the drop key (`PlayerDropItemEvent`, spec03 §A.27): the item
 /// entity appears at the eye position; spectators following this carrier are released.
-pub fn on_drop_by_player(player: &Player, jar: JarId) {
+pub fn on_drop_by_player(server: &Server, player: &Player, jar: JarId) {
     let eye = player.as_entity().get_eye_position();
     let pos = if eye.0.is_finite() && eye.1.is_finite() && eye.2.is_finite() {
         [eye.0, eye.1 - DROP_EYE_OFFSET, eye.2]
@@ -134,7 +134,7 @@ pub fn on_drop_by_player(player: &Player, jar: JarId) {
         [p.0, p.1, p.2]
     };
     note_item_entity(jar, &player.get_world().get_name(), pos, None);
-    crate::hooks::spectator::carrier_dropped(state::player_id_from_uuid(player.get_id()), jar);
+    crate::hooks::spectator::carrier_dropped(server, state::player_id_from_uuid(player.get_id()), jar);
 }
 
 /// A player died: every jar attributed to them is now an item entity at the death position
@@ -269,6 +269,7 @@ pub fn run_scan_job(server: &Server, pid: PlayerId, hint: &ScanHint) {
     };
     let result = scan_player(&player, hint.container_open);
     apply_scan(pid, &result);
+    crate::spectator::on_carrier_scanned(server, pid, &result.inventory);
     if !hint.jars.is_empty() {
         let located: HashSet<JarId> = result.inventory.union(&result.ender).copied().collect();
         place_hint_jars(&player, hint, &located);
@@ -328,6 +329,7 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
         let include_ender = visit % ENDER_EVERY_NTH_VISIT == 0;
         let result = scan_player(&player, include_ender);
         apply_scan(pid, &result);
+        crate::spectator::on_carrier_scanned(server, pid, &result.inventory);
     }
 }
 

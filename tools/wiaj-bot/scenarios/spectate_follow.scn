@@ -1,0 +1,99 @@
+# Plan 11 (two bots): following the carrier of a jar. This is the CARRIER (WiajBot); the
+# occupant (WiajBot2) plays spectate_follow.bot2 at the same time. They synchronize through the
+# chat: `console tellraw @a "TOKEN"` here (the server sends it to every player), `expect_chat TOKEN` there, and the other way round.
+#   A places a jar, B enters it, A breaks the jar and carries it (B stays inside the interior)
+#   B right-clicks the interior exit wall -> spectator mode, camera on A, "Sneak to return."
+#   round 1: B sneaks -> back inside the jar, original game mode
+#   round 2: A drops the jar (Q) -> B is returned at once
+#   round 2b: B quits while following, rejoins -> restored inside the jar on join
+#   round 3: B uses /jar exit while following -> back inside the jar
+#   round 4: A places the jar -> B is returned inside the placed jar
+#   round 5: A picks the jar up again and quits while carrying -> B is returned
+# The bot looks north (-Z); the jar stands 2 blocks north of the anchor.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+# Both bots must be ready before anything is said: a token that arrives before a message that is
+# awaited later would be skipped by the chat cursor (see docs/BOT_TESTING.md, "Two bots").
+expect_chat "SYNC_B_READY" 30s
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed. Right-click the side facing you to enter."
+console tellraw @a "SYNC_A_PLACED"
+expect_chat "SYNC_B_INSIDE" 40s
+
+# --- pick the jar up while B is inside
+wait 10t
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_held "World in a Jar"
+wait 5t
+move ~0.5 ~ ~0.5
+wait 10t
+console tellraw @a "SYNC_A_CARRYING"
+expect_chat "SYNC_B_SPECTATING1" 40s
+
+# --- round 1: the carrier walks, B follows and sneaks back
+wait 10t
+move ~3.5 ~ ~0.5
+wait 10t
+console tellraw @a "SYNC_A_MOVED"
+expect_chat "SYNC_B_RETURNED1" 40s
+expect_no_chat "returned"
+
+# --- round 2: B follows again; the carrier drops the jar
+expect_chat "SYNC_B_SPECTATING2" 40s
+wait 10t
+mark
+drop
+expect_item_entity ~3.5 ~1 ~0.5 4
+console tellraw @a "SYNC_A_DROPPED"
+expect_chat "SYNC_B_RETURNED2" 40s
+pickup 6 6s
+expect_held "World in a Jar"
+console tellraw @a "SYNC_A_CARRYING2"
+
+# --- round 2b: B quits while following and rejoins: restored on join (the carrier is unaffected)
+expect_chat "SYNC_B_SPECTATING2B" 40s
+expect_chat "SYNC_B_RETURNED2B" 60s
+
+# --- round 3: B uses /jar exit while following
+expect_chat "SYNC_B_SPECTATING3" 40s
+wait 10t
+console tellraw @a "SYNC_A_READY3"
+expect_chat "SYNC_B_RETURNED3" 40s
+
+# --- round 4: the carrier places the jar
+expect_chat "SYNC_B_SPECTATING4" 40s
+wait 10t
+move ~0.5 ~ ~0.5
+wait 5t
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed. Right-click the side facing you to enter."
+expect_chat "SYNC_B_RETURNED4" 40s
+
+# --- round 5: pick it up again, then quit while carrying
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_held "World in a Jar"
+wait 5t
+console tellraw @a "SYNC_A_CARRYING5"
+expect_chat "SYNC_B_SPECTATING5" 40s
+wait 10t
+disconnect

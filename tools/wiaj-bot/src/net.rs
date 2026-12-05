@@ -25,7 +25,7 @@ use pumpkin_protocol::java::client::play::{
     CPlayDisconnect, CPlayPing, CPlayerPosition, CRemoveEntities, CRespawn, CSetContainerContent,
     CSetContainerSlot, CSetHealth, CSetPlayerInventory, CSetSelectedSlot, CSpawnEntity,
     CStartConfiguration, CSystemChatMessage, CTakeItemEntity, CActionBar, CTitleText,
-    CEntityPositionSync, CUpdateAttributes, CUpdateEntityPos, CUpdateEntityPosRot,
+    CEntityPositionSync, CGameEvent, CSetCamera, CUpdateAttributes, CUpdateEntityPos, CUpdateEntityPosRot,
 };
 use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
 use pumpkin_protocol::java::packet_encoder::TCPNetworkEncoder;
@@ -161,6 +161,12 @@ pub struct State {
     pub input_flags: i8,
     pub dimension: String,
     pub gamemode: u8,
+    /// Game-mode change events received (`CGameEvent` event 3), and every value in order.
+    pub gamemode_log: Vec<u8>,
+    /// Entity id of the last `CSetCamera` packet (`None` = none yet; the bot's own id = reset).
+    pub camera: Option<i32>,
+    /// `CSetCamera` packets received.
+    pub camera_packets: u32,
     pub world_changes: u32,
     pub teleports: u32,
     pub health: f32,
@@ -744,6 +750,8 @@ async fn reader_loop(
     let id_disconnect = id_of::<CPlayDisconnect>();
     let id_death = id_of::<CCombatDeath>();
     let id_start_config = id_of::<CStartConfiguration>();
+    let id_game_event = id_of::<CGameEvent>();
+    let id_set_camera = id_of::<CSetCamera>();
     let item_type = i32::from(EntityType::ITEM.id);
     let block_display_type = entities::block_display_type();
     let id_entity_metadata = id_of::<CSetEntityMetadata>();
@@ -801,6 +809,34 @@ async fn reader_loop(
                 let eid = s.get_i32_be().map_err(|e| e.to_string())?;
                 lock(&state).entity_id = eid;
                 tr.log(&format!("<< login: entity id {eid}"));
+                // The initial game mode (a rejoining spectator is logged in as one): protocol
+                // 26.x layout, hardcore, dimension names, three VarInts, three flags, dimension
+                // type, dimension name, hashed seed, then the game mode.
+                let mode = (|| -> Result<u8, String> {
+                    let mut r: &[u8] = s;
+                    let _hardcore = r.get_bool().map_err(|e| e.to_string())?;
+                    let names = r.get_var_int().map_err(|e| e.to_string())?.0;
+                    for _ in 0..names.clamp(0, 16) {
+                        let _ = r.get_str().map_err(|e| e.to_string())?;
+                    }
+                    for _ in 0..3 {
+                        let _ = r.get_var_int().map_err(|e| e.to_string())?;
+                    }
+                    for _ in 0..3 {
+                        let _ = r.get_bool().map_err(|e| e.to_string())?;
+                    }
+                    let _dim = r.get_var_int().map_err(|e| e.to_string())?;
+                    let _name = r.get_str().map_err(|e| e.to_string())?;
+                    let _seed = r.get_i64_be().map_err(|e| e.to_string())?;
+                    r.get_u8().map_err(|e| e.to_string())
+                })();
+                match mode {
+                    Ok(m) if m <= 3 => {
+                        lock(&state).gamemode = m;
+                        tr.log(&format!("<< login: game mode {m}"));
+                    }
+                    other => tr.log(&format!("<< login: game mode not decoded ({other:?})")),
+                }
             } else if id == id_respawn {
                 let r = CRespawn::read(&mut s, v).map_err(|e| e.to_string())?;
                 let mut st = lock(&state);
@@ -819,6 +855,22 @@ async fn reader_loop(
                     "<< respawn/world change #{}: dimension {} gamemode {}",
                     st.world_changes, st.dimension, st.gamemode
                 ));
+            } else if id == id_game_event {
+                // Game event 3 = change game mode (the value is the new mode).
+                let event = s.get_u8().map_err(|e| e.to_string())?;
+                let value = s.get_f32_be().map_err(|e| e.to_string())?;
+                if event == 3 {
+                    let mut st = lock(&state);
+                    st.gamemode = value as u8;
+                    st.gamemode_log.push(value as u8);
+                    tr.log(&format!("<< game mode change #{} -> {}", st.gamemode_log.len(), value as u8));
+                }
+            } else if id == id_set_camera {
+                let eid = s.get_var_int().map_err(|e| e.to_string())?.0;
+                let mut st = lock(&state);
+                st.camera = Some(eid);
+                st.camera_packets += 1;
+                tr.log(&format!("<< set camera #{} -> entity {eid} (own id {})", st.camera_packets, st.entity_id));
             } else if id == id_system_chat || id == id_action_bar || id == id_title {
                 let comp = s.get_component(v).map_err(|e| e.to_string())?;
                 let overlay = id == id_system_chat && s.get_bool().unwrap_or(false);

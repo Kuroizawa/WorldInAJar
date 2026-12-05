@@ -1,6 +1,6 @@
 //! Cross-plan hooks and combination reservation set (Plan 05 A, Plan 06 D1).
 //!
-//! The `preview::*` and `spectator::*` bodies are stubs that later plans fill in. The combination
+//! The `preview::*` and `spectator::*` hooks forward to the services. The combination
 //! reservation set (`reserve` / `release` / `is_reserved`) is live and guards in-progress
 //! attach/detach operations against concurrent place, break, interact, enter, exit and
 //! integrity-sweep actions.
@@ -81,58 +81,66 @@ pub mod preview {
     }
 }
 
-/// Spectator-service hooks (filled in by Plan 09).
+/// Spectator-service hooks (Plan 11): thin forwards to [`crate::spectator`], kept so the call
+/// sites of the earlier plans read like the Java hook points.
 pub mod spectator {
-    use pumpkin_plugin_api::Player;
-    use wiaj_core::ids::JarId;
+    use pumpkin_plugin_api::{Player, Server};
+    use wiaj_core::ids::{JarId, PlayerId};
     use wiaj_core::record::JarRecord;
 
-    /// Result of attempting to start follow-carrier spectator mode on a carried jar.
-    ///
-    /// Java: `SpectatorService.StartResult`.
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    #[allow(dead_code)]
-    pub enum SpectatorStart {
-        Started,
-        Unavailable,
-        NoCarrier,
+    pub use crate::spectator::SpectatorStart;
+
+    /// Java: `SpectatorService.placed` (spec03 §C.9).
+    #[inline]
+    pub fn placed(server: &Server, jar: JarId) {
+        crate::spectator::placed(server, jar);
     }
 
-    /// Java: `SpectatorService.placed` (Plan 06).
+    /// Java: `SpectatorService.deleted` (spec03 §C.11).
     #[inline]
-    pub fn placed(_jar: JarId) {}
+    pub fn deleted(server: &Server, jar: &JarRecord) {
+        crate::spectator::deleted(server, jar);
+    }
 
-    /// Java: `SpectatorService.deleted` (Plan 09).
+    /// Java: `SpectatorService.onQuit(player)` (spec03 §A.8 step 3 / §C.7).
     #[inline]
-    pub fn deleted(_jar: JarId) {}
+    pub fn on_quit(server: &Server, player: PlayerId) {
+        crate::spectator::on_quit(server, player);
+    }
 
-    /// Java: `SpectatorService.onQuit(player)` (spec03 §A.8 step 3, Plan 09).
-    #[inline]
-    pub fn on_quit(_player: wiaj_core::ids::PlayerId) {}
-
-    /// Java: `SpectatorService.hasRecovery(player)` (spec03 §A.9 step 2, Plan 09): a joining
-    /// player with a pending spectator recovery skips the session sync.
+    /// Java: `SpectatorService.hasRecovery(player)` (spec03 §A.9 step 2): a joining player with a
+    /// pending spectator recovery skips the session sync.
     #[inline]
     #[must_use]
-    pub fn has_recovery(_player: wiaj_core::ids::PlayerId) -> bool {
-        false
+    pub fn has_recovery(player: PlayerId) -> bool {
+        crate::spectator::has_recovery(player)
     }
 
-    /// Java: `SpectatorService.carrierDropped(carrier, jarId)` (spec03 §A.27 / C.8, Plan 09):
-    /// anyone spectating through `carrier` for this jar is returned at once.
+    /// Java: `SpectatorService.onJoin(player)` (spec03 §C.6).
     #[inline]
-    pub fn carrier_dropped(_carrier: wiaj_core::ids::PlayerId, _jar: JarId) {}
+    pub fn on_join(player: PlayerId) {
+        crate::spectator::on_join(player);
+    }
+
+    /// Java: `SpectatorService.carrierDropped(carrier, jarId)` (spec03 §A.27 / C.8): anyone
+    /// spectating through `carrier` for this jar is returned at once.
+    #[inline]
+    pub fn carrier_dropped(server: &Server, carrier: PlayerId, jar: JarId) {
+        crate::spectator::carrier_dropped(server, carrier, jar);
+    }
 
     /// Java: `SpectatorService.prepareAttachment(source, target, offsetX, offsetY, offsetZ)`
-    /// (Plan 09): called before the source record is removed by a combination.
+    /// (spec03 §C.10): called before the source record is removed by a combination.
     #[inline]
-    pub fn prepare_attachment(_source: JarId, _combined: JarId, _offset_cells: [i32; 3]) {}
+    pub fn prepare_attachment(server: &Server, source: &JarRecord, combined: &JarRecord, offset_cells: [i32; 3]) {
+        crate::spectator::prepare_attachment(server, source, combined, offset_cells);
+    }
 
-    /// Java: `SpectatorService.tryStart` (Plan 06).
+    /// Java: `SpectatorService.tryStart` (spec03 §C.3).
     #[inline]
     #[must_use]
-    pub fn try_start(_player: &Player, _jar: &JarRecord) -> SpectatorStart {
-        SpectatorStart::NoCarrier
+    pub fn try_start(server: &Server, player: &Player, jar: &JarRecord) -> SpectatorStart {
+        crate::spectator::try_start(server, player, jar)
     }
 }
 

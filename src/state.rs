@@ -9,6 +9,7 @@
 //! -> `combine` (the combine table is only ever locked on its own)
 //! -> `preview` / `mirrors` (Plan 09 / 10; each only ever locked on its own: closures never lock another state)
 //! -> `transfer` / `entity_transfer` / `carrier` / `isolation` (Plan 07/08; each is only ever locked on its own)
+//! -> `spectators` (Plan 11; only ever locked on its own)
 //!
 //! `config` is independent and must only be locked long enough to clone or swap the `Arc<Config>`.
 //! Prefer taking only one lock at a time.
@@ -38,6 +39,7 @@ use wiaj_core::preview::Layer;
 use wiaj_core::repo::{JarRepository, LayoutConfig};
 use wiaj_core::sessions::Sessions;
 use wiaj_core::snapshot::{ComposeJob, Snapshot, StateFacts};
+use wiaj_core::spectator_recovery::SpectatorRecovery;
 use wiaj_core::item_track::{EventLog, Pending, Table};
 use wiaj_core::transfer::Cooldowns;
 
@@ -445,6 +447,43 @@ impl PreviewState {
     }
 }
 
+/// A failed restore that is retried (spec03 §C.5 step 2: "retried every tick until it succeeds").
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RestoreRetry {
+    /// Failed attempts so far.
+    pub attempts: u32,
+    /// Tick of the last attempt.
+    pub last: u64,
+}
+
+/// Spectator service state (Plan 11, spec03 Part C). Every field is empty while nobody spectates,
+/// and the tick phase returns after one `is_empty` check then.
+#[derive(Debug, Default)]
+pub struct SpectatorState {
+    /// Persisted recoveries (`spectators.json`), one per player in (or recovering from) spectator
+    /// mode. Java: `recoveries`.
+    pub recoveries: HashMap<PlayerId, SpectatorRecovery>,
+    /// Players whose spectating this run started (or resumed): the tick drives them. A recovery
+    /// without an `active` entry belongs to an offline player or a rejoined one. Java: `active`.
+    pub active: HashSet<PlayerId>,
+    /// `INSPECT_JAR` grace limit per player (plugin tick). Java: `validationAfter`.
+    pub validation_after: HashMap<PlayerId, u64>,
+    /// `(own entity id, carrier entity id)` per `FOLLOW_CARRIER` spectator: the camera target and
+    /// the "camera is not attached" id, so the per-tick camera check needs no extra host call.
+    pub eids: HashMap<PlayerId, (u32, u32)>,
+    /// Players that must be restored by the tick (join with a recovery, a failed restore).
+    pub restoring: HashMap<PlayerId, RestoreRetry>,
+    /// Players whose sneak was seen: their restore job is queued, the camera is not re-latched.
+    pub sneak_pending: HashSet<PlayerId>,
+    /// Last tick of the (expensive) world-mismatch repair per follow spectator.
+    pub last_repair: HashMap<PlayerId, u64>,
+    /// Host calls made by the spectator tick phase (the selftest asserts it stays at 0 while
+    /// nobody spectates).
+    pub host_calls: u64,
+    /// Most host calls one spectator cost in a steady-state tick since the last report.
+    pub steady_max: u64,
+}
+
 struct State {
     data_folder: String,
     config: Mutex<Arc<Config>>,
@@ -468,6 +507,7 @@ struct State {
     isolation: Mutex<IsolationState>,
     preview: Mutex<PreviewState>,
     mirrors: Mutex<MirrorState>,
+    spectators: Mutex<SpectatorState>,
     current_tick: AtomicU64,
 }
 
@@ -498,6 +538,7 @@ pub fn init(data_folder: String) -> Result<(), String> {
         isolation: Mutex::new(IsolationState::default()),
         preview: Mutex::new(PreviewState::default()),
         mirrors: Mutex::new(MirrorState::default()),
+        spectators: Mutex::new(SpectatorState::default()),
         current_tick: AtomicU64::new(0),
     };
     STATE
@@ -722,6 +763,15 @@ pub fn with_preview<R>(f: impl FnOnce(&mut PreviewState) -> R) -> Option<R> {
 pub fn with_mirrors<R>(f: impl FnOnce(&mut MirrorState) -> R) -> Option<R> {
     let s = STATE.get()?;
     let mut guard = s.mirrors.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`SpectatorState`] (Plan 11).
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function or file I/O.
+pub fn with_spectators<R>(f: impl FnOnce(&mut SpectatorState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.spectators.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(&mut guard))
 }
 

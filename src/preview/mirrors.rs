@@ -521,6 +521,8 @@ fn player_sources(act: &Activity, players: &[PlayerSnapshot], by_id: &HashMap<Pl
     let interior_world = world::world_name();
     let viewer_pos = viewer_positions(act, by_id);
     let mut out: Vec<(f64, Src)> = Vec::new();
+    // Plan 11: a plugin spectator has a sleeping stand-in; it gets no marker of its own.
+    let spectating = crate::spectator::recovery_ids();
     match act.dir {
         Dir::Out => {
             if cfg.preview.exterior.max_player_markers <= 0 {
@@ -533,6 +535,9 @@ fn player_sources(act: &Activity, players: &[PlayerSnapshot], by_id: &HashMap<Pl
             })
             .unwrap_or_default();
             for pid in occupants {
+                if spectating.contains(&pid) {
+                    continue;
+                }
                 let Some(snap) = by_id.get(&pid) else { continue };
                 if snap.world_name != interior_world {
                     continue;
@@ -571,7 +576,7 @@ fn player_sources(act: &Activity, players: &[PlayerSnapshot], by_id: &HashMap<Pl
             let center = act.rec.outside_center();
             let r = f64::from(cfg.preview.interior.outside_radius);
             for snap in players {
-                if snap.world_name != act.rec.world() || act.viewers.contains(&snap.id) {
+                if snap.world_name != act.rec.world() || act.viewers.contains(&snap.id) || spectating.contains(&snap.id) {
                     continue;
                 }
                 let d2 = dist2(snap.pos, center);
@@ -1826,6 +1831,20 @@ pub fn wake(server: &Server, player: PlayerId) {
         }
         m.host_calls = m.host_calls.saturating_add(c);
     });
+    if !found {
+        // The body lies in a chunk that is not loaded (the spectator is elsewhere: a follower's
+        // body is inside an interior nobody stands in, an inspector's body outside): it cannot
+        // be reached now. The persistent deferred queue (D12) removes it the first time its
+        // chunk is seen loaded, i.e. when the player arrives back at it.
+        deferred::push(
+            &s.world,
+            Action::RemoveEntity {
+                pos: s.pos,
+                uuid: uuid_hex(s.uuid),
+            },
+        );
+        state::with_mirrors(|m| m.registry.remove(s.uuid));
+    }
 }
 
 /// Number of live sleeping bodies.

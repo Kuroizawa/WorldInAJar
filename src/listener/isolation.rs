@@ -454,7 +454,7 @@ pub fn run_respawn_inside_jar(server: &Server, pid: PlayerId, jar: Option<JarId>
 struct DeathHandler;
 
 impl EventHandler<PlayerDeathEvent> for DeathHandler {
-    fn handle(&self, _server: Server, event: EventData<PlayerDeathEvent>) -> EventData<PlayerDeathEvent> {
+    fn handle(&self, server: Server, event: EventData<PlayerDeathEvent>) -> EventData<PlayerDeathEvent> {
         let pid = pid_of(&event.player);
         // §A.17: the session id, else the jar containing the death position.
         let mut jar = interior::session_jar(pid);
@@ -469,6 +469,8 @@ impl EventHandler<PlayerDeathEvent> for DeathHandler {
             lore::request_refresh(j);
         }
         carrier::on_death(&event.player);
+        // Whatever the carrier carried is on the ground now: nobody follows a dead player.
+        crate::spectator::carrier_died(&server, pid);
         event
     }
 }
@@ -496,7 +498,7 @@ impl EventHandler<PlayerGamemodeChangeEvent> for GamemodeHandler {
 struct TrackHandler;
 
 impl EventHandler<PlayerDropItemEvent> for TrackHandler {
-    fn handle(&self, _server: Server, event: EventData<PlayerDropItemEvent>) -> EventData<PlayerDropItemEvent> {
+    fn handle(&self, server: Server, event: EventData<PlayerDropItemEvent>) -> EventData<PlayerDropItemEvent> {
         // The event fires **before** the item leaves the hand (`Player::drop_held_item`), so the
         // stack can still be read; it carries only the item name.
         let key = event.item_name.strip_prefix("minecraft:").unwrap_or(&event.item_name);
@@ -507,7 +509,7 @@ impl EventHandler<PlayerDropItemEvent> for TrackHandler {
         if let Some(stack) = event.player.get_item_in_hand(Hand::Right)
             && let Some(id) = items::jar_id(&stack)
         {
-            carrier::on_drop_by_player(&event.player, id);
+            carrier::on_drop_by_player(&server, &event.player, id);
         }
         event
     }
@@ -528,7 +530,7 @@ impl EventHandler<EntityPickupItemEvent> for TrackHandler {
 }
 
 impl EventHandler<InventoryClickEvent> for TrackHandler {
-    fn handle(&self, _server: Server, event: EventData<InventoryClickEvent>) -> EventData<InventoryClickEvent> {
+    fn handle(&self, server: Server, event: EventData<InventoryClickEvent>) -> EventData<InventoryClickEvent> {
         let clicked = event.clicked_item.as_ref().and_then(items::jar_id);
         let cursor = event.cursor.as_ref().and_then(items::jar_id);
         if clicked.is_none() && cursor.is_none() {
@@ -542,7 +544,7 @@ impl EventHandler<InventoryClickEvent> for TrackHandler {
             _ => None,
         };
         if let Some(jar) = dropped {
-            carrier::on_drop_by_player(&event.player, jar);
+            carrier::on_drop_by_player(&server, &event.player, jar);
             return event;
         }
         let jars: Vec<JarId> = clicked.into_iter().chain(cursor).collect();
@@ -578,7 +580,7 @@ impl EventHandler<PlayerJoinEvent> for SessionHandler {
 }
 
 impl EventHandler<PlayerLeaveEvent> for SessionHandler {
-    fn handle(&self, _server: Server, event: EventData<PlayerLeaveEvent>) -> EventData<PlayerLeaveEvent> {
+    fn handle(&self, server: Server, event: EventData<PlayerLeaveEvent>) -> EventData<PlayerLeaveEvent> {
         // §A.8 in order: deathJars.remove, previous = sessionId, spectators.onQuit,
         // interiors.forget (the session is kept for the rejoin restore, plan 03 C7),
         // previews.forget, itemLore.refresh(previous).
@@ -590,7 +592,7 @@ impl EventHandler<PlayerLeaveEvent> for SessionHandler {
             i.seen_inside.remove(&pid);
         });
         let previous = interior::session_jar(pid);
-        hooks::spectator::on_quit(pid);
+        hooks::spectator::on_quit(&server, pid);
         hooks::preview::forget(pid);
         transfer::players::forget_player(pid);
         carrier::forget_player(pid);

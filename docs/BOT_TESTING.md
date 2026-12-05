@@ -65,6 +65,8 @@ The upstream tool is a test runner, not a reusable client: it starts an **in-pro
 | Own position, world changes, health, deaths, inventory (with item name, lore, custom data), item entities (spawn, movement, removal), pickups, block updates | no | yes |
 | Every entity the server spawns for it, by type (spawn / remove log, duplicate-spawn detection), and the **strict** decoding of `block_display` metadata (index, serializer id, value: block state, translation, scale, ...) | no | yes (plan 09) |
 | Every non-display entity the server spawns, removes, moves (relative moves, position syncs) and its `minecraft:scale` attribute (Update Attributes); the profile entry (index 17, serializer 41) of a mannequin's metadata | no | yes (plan 10) |
+| The game mode (login packet, respawn packet, every game-event "change game mode") and the last `CSetCamera` entity id with the packet count | no | yes (plan 11) |
+| Two bots in one run (companion scenario, see "Two bots") | no | yes (plan 11) |
 | Disconnect / reconnect as the same player (offline UUID) | no | yes |
 
 Nothing of `pumpkin-headless-client-bot` itself is used; wiaj-bot reuses its approach and the
@@ -121,6 +123,8 @@ Assertions (all poll until they hold or the timeout, default in brackets, runs o
 | `expect_inv <text> [5s]` / `expect_no_inv <text> [5s]` | an inventory item's description (`key xN name="…" lore=[…] data={…}`) contains / no item contains `<text>` |
 | `expect_slot <slot> <text\|empty> [3s]` | window-0 slot content |
 | `expect_held <text> [3s]` / `expect_held_empty [3s]` | the selected hotbar slot |
+| `expect_gamemode <survival\|creative\|adventure\|spectator> [5s]` | the bot's game mode (login packet, respawn packet or a game-event "change game mode") is that mode; the failure lists every change seen |
+| `expect_camera <self\|other> [5s]` | the last `CSetCamera` of the server names another entity (`other`: a spectator locked onto someone) / the bot itself or nothing (`self`) |
 | `expect_world_change [5s]` / `expect_no_world_change [2s]` | a respawn/world-change packet arrived / did not arrive since the last one consumed |
 | `expect_near <pos> <radius> [5s]` / `expect_far <pos> <distance> [5s]` | distance of the bot's position |
 | `expect_item_entity <pos> [radius=4] [5s]` | a new item entity spawned within the radius |
@@ -188,6 +192,22 @@ get a jar id (`cmd jar admin info` then `capture_chat jar_id "Id: "`).
 | `preview_interior` | the outside world seen from inside (plan 10): glass floor/ceiling, three panes and the portal, giant blocks (scale 32) at the exact offsets from the cell, a block behind a wall is culled, an unchanged scene sends nothing, the periodic rescan keeps the last scene while the outside chunks are unloaded, re-entering with nothing changed stops after the reads (`unchanged true`), re-entering after an outside block changed corrects the scene by a diff |
 | `mirrors_mobs` | mirrors (plan 10): `jar selftest mirror_demo` spawns a real cow whose scale attribute is 1/16, which moves 10+ times and is removed again; a cow through the portal, going in and out, picking the jar up and relogging leave no mirror entity behind |
 | `preview_exterior` | the exterior miniature (plan 09): blank jar = portal face only; build inside (gold, emerald, glass, barrier, a 3x3x3 stone cube with an enclosed centre) → exit → exactly the visible blocks as scaled block displays with decoded block state, scale and translation; one spawn per display; static jar = no packets; portal face flips with metadata only; walk away → removed, back → shown once; break one block → 28; pick up → removed; re-place; relog → shown again without duplicates |
+| `spectate_inspect` | plan 11, one bot: shift-right-click (`click 0 36 1 1`) a jar item -> spectator mode (the game-mode event is observed), inside the interior, `/jar exit` -> body position and survival again, inspect again and fly out of the bounds (`walk` beyond the wall) -> automatic return, quit while inspecting in creative mode and rejoin -> restored on join with creative, once more after the clean-up |
+| `spectate_follow` (+ `spectate_follow.bot2`) | plan 11, two bots: A carries a jar that B is inside; B right-clicks the interior door wall -> spectator at A (`CSetCamera` on another entity, re-sent every tick), sneak -> back inside; A drops the jar -> B returned at once; B quits while following and rejoins -> restored on join; `/jar exit` while following; A places the jar -> B returned inside the placed jar; A quits while carrying -> B returned; no sleeping stand-in is left behind (`expect_entities mannequin == 0`); the follower costs at most 4 host calls per tick (`jar selftest phases`) |
+
+### Two bots (plan 11)
+
+`scripts/bot-test.sh` starts a second bot `${BOT_NAME}2` when `scenarios/<name>.bot2` exists next to
+`<name>.scn` (the `.bot2` suffix keeps it out of the default `*.scn` run). Both scenarios run at the
+same time against the same server; the run fails when either fails; the second bot's report is
+printed with a `[bot2]` prefix and written to `results/<name>.bot2.{report,transcript,out}`.
+
+They synchronize through **chat**: one runs `console tellraw @a "TOKEN"`, the other `expect_chat
+TOKEN 40s` (`console say` is not a system message, and the console's `say` does not reach the log
+either). `expect_chat` consumes messages in arrival order, so **wait for a token only after the
+messages that arrived before it were checked** (a restore message that the other bot's action
+causes arrives *before* that bot's next token: check it first, as `spectate_follow.bot2` does for
+the drop). Both bots stand at the same spawn point, so `anchor` and relative coordinates agree.
 
 ### Plan 10: what one bot can and cannot see
 
@@ -239,9 +259,14 @@ get a jar id (`cmd jar admin info` then `capture_chat jar_id "Id: "`).
   bot is (still) in the interior world "succeeds" without error.
 - **No chunk parsing.** Blocks are known only from block-update packets (changes after the chunk
   was sent). To check existing blocks, use commands with feedback or the plugin's replies.
-- **One player per scenario.** Everything that needs a second player (a friend inside, carrying a
-  jar, two-client races) needs multi-bot support (several `Bot`s in one scenario, steps prefixed
-  with the bot name) — not implemented yet.
+- **One player per scenario, two with a companion.** A second bot can play a `.bot2` scenario
+  (plan 11, "Two bots"); there is no step that addresses the other bot directly, no per-bot step
+  prefix, and the bots cannot observe each other's server-side state except through chat, the
+  server log and what the server sends them. Three bots are not supported.
+- **A spectator's position is not observable.** While the camera is attached the server moves the
+  spectator every tick without sending the bot a teleport; only the `CSetCamera` packets
+  (`expect_camera`) and the plugin's log lines show the follow. What the vanilla client does with
+  them (hiding its own controls, detaching on sneak) needs a real client.
 - **Client-side entities are modelled.** The bot clears its entity table when a respawn / world-change
   packet arrives (plan 09 B4: "the client forgets virtual entities"). Whether a real client does so
   when both worlds share a dimension type is UNVERIFIED; the plugin follows the plan (its shown state

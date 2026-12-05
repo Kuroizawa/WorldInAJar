@@ -23,7 +23,7 @@ use wiaj_core::interaction::{
 };
 use wiaj_core::record::JarRecord;
 
-use crate::hooks::spectator::SpectatorStart;
+use crate::spectator::SpectatorStart;
 use crate::permissions::{self, perm};
 use crate::text::{self, msg};
 use crate::{drop, hooks, interior, items, listener, state};
@@ -254,7 +254,7 @@ fn apply_decision(
             if let Some(inside) = interior::sync_player_now(server, player)
                 && !inside.placed()
             {
-                match hooks::spectator::try_start(player, &inside) {
+                match hooks::spectator::try_start(server, player, &inside) {
                     SpectatorStart::Started => return,
                     SpectatorStart::Unavailable => {
                         text::send_player(player, msg::SPECTATOR_NOT_AVAILABLE);

@@ -10,7 +10,7 @@ use tracing::warn;
 use wiaj_core::ids::{JarId, PlayerId};
 
 use crate::state::PlayerSnapshot;
-use crate::{carrier, combine, deferred, doomed, interior, listener, lore, preview, recipes, selftest, state, storage, transfer};
+use crate::{carrier, combine, deferred, doomed, interior, listener, lore, preview, recipes, selftest, spectator, state, storage, transfer};
 
 /// Hard cap on delayed jobs executed in a single server tick (Plan C4).
 const MAX_JOBS_PER_TICK: usize = 256;
@@ -75,6 +75,14 @@ pub enum Job {
         yaw_bits: u32,
         pitch_bits: u32,
     },
+    /// One tick after a follow session started: latches the camera onto the carrier (Plan 11,
+    /// spec03 §C.3 step 10).
+    SpectatorLatch(PlayerId),
+    /// A sneak asked a follower to return (Plan 11, spec03 §A.10).
+    SpectatorRestore(PlayerId),
+    /// Shift-right click on a jar item: starts the inspection one tick later (Plan 11, spec03
+    /// §A.26 step 3.3).
+    SpectatorInspect { player: PlayerId, jar: JarId },
 }
 
 /// Queue entry ordered as a min-heap on `(due_tick, seq)` inside `BinaryHeap`.
@@ -175,6 +183,8 @@ const PHASES: &[Phase] = &[
     ("ensure_world", interior::tick_ensure_world),
     ("policy_expire", interior::policy::tick_expire),
     ("walkthrough", transfer::players::tick_walkthrough),
+    // Spectators: the camera lock / bounds check (one is_empty check while nobody spectates).
+    ("spectators", spectator::tick),
     ("sync_sessions", interior::sync_sessions_tick),
     ("items", transfer::items::tick),
     ("mobs", transfer::mobs::tick),
@@ -204,6 +214,7 @@ pub const PHASE_COUNT: usize = PHASES.len();
 /// Prints (and resets) the per-phase timing window as two `SELFTEST INFO` lines:
 /// the average and the maximum microseconds per phase since the previous call.
 pub fn log_phase_times() {
+    spectator::log_stats();
     let names: Vec<&str> = PHASES.iter().map(|&(name, _)| name).collect();
     let lines = state::with_tick(|t| t.phase_times.take_report(&names));
     if let Some([avg, max]) = lines {
@@ -442,6 +453,15 @@ fn run_job(server: &Server, budget: &mut Budget, job: Job) {
                 pitch_bits,
             } => {
                 listener::isolation::run_redirect(server, player, jar, yaw_bits, pitch_bits);
+            }
+            Job::SpectatorLatch(player) => {
+                spectator::run_latch(server, player);
+            }
+            Job::SpectatorRestore(player) => {
+                spectator::run_restore_job(server, player);
+            }
+            Job::SpectatorInspect { player, jar } => {
+                spectator::run_inspect(server, player, jar);
             }
     }
 }

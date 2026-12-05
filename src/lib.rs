@@ -27,7 +27,9 @@ mod selftest;
 mod selftest_entities;
 mod selftest_mirrors;
 mod selftest_preview;
+mod selftest_spectator;
 mod selftest_transfer;
+mod spectator;
 mod state;
 mod storage;
 mod text;
@@ -67,6 +69,7 @@ impl Plugin for WorldInAJar {
         tick::stop();
         preview::mirrors::on_unload(&context.get_server());
         preview::flush_all(&context.get_server());
+        spectator::on_unload();
         storage::force_save();
         info!("WorldInAJar {} unloaded", env!("CARGO_PKG_VERSION"));
         Ok(())
@@ -92,6 +95,16 @@ fn load_inner(context: &Context) -> Result<(), String> {
     preview::mirrors::init();
     let server = context.get_server();
     interior::init(&server);
+    // Plan 11: the spectator return points (the first world's name is the default fallback).
+    let default_world = server
+        .get_all_worlds()
+        .first()
+        .map_or_else(|| "world".to_owned(), pumpkin_plugin_api::World::get_name);
+    let spectators = storage::load_spectators(&default_world);
+    if spectators > 0 {
+        info!("{spectators} spectator return point(s) loaded; the players are restored when they are online");
+    }
+    spectator::on_load(&server);
     // Sessions loaded from disk are held for offline players until their join is handled
     // (`Sessions::mark_offline`). Players already online at load (plugin reload) will not fire
     // a join event: release their sessions.
@@ -112,6 +125,7 @@ fn load_inner(context: &Context) -> Result<(), String> {
     listener::register_events(context)?;
     transfer::items::register_events(context)?;
     transfer::slot::register_events(context)?;
+    spectator::register_events(context)?;
     listener::isolation::init(&server);
     commands::register_all(context)?;
     tick::start(context);

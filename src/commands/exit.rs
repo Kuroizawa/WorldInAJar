@@ -7,6 +7,7 @@ use pumpkin_plugin_api::commands::CommandHandler;
 use crate::interior::{self, ExitResult};
 use crate::permissions::{self, perm};
 use crate::text::{self, msg};
+use crate::{spectator, state};
 
 pub struct ExitHandler;
 
@@ -26,7 +27,13 @@ impl CommandHandler for ExitHandler {
             return Ok(1);
         }
 
-        // Spectator recovery restore will be hooked in before normal exit in a later plan.
+        // §C.2 / JarCommand: a spectator return point is restored before anything else; the
+        // result is not reported (Java returns `true` either way).
+        let pid = state::player_id_from_uuid(player.get_id());
+        if spectator::has_recovery(pid) {
+            spectator::restore_player(&server, pid);
+            return Ok(1);
+        }
         match interior::exit(&server, &player) {
             ExitResult::NotInside => text::send_player(&player, msg::NOT_INSIDE_JAR),
             ExitResult::Clogged => text::send_player(&player, msg::DOOR_CLOGGED),

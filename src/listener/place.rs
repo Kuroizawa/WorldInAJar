@@ -42,7 +42,7 @@ struct JarPlaceHandler;
 impl EventHandler<BlockPlaceEvent> for JarPlaceHandler {
     fn handle(
         &self,
-        _server: Server,
+        server: Server,
         event: EventData<BlockPlaceEvent>,
     ) -> EventData<BlockPlaceEvent> {
         // The temporary barrel of `drop::drop_stack` is never a jar block.
@@ -68,11 +68,11 @@ impl EventHandler<BlockPlaceEvent> for JarPlaceHandler {
         if event.cancelled {
             return event;
         }
-        handle_glass(event)
+        handle_glass(&server, event)
     }
 }
 
-fn handle_glass(mut event: EventData<BlockPlaceEvent>) -> EventData<BlockPlaceEvent> {
+fn handle_glass(server: &Server, mut event: EventData<BlockPlaceEvent>) -> EventData<BlockPlaceEvent> {
     let placed_pos = [event.block_pos.x, event.block_pos.y, event.block_pos.z];
 
     // Step 2 (before step 1's world lookup, which only matters once previews exist): the jar
@@ -205,7 +205,7 @@ fn handle_glass(mut event: EventData<BlockPlaceEvent>) -> EventData<BlockPlaceEv
     // Step 14: the interior is generator-built (no async build): run the callback hooks now.
     hooks::preview::invalidate(placed_jar.id());
     hooks::preview::refresh(placed_jar.id());
-    hooks::spectator::placed(placed_jar.id());
+    hooks::spectator::placed(server, placed_jar.id());
     // A placed jar has no carrier any more (spec03 §B.12 anchor table, plan 07 C1).
     crate::carrier::note_placed(placed_jar.id());
 

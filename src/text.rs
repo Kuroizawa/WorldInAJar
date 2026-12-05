@@ -101,6 +101,19 @@ pub mod msg {
     /// New in the port (plan 07 E): a player found in the interior world outside every jar.
     pub const OUTSIDE_ANY_JAR: &str = "§cYou were outside any jar and were returned to the world.";
 
+    // Plan 11: spectating (spec03 §C.14 and §A.26 step 3).
+    pub const SPECTATOR_RETURN_NOT_SAVED: &str = "§cYour spectator return point could not be saved.";
+    pub const SPECTATOR_FOLLOW_STARTED: &str =
+        "§aYou are now inside the player carrying this jar. Sneak to return.";
+    pub const SPECTATOR_INSPECT_STARTED: &str =
+        "§aYou are spectating the miniature world. Fly outside its boundary to return.";
+    pub const SPECTATOR_JAR_GONE: &str =
+        "§cThat jar no longer exists. You were moved to a safe location.";
+    pub const SPECTATOR_RETURNED_INSIDE: &str = "§aYou returned inside the jar.";
+    pub const SPECTATOR_RETURNED_TO_BODY: &str = "§aYou returned to your body.";
+    pub const NO_SPECTATE_PERMISSION: &str = "§cYou do not have permission to spectate jars.";
+    pub const SPECTATE_NOT_READY: &str = "§cThat miniature world is not ready to spectate.";
+
     /// Every constant message in this module, verified by `/jar selftest`.
     pub const ALL_CONSTANTS: &[&str] = &[
         PLAYERS_ONLY,
@@ -172,6 +185,14 @@ pub mod msg {
         TELEPORT_REDIRECTED,
         RESPAWN_POINT_SET,
         OUTSIDE_ANY_JAR,
+        SPECTATOR_RETURN_NOT_SAVED,
+        SPECTATOR_FOLLOW_STARTED,
+        SPECTATOR_INSPECT_STARTED,
+        SPECTATOR_JAR_GONE,
+        SPECTATOR_RETURNED_INSIDE,
+        SPECTATOR_RETURNED_TO_BODY,
+        NO_SPECTATE_PERMISSION,
+        SPECTATE_NOT_READY,
     ];
 
     /// Formats `§cThere is not enough empty space for this <W>x<H>x<D> jar assembly.`.

@@ -675,6 +675,53 @@ impl Ctx {
                     None => Outcome::Fail(format!("held item is {held}")),
                 })
             }
+            "expect_gamemode" => {
+                // The last game-mode change event (or respawn packet) names this mode.
+                let want = a.first().ok_or("expect_gamemode <survival|creative|adventure|spectator> [timeout]")?;
+                let code: u8 = match want.as_str() {
+                    "survival" => 0,
+                    "creative" => 1,
+                    "adventure" => 2,
+                    "spectator" => 3,
+                    _ => return Err("expect_gamemode: survival, creative, adventure or spectator".into()),
+                };
+                let t = Self::timeout_arg(&a, 1, 5.0)?;
+                let found = self.poll(t, |c| (lock(&c.bot.state).gamemode == code).then_some(())).await;
+                let (gm, log) = {
+                    let s = lock(&self.bot.state);
+                    (s.gamemode, s.gamemode_log.clone())
+                };
+                Ok(match found {
+                    Some(()) => Outcome::Pass(format!("game mode {want} (changes seen: {log:?})")),
+                    None => Outcome::Fail(format!("game mode is {gm}, wanted {code} ({want}); changes seen: {log:?}")),
+                })
+            }
+            "expect_camera" => {
+                // `self`: the camera is on the bot (or nothing was ever sent); `other`: the server
+                // attached it to another entity (the followed carrier).
+                let want = a.first().ok_or("expect_camera <self|other> [timeout]")?;
+                let on_other = match want.as_str() {
+                    "other" => true,
+                    "self" => false,
+                    _ => return Err("expect_camera: self or other".into()),
+                };
+                let t = Self::timeout_arg(&a, 1, 5.0)?;
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        let other = s.camera.is_some_and(|id| id != s.entity_id);
+                        (other == on_other).then(|| format!("camera {:?} (own entity {}, {} packets)", s.camera, s.entity_id, s.camera_packets))
+                    })
+                    .await;
+                let (cam, own, n) = {
+                    let s = lock(&self.bot.state);
+                    (s.camera, s.entity_id, s.camera_packets)
+                };
+                Ok(match found {
+                    Some(m) => Outcome::Pass(m),
+                    None => Outcome::Fail(format!("camera is {cam:?} (own entity {own}, {n} packets), wanted {want}")),
+                })
+            }
             "expect_world_change" => {
                 let t = Self::timeout_arg(&a, 0, 5.0)?;
                 let found = self
