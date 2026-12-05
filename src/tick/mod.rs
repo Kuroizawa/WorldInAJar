@@ -39,6 +39,9 @@ pub enum Job {
         pos: [i32; 3],
         player: Option<PlayerId>,
         detach: bool,
+        /// Looks at the broken block already made (the host may remove it a moment after the
+        /// next tick started, see `wiaj_core::interaction::BREAK_LOOKS`).
+        attempt: u8,
     },
     /// Verifies and repairs the glass footprint of one placed jar (Plan 05 C1 / D1 / F3).
     IntegrityJar(JarId),
@@ -404,8 +407,9 @@ fn run_job(server: &Server, budget: &mut Budget, job: Job) {
                 pos,
                 player,
                 detach,
+                attempt,
             } => {
-                listener::break_::after_break(server, jar, pos, player, detach);
+                listener::break_::after_break(server, jar, pos, player, detach, attempt);
             }
             Job::IntegrityJar(jar) => {
                 listener::protect::integrity_jar(server, jar);

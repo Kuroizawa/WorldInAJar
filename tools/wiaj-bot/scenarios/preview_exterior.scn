@@ -23,7 +23,9 @@ anchor
 cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
 wait 5t
 cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
-wait 10t
+wait 3t
+console kill @e[type=item]                  # drops of the destroyed vegetation (seeds ...) must not be auto-collected into the hotbar
+wait 7t
 move ~0.5 ~ ~0.5
 save_pos outside
 cmd jar create
@@ -132,7 +134,8 @@ pickup 6 5s
 expect_inv "World in a Jar"
 
 # --- put it down again: the interior is kept, the miniature comes back
-hotbar 0
+# (the server may have auto-collected decaying-leaf drops into hotbar 0 meanwhile: find the jar)
+hotbar_find "World in a Jar"
 move ~0.5 ~ ~0.5
 use_on ~0 ~-1 ~-2 up
 expect_chat "Jar placed."

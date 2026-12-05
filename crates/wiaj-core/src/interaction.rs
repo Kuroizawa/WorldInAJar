@@ -270,6 +270,40 @@ pub fn piston_may_touch(
     false
 }
 
+/// How many times the next-tick part of a jar break may look at the broken block before it
+/// concludes that another handler cancelled the break.
+///
+/// The host fires `BlockBreakEvent` on the network task and removes the block only after the
+/// handler returned. The plugin's repeating tick runs on another task and can start the very
+/// next instant, so a job scheduled for "the next tick" may see the glass that is about to be
+/// removed. Every look is one tick (50 ms) after the previous one.
+pub const BREAK_LOOKS: u8 = 5;
+
+/// What the next-tick part of a jar break does after looking at the broken block.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BreakFollowUp {
+    /// The block is gone: pick the jar up / detach the part.
+    Proceed,
+    /// The block is still glass but the host may not have removed it yet: look again next tick
+    /// (the "break pending" shield of the integrity sweep stays up meanwhile).
+    LookAgain,
+    /// The block stayed glass for [`BREAK_LOOKS`] looks: a later handler cancelled the break.
+    Cancelled,
+}
+
+/// Decides the next step of a jar break from what the block looks like now. `attempt` counts the
+/// looks already made before this one (0 for the first).
+#[must_use]
+pub const fn break_follow_up(glass_still_there: bool, attempt: u8) -> BreakFollowUp {
+    if !glass_still_there {
+        BreakFollowUp::Proceed
+    } else if attempt.saturating_add(1) < BREAK_LOOKS {
+        BreakFollowUp::LookAgain
+    } else {
+        BreakFollowUp::Cancelled
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,5 +593,19 @@ mod tests {
         // Vertical direction works.
         assert!(piston_may_touch(piston, Face::Up, |p| p == [10, 77, 20]));
         assert!(!piston_may_touch(piston, Face::Up, |p| p == [10, 78, 20]));
+    }
+
+    #[test]
+    fn break_follow_up_waits_for_the_host_before_calling_it_cancelled() {
+        // Block already gone: proceed on any look.
+        for attempt in 0..BREAK_LOOKS {
+            assert_eq!(break_follow_up(false, attempt), BreakFollowUp::Proceed);
+        }
+        // Glass still there: look again until the last look, then it counts as cancelled.
+        for attempt in 0..BREAK_LOOKS - 1 {
+            assert_eq!(break_follow_up(true, attempt), BreakFollowUp::LookAgain);
+        }
+        assert_eq!(break_follow_up(true, BREAK_LOOKS - 1), BreakFollowUp::Cancelled);
+        assert_eq!(break_follow_up(true, u8::MAX), BreakFollowUp::Cancelled);
     }
 }

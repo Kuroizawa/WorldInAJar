@@ -413,6 +413,35 @@ impl Ctx {
                 bot.hotbar(n).await?;
                 Ok(Outcome::Ok)
             }
+            "hotbar_find" => {
+                // Selects the hotbar slot holding an item whose description contains <text>
+                // (the server may auto-collect stray items, e.g. decaying leaves, into the
+                // first free slot, so a scenario cannot assume where a returned jar lands).
+                let needle = a.first().ok_or("hotbar_find <text> [timeout]")?.clone();
+                let t = Self::timeout_arg(&a, 1, 3.0)?;
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        s.inventory
+                            .iter()
+                            .find(|(k, i)| (36..=44).contains(*k) && i.describe().contains(&needle))
+                            .map(|(k, i)| (*k, i.describe()))
+                    })
+                    .await;
+                Ok(match found {
+                    Some((slot, desc)) => {
+                        self.bot.hotbar(slot - 36).await?;
+                        Outcome::Pass(format!("hotbar slot {}: {desc}", slot - 36))
+                    }
+                    None => {
+                        let inv = {
+                            let s = lock(&self.bot.state);
+                            s.inventory.iter().map(|(k, i)| format!("{k}:{}", i.describe())).collect::<Vec<_>>().join(", ")
+                        };
+                        Outcome::Fail(format!("no hotbar item matching \"{needle}\"; inventory: [{inv}]"))
+                    }
+                })
+            }
             "use_on" => {
                 let (b, n) = self.block_arg(&a, 0)?;
                 let face = face_id(a.get(n).ok_or("use_on <x y z> <face> [cursor=x,y,z]")?)?;

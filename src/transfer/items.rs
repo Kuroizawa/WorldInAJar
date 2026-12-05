@@ -62,8 +62,8 @@ use wiaj_core::deferred::Action;
 use wiaj_core::face::Face;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::item_track::{
-    DropRejected, HandAfter, MAX_POLLS_PER_TICK, PENDING_DROP_TTL, PendingDrop, SINGLE_ENTITY_MAX_COUNT, Tracked,
-    Untrack, dropped_amount, resolve_drop, would_cycle,
+    DropProgress, DropRejected, HandAfter, MAX_POLLS_PER_TICK, PENDING_DROP_TTL, PendingDrop, SINGLE_ENTITY_MAX_COUNT,
+    Tracked, Untrack, drop_progress, resolve_drop, would_cycle,
 };
 use wiaj_core::layout::CellLayout;
 use wiaj_core::record::JarRecord;
@@ -300,14 +300,18 @@ impl EventHandler<EntityPickupItemEvent> for ItemEvents {
 
 impl EventHandler<ItemMergeEvent> for ItemEvents {
     fn handle(&self, _server: Server, event: EventData<ItemMergeEvent>) -> EventData<ItemMergeEvent> {
+        let (survivor, source) = (i64::from(event.entity_id), i64::from(event.target_id));
+        let tick = state::current_tick();
         let out = state::with_entity_transfer(|s| {
-            let ids = s.items.on_merge(i64::from(event.entity_id), i64::from(event.target_id));
-            s.pending.flag_merge();
+            let ids = s.items.on_merge(survivor, source);
+            // A pending drop does not know its entity yet: remember the ids, the resolution
+            // looks its entity up (only a merge that names it makes its count uncertain).
+            s.events.record(tick, survivor, source);
             (ids, s.items.take_removed())
         });
         if let Some((ids, parked)) = out {
             if !ids.is_empty() {
-                debug!("item merge {} + {}: untracked {ids:?}", event.entity_id, event.target_id);
+                debug!("item merge {survivor} + {source}: untracked {ids:?}");
             }
             drop(parked);
         }
@@ -322,11 +326,12 @@ impl EventHandler<InventoryPickupItemEvent> for ItemEvents {
         event: EventData<InventoryPickupItemEvent>,
     ) -> EventData<InventoryPickupItemEvent> {
         let id = i64::from(event.item_entity_id);
-        let key = bare(&event.item_id);
+        let tick = state::current_tick();
         let out = state::with_entity_transfer(|s| {
             let hit = s.items.on_inventory_pickup(id);
-            // A hopper may also have taken an item we have not bound to an entity yet.
-            s.pending.flag_item(&key);
+            // A hopper may also have taken an item we have not bound to an entity yet: the event
+            // names the entity, so a pending drop that resolves to it is rejected.
+            s.events.record(tick, id, id);
             (hit, s.items.take_removed())
         });
         if let Some((hit, parked)) = out {
@@ -421,7 +426,10 @@ fn on_pickup(server: &Server, picker_entity: i32, item_name: &str) {
         let ids = s
             .items
             .on_pickup(&key, picker.as_ref().map(|(w, _)| w.as_str()), picker.as_ref().map(|(_, p)| *p));
-        s.pending.flag_item(&key);
+        // Pending drops of that item near the picker may have been (partly) picked up before the
+        // plugin learned their entity; far-away pickups cannot concern them.
+        s.pending
+            .flag_pickup(&key, picker.as_ref().map(|(w, p)| (w.as_str(), *p)));
         (ids, s.items.take_removed())
     });
     if let Some((ids, parked)) = out {
@@ -754,31 +762,66 @@ fn resolve_pending(server: &Server, now: u64, calls: &mut Calls) {
                     item_key,
                     stack,
                     jar,
+                    created,
                     ..
                 } = pending;
                 stack.set_count(amount);
-                track(Tracked {
-                    entity,
-                    world,
-                    item_key,
-                    count: amount,
-                    pos,
-                    prev: None,
-                    last_poll: None,
-                    born: now,
-                    cooldown_until: 0,
-                    jar,
-                    stack,
-                });
+                track_resolved(
+                    created,
+                    Tracked {
+                        entity,
+                        world,
+                        item_key,
+                        count: amount,
+                        pos,
+                        prev: None,
+                        last_poll: None,
+                        born: now,
+                        cooldown_until: 0,
+                        jar,
+                        stack,
+                    },
+                );
             }
-            // The host adds the dropped entity right after the drop event returns; a plugin tick
-            // that starts in between sees nothing yet. Look again on the next tick.
-            Err(DropRejected::NoCandidate) if now.saturating_sub(pending.created) < PENDING_DROP_TTL => {
+            // The host fires the drop event, *then* takes the items out of the hand and adds the
+            // dropped entity; a plugin tick that starts in between sees an unchanged hand or no
+            // entity yet. Look again on the next tick (a cancelled drop simply expires).
+            Err(why @ (DropRejected::NoCandidate | DropRejected::HandUnchanged))
+                if now.saturating_sub(pending.created) < PENDING_DROP_TTL =>
+            {
+                debug!("pending drop of {} not visible yet ({why:?}); looking again next tick", pending.item_key);
                 let evicted = state::with_entity_transfer(|s| s.pending.requeue(pending));
                 drop(evicted);
             }
             Err(why) => debug!("pending drop of {} not tracked: {why:?}", pending.item_key),
         }
+    }
+}
+
+/// Starts tracking a resolved drop unless a merge or hopper event named its entity since the drop
+/// (the event fired before the plugin knew the entity, so its count is no longer certain). The
+/// check and the insertion share one lock: an event arriving later finds the entry and untracks.
+fn track_resolved(created: u64, entry: Tracked<ItemStack>) {
+    let id = entry.entity;
+    let out = state::with_entity_transfer(|s| {
+        let named = s.events.names(id, created);
+        if named {
+            // Not tracked: the entry leaves the lock as the "parked" handle to be dropped there.
+            (named, vec![entry])
+        } else {
+            (named, s.items.track(entry).into_iter().map(|(t, _)| t).collect())
+        }
+    });
+    match out {
+        Some((true, parked)) => {
+            debug!("pending drop resolved to item entity {id}, which a merge/hopper event named: not tracked");
+            drop(parked);
+        }
+        Some((false, evicted)) => {
+            debug!("tracking item entity {id}");
+            drop(evicted);
+        }
+        None => {}
     }
 }
 
@@ -802,7 +845,7 @@ fn resolve_one(
         .as_ref()
         .filter(|s| !items::is_empty_stack(Some(*s)))
         .map(|s| (items::normalized_item_key(s), s.get_count()));
-    let amount = dropped_amount(
+    let amount = match drop_progress(
         &pending.item_key,
         pending.hand_before,
         pending.event_count,
@@ -810,8 +853,11 @@ fn resolve_one(
             item_key: k.as_str(),
             count: *c,
         }),
-    )
-    .ok_or(DropRejected::HandChanged)?;
+    ) {
+        DropProgress::Dropped(amount) => amount,
+        DropProgress::NotYet => return Err(DropRejected::HandUnchanged),
+        DropProgress::Changed => return Err(DropRejected::HandChanged),
+    };
     calls.add(2);
     let near = player
         .as_entity()

@@ -17,7 +17,7 @@
 //!    pickup, merge, hopper, age, world change, eviction, disappearance.
 //! 3. A transfer happens only for an entry that passes [`Table::eligible`].
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 /// Maximum number of simultaneously tracked item entities (oldest is evicted).
 pub const MAX_TRACKED: usize = 256;
@@ -39,6 +39,15 @@ pub const DROP_CANDIDATE_RADIUS: f64 = 2.5;
 pub const PENDING_DROP_TTL: u64 = 3;
 /// Maximum number of simultaneously pending drops.
 pub const MAX_PENDING: usize = 32;
+/// A pickup event by a picker farther than this (blocks) from the eye position of a pending drop
+/// cannot concern the entity that drop creates: the entity lies within [`DROP_CANDIDATE_RADIUS`]
+/// of the eye (a little more while it flies), and a picker reaches [`PICKUP_RADIUS`] from it.
+pub const PENDING_PICKUP_RADIUS: f64 = PICKUP_RADIUS + DROP_CANDIDATE_RADIUS + 1.5;
+/// Maximum number of entries of an [`EventLog`].
+pub const EVENT_LOG_CAP: usize = 256;
+/// Entries of an [`EventLog`] older than this many ticks are forgotten (more than the longest
+/// life of a pending drop, [`PENDING_DROP_TTL`]).
+pub const EVENT_LOG_TTL: u64 = 20;
 /// Tracked entities that are not "hot" are polled every this many ticks.
 pub const COLD_POLL_INTERVAL: u64 = 10;
 /// A stack with at most this many items becomes exactly one item entity (the scatter splits
@@ -380,6 +389,10 @@ pub struct PendingDrop<S> {
 pub enum DropRejected {
     /// The hand slot changed in some way other than losing exactly the dropped amount.
     HandChanged,
+    /// The hand still holds exactly what it held at the event: the host fires the drop event
+    /// *before* it takes the items out of the hand, and the plugin tick can run in between. Not
+    /// a rejection yet: look again next tick.
+    HandUnchanged,
     /// A merge event fired while the drop was unresolved.
     MergeSeen,
     /// No new item entity near the eye position.
@@ -418,6 +431,108 @@ pub fn dropped_amount(
         None if remaining == 0 => Some(event_count),
         Some(a) if remaining > 0 && a.item_key == item_key && a.count == remaining => Some(event_count),
         _ => None,
+    }
+}
+
+/// What the hand slot says about a pending drop.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DropProgress {
+    /// Exactly `event_count` items left the hand (see [`dropped_amount`]): this many were dropped.
+    Dropped(u8),
+    /// The hand is exactly as it was at the event: the host has not taken the items yet (or the
+    /// drop was cancelled; either way nothing certain can be said yet).
+    NotYet,
+    /// The slot changed in some other way: the drop cannot be tracked.
+    Changed,
+}
+
+/// Classifies the hand slot after a drop event: [`dropped_amount`] for the exact delta, and "not
+/// yet" when the slot still holds the whole stack the event saw.
+#[must_use]
+pub fn drop_progress(
+    item_key: &str,
+    hand_before: u8,
+    event_count: u8,
+    after: Option<HandAfter<'_>>,
+) -> DropProgress {
+    if let Some(amount) = dropped_amount(item_key, hand_before, event_count, after) {
+        return DropProgress::Dropped(amount);
+    }
+    match after {
+        Some(a) if event_count > 0 && event_count <= hand_before && a.item_key == item_key && a.count == hand_before => {
+            DropProgress::NotYet
+        }
+        _ => DropProgress::Changed,
+    }
+}
+
+/// Item-entity ids named by recent merge / hopper events, to tell whether the entity a pending
+/// drop resolves to took part in one before the plugin knew its id.
+///
+/// `ItemMergeEvent` names the survivor and the source entity, `InventoryPickupItemEvent` the
+/// entity; both fire before the stack changes. A drop's entity id is unknown until it is
+/// resolved, so events are remembered by id for a few ticks and looked up at resolution: only a
+/// merge that really names the resolved entity makes its count uncertain (an unrelated merge
+/// elsewhere on the server must not).
+#[derive(Debug, Default)]
+pub struct EventLog {
+    entries: VecDeque<(u64, i64, i64)>,
+    /// Tick of the newest entry that had to be evicted for space (everything since is unknown).
+    overflow_tick: Option<u64>,
+}
+
+impl EventLog {
+    /// An empty log.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            overflow_tick: None,
+        }
+    }
+
+    /// Number of remembered events.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether nothing is remembered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Remembers an event at `tick` naming the entities `a` and `b` (pass the same id twice for a
+    /// single-entity event). Forgets entries older than [`EVENT_LOG_TTL`] and, when the log is
+    /// full, the oldest entry (remembering that something may be missing since its tick).
+    pub fn record(&mut self, tick: u64, a: i64, b: i64) {
+        while self
+            .entries
+            .front()
+            .is_some_and(|(t, _, _)| t.saturating_add(EVENT_LOG_TTL) < tick)
+        {
+            self.entries.pop_front();
+        }
+        if self.entries.len() >= EVENT_LOG_CAP
+            && let Some((t, _, _)) = self.entries.pop_front()
+        {
+            self.overflow_tick = Some(self.overflow_tick.map_or(t, |o| o.max(t)));
+        }
+        self.entries.push_back((tick, a, b));
+    }
+
+    /// Whether an event at tick `since` or later names `entity` — or may have, because the log
+    /// lost entries since then (then the answer is the safe "yes").
+    #[must_use]
+    pub fn names(&self, entity: u32, since: u64) -> bool {
+        if self.overflow_tick.is_some_and(|o| o >= since) {
+            return true;
+        }
+        let id = i64::from(entity);
+        self.entries
+            .iter()
+            .any(|&(t, a, b)| t >= since && (a == id || b == id))
     }
 }
 
@@ -491,18 +606,21 @@ impl<S> Pending<S> {
         self.push(drop)
     }
 
-    /// An item-merge event fired: every unresolved drop may have been merged into.
-    pub fn flag_merge(&mut self) {
-        for d in &mut self.drops {
-            d.merge_seen = true;
-        }
-    }
-
     /// A pickup event for `item_key` fired: unresolved drops of that item may have been picked
-    /// up (or partly so) before the plugin learned their entity.
-    pub fn flag_item(&mut self, item_key: &str) {
+    /// up (or partly so) before the plugin learned their entity. The event names the picker only;
+    /// when its position is known, drops farther than [`PENDING_PICKUP_RADIUS`] from it (or in
+    /// another world) cannot be concerned and are left alone, with `None` every drop of the item
+    /// is flagged (a mob picked it up).
+    pub fn flag_pickup(&mut self, item_key: &str, picker: Option<(&str, [f64; 3])>) {
         for d in &mut self.drops {
-            if d.item_key == item_key {
+            if d.item_key != item_key {
+                continue;
+            }
+            let concerned = match picker {
+                Some((world, pos)) => d.world == world && distance(d.eye, pos) <= PENDING_PICKUP_RADIUS,
+                None => true,
+            };
+            if concerned {
                 d.merge_seen = true;
             }
         }
@@ -832,26 +950,90 @@ mod tests {
     }
 
     #[test]
-    fn merge_flag_marks_every_pending_drop() {
+    fn pickup_flags_only_drops_of_that_item_near_the_picker() {
         let mut p: Pending<()> = Pending::new();
-        let _ = p.push(pd(10));
-        let _ = p.push(pd(10));
-        p.flag_merge();
-        let due = p.take_due(11);
-        assert!(due.iter().all(|(d, r)| r.is_ok() && d.merge_seen));
-    }
-
-    #[test]
-    fn pickup_flags_only_drops_of_that_item() {
-        let mut p: Pending<()> = Pending::new();
-        let _ = p.push(pd(10));
+        let _ = p.push(pd(10)); // diamond at the origin, world "world"
         let mut other = pd(10);
         other.item_key = "stone".into();
         let _ = p.push(other);
-        p.flag_item("diamond");
+        // a picker far away (e.g. a hopper-less player across the map) concerns nobody
+        p.flag_pickup("diamond", Some(("world", [50.0, 0.0, 0.0])));
+        // another world concerns nobody
+        p.flag_pickup("diamond", Some(("other", [0.0, 0.0, 0.0])));
         let due = p.take_due(11);
+        assert!(due.iter().all(|(d, _)| !d.merge_seen));
+        for (d, _) in due {
+            let _ = p.requeue(d);
+        }
+        // a picker within reach flags the drops of that item only
+        p.flag_pickup("diamond", Some(("world", [3.0, 0.0, 0.0])));
+        let due = p.take_due(12);
         assert!(due.iter().find(|(d, _)| d.item_key == "diamond").is_some_and(|(d, _)| d.merge_seen));
         assert!(due.iter().find(|(d, _)| d.item_key == "stone").is_some_and(|(d, _)| !d.merge_seen));
+        for (d, _) in due {
+            let _ = p.requeue(d);
+        }
+        // an unknown picker (a mob) flags every drop of the item
+        let mut q: Pending<()> = Pending::new();
+        let _ = q.push(pd(10));
+        q.flag_pickup("diamond", None);
+        assert!(q.take_due(11).iter().all(|(d, _)| d.merge_seen));
+    }
+
+    #[test]
+    fn drop_progress_tells_not_yet_from_changed() {
+        let full = HandAfter { item_key: "diamond", count: 5 };
+        let rest = HandAfter { item_key: "diamond", count: 4 };
+        let other = HandAfter { item_key: "stone", count: 5 };
+        // 1 of 5 thrown, hand now 4: done
+        assert_eq!(drop_progress("diamond", 5, 1, Some(rest)), DropProgress::Dropped(1));
+        // the whole stack thrown, hand empty: done
+        assert_eq!(drop_progress("diamond", 5, 5, None), DropProgress::Dropped(5));
+        // the hand still holds the whole stack the event saw: the host has not taken it yet
+        assert_eq!(drop_progress("diamond", 5, 1, Some(full)), DropProgress::NotYet);
+        assert_eq!(drop_progress("diamond", 5, 5, Some(full)), DropProgress::NotYet);
+        // anything else is a real change
+        assert_eq!(drop_progress("diamond", 5, 1, Some(other)), DropProgress::Changed);
+        assert_eq!(drop_progress("diamond", 5, 1, Some(HandAfter { item_key: "diamond", count: 3 })), DropProgress::Changed);
+        assert_eq!(drop_progress("diamond", 5, 1, None), DropProgress::Changed);
+        // a nonsensical event never waits
+        assert_eq!(drop_progress("diamond", 5, 0, Some(full)), DropProgress::Changed);
+        assert_eq!(drop_progress("diamond", 3, 4, Some(HandAfter { item_key: "diamond", count: 3 })), DropProgress::Changed);
+    }
+
+    #[test]
+    fn event_log_names_only_the_entities_of_events_since_the_drop() {
+        let mut log = EventLog::new();
+        // an unrelated merge elsewhere does not concern entity 7
+        log.record(10, 100, 101);
+        assert!(!log.names(7, 10));
+        // a merge naming 7 as survivor or as source does, from the tick of the drop on
+        log.record(11, 7, 200);
+        log.record(11, 300, 8);
+        assert!(log.names(7, 10));
+        assert!(log.names(8, 11));
+        // events before the drop do not count
+        assert!(!log.names(7, 12));
+        assert!(!log.names(100, 11));
+        // a single-entity (hopper) event names that entity
+        log.record(12, 9, 9);
+        assert!(log.names(9, 12));
+    }
+
+    #[test]
+    fn event_log_forgets_old_events_and_is_conservative_when_full() {
+        let mut log = EventLog::new();
+        log.record(1, 5, 6);
+        log.record(1 + EVENT_LOG_TTL + 1, 1, 2);
+        assert_eq!(log.len(), 1, "the old entry was forgotten");
+        // overflow within one tick: the lost entries make every later question answer "yes"
+        let mut log = EventLog::new();
+        for i in 0..=EVENT_LOG_CAP {
+            log.record(100, i as i64, i as i64 + 1_000_000);
+        }
+        assert_eq!(log.len(), EVENT_LOG_CAP);
+        assert!(log.names(4_000_000, 100), "an evicted entry may have named it");
+        assert!(!log.names(4_000_000, 101), "but not for drops created after the overflow");
     }
 
     #[test]

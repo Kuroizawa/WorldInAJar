@@ -98,6 +98,7 @@ Actions:
 | `look <yaw> <pitch>` / `look_at <block>` | turn |
 | `sneak on\|off`, `sprint on\|off`, `jump on\|off` | input flags |
 | `hotbar <0-8>` | select a hotbar slot |
+| `hotbar_find <text> [3s]` | select the hotbar slot whose item description contains `<text>` (FAIL when none): the server auto-collects stray drops, e.g. decaying leaves of the random-seed world, into the first free slot, so a returned item does not always land in slot 0 |
 | `use_on <block> <face> [cursor=x,y,z]` | right-click a face (`down up north south west east`): looks at the face centre (or `cursor`, 0..1 in the block) first, as the plugin resolves clicks by ray trace |
 | `use_item` | right-click the air |
 | `break <block> [face=up] [ticks=12]` | survival digging: start, wait, finish (glass by hand needs ~7 ticks) |

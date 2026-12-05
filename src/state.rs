@@ -38,7 +38,7 @@ use wiaj_core::preview::Layer;
 use wiaj_core::repo::{JarRepository, LayoutConfig};
 use wiaj_core::sessions::Sessions;
 use wiaj_core::snapshot::{ComposeJob, Snapshot, StateFacts};
-use wiaj_core::item_track::{Pending, Table};
+use wiaj_core::item_track::{EventLog, Pending, Table};
 use wiaj_core::transfer::Cooldowns;
 
 use crate::combine::PendingOp;
@@ -343,6 +343,9 @@ pub struct EntityTransferState {
     pub items: Table<ItemStack>,
     /// Player drops waiting one tick for their entity to appear.
     pub pending: Pending<ItemStack>,
+    /// Entities named by recent merge / hopper events (a pending drop's entity id is unknown
+    /// until it resolves; the log tells then whether that entity took part in one).
+    pub events: EventLog,
     /// 5-tick transfer cooldown keyed by entity id (mobs and re-tracked items).
     pub cooldowns: Cooldowns<u32>,
     /// Previous position of mobs seen near a door: `entity id -> (world, position, tick)`.

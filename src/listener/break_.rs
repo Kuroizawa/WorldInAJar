@@ -10,7 +10,7 @@ use pumpkin_plugin_api::{Context, Player, Server, World};
 use tracing::{debug, warn};
 use wiaj_core::deferred::Action;
 use wiaj_core::ids::{JarId, PlayerId};
-use wiaj_core::interaction::footprint_cells;
+use wiaj_core::interaction::{BreakFollowUp, break_follow_up, footprint_cells};
 use wiaj_core::record::JarRecord;
 
 use crate::interior::palette;
@@ -39,11 +39,11 @@ impl EventHandler<BlockBreakEvent> for JarBreakHandler {
         _server: Server,
         mut event: EventData<BlockBreakEvent>,
     ) -> EventData<BlockBreakEvent> {
+        let pos = [event.block_pos.x, event.block_pos.y, event.block_pos.z];
         // Step 1.
         if event.cancelled {
             return event;
         }
-        let pos = [event.block_pos.x, event.block_pos.y, event.block_pos.z];
         // The temporary barrel of `drop::drop_stack` is never a jar block.
         if crate::drop::is_temp_block(pos) {
             return event;
@@ -121,6 +121,7 @@ impl EventHandler<BlockBreakEvent> for JarBreakHandler {
             l.pending_breaks.insert(jar_id, now);
         });
         let player_id = state::player_id_from_uuid(player.get_id());
+        debug!("jar break {pos:?} accepted at tick {now}; AfterBreak scheduled (detach={detach_requested})");
         tick::run_later(
             1,
             Job::AfterBreak {
@@ -128,6 +129,7 @@ impl EventHandler<BlockBreakEvent> for JarBreakHandler {
                 pos,
                 player: Some(player_id),
                 detach: detach_requested,
+                attempt: 0,
             },
         );
         hooks::preview::transport_block(&world_name, pos);
@@ -136,31 +138,63 @@ impl EventHandler<BlockBreakEvent> for JarBreakHandler {
 }
 
 /// `Job::AfterBreak` (spec03 §A.4 step 7): detach a part or pick the whole jar up.
+///
+/// The host fires `BlockBreakEvent` on the network task and writes the air block only after the
+/// handler returned, while this job runs on the server tick; the tick can start right between
+/// the two. A job that still sees glass therefore looks again on the next tick (up to
+/// `BREAK_LOOKS` looks, `attempt` counts them) and keeps the "break pending" shield of the
+/// integrity sweep up meanwhile; only a block that stays glass counts as cancelled.
 pub fn after_break(
     server: &Server,
     jar_id: JarId,
     pos: [i32; 3],
     player: Option<PlayerId>,
     detach_requested: bool,
+    attempt: u8,
 ) {
+    debug!("AfterBreak {pos:?} tick={} attempt={attempt} detach={detach_requested}", state::current_tick());
+    if after_break_step(server, jar_id, pos, player, detach_requested, attempt) {
+        tick::run_later(
+            1,
+            Job::AfterBreak {
+                jar: jar_id,
+                pos,
+                player,
+                detach: detach_requested,
+                attempt: attempt.saturating_add(1),
+            },
+        );
+        return;
+    }
     state::with_listener(|l| {
         l.pending_breaks.remove(&jar_id);
     });
+}
 
+/// One look of [`after_break`]. Returns `true` when the broken block is still glass and the
+/// host may yet remove it (look again next tick).
+fn after_break_step(
+    server: &Server,
+    jar_id: JarId,
+    pos: [i32; 3],
+    player: Option<PlayerId>,
+    detach_requested: bool,
+    attempt: u8,
+) -> bool {
     // 7.2: the record must still be a placed jar that occupies the broken block.
     let Some(current) = state::with_repo(|r| r.by_id(jar_id).cloned()).flatten() else {
-        return;
+        return false;
     };
     if !current.placed() || !current.is_at(current.world(), pos[0], pos[1], pos[2]) {
-        return;
+        return false;
     }
     let Some(world) = server.get_world_by_name(current.world()) else {
-        return;
+        return false;
     };
     // 7.1 adaptation: if a later handler cancelled the break the glass is still there.
     let chunk_loaded = world.get_chunk(pos[0] >> 4, pos[2] >> 4).is_some();
     if !chunk_loaded {
-        return;
+        return false;
     }
     let glass = palette::glass_state_id();
     let state_now = world.get_block_state_id(BlockPos {
@@ -168,17 +202,25 @@ pub fn after_break(
         y: pos[1],
         z: pos[2],
     });
-    if glass == Some(state_now) {
-        debug!("jar break at {pos:?} was cancelled by another handler; nothing to do");
-        return;
+    match break_follow_up(glass == Some(state_now), attempt) {
+        BreakFollowUp::Proceed => {}
+        BreakFollowUp::LookAgain => {
+            debug!("jar break at {pos:?}: the block is still glass at look {attempt}; looking again next tick");
+            return true;
+        }
+        BreakFollowUp::Cancelled => {
+            debug!("jar break at {pos:?} was cancelled by another handler; nothing to do");
+            return false;
+        }
     }
+    debug!("jar break at {pos:?}: block gone at look {attempt}; picking up");
 
     let player_handle = player.and_then(|id| server.get_player_by_uuid(state::uuid_from_player_id(id)));
 
     // 7.3: detach granularity is a part (spec03 §A.4 step 7.3, Plan 06 B).
     if detach_requested && current.parts().len() > 1 {
         detach::detach_part(server, player_handle.as_ref(), &current, pos);
-        return;
+        return false;
     }
 
     // The jar may have been reserved by a combination between the break and this tick (Plan 06 F):
@@ -188,10 +230,11 @@ pub fn after_break(
         if let Some(p) = player_handle.as_ref() {
             text::send_player(p, msg::JAR_STILL_BEING_CHANGED);
         }
-        return;
+        return false;
     }
 
     pick_up(server, &world, &current, pos, player_handle.as_ref());
+    false
 }
 
 /// Whole pickup (spec03 §A.4 step 7.4): record, hooks, footprint -> air, item drop.

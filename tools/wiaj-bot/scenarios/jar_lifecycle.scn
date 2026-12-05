@@ -13,7 +13,9 @@ anchor
 cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
 wait 5t                                   # commands of one player may run out of order
 cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
-wait 10t
+wait 3t
+console kill @e[type=item]                  # drops of the destroyed vegetation (seeds ...) must not be auto-collected into the hotbar
+wait 7t
 move ~0.5 ~ ~0.5
 save_pos outside
 

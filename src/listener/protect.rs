@@ -19,7 +19,7 @@ use pumpkin_plugin_api::events::{
 };
 use pumpkin_plugin_api::world::BlockPos;
 use pumpkin_plugin_api::{Context, Server};
-use tracing::info;
+use tracing::{debug, info};
 use wiaj_core::face::Face;
 use wiaj_core::ids::JarId;
 use wiaj_core::interaction::{footprint_cells, piston_may_touch};
@@ -197,6 +197,7 @@ pub fn integrity_jar(server: &Server, jar_id: JarId) -> u32 {
             z: pos[2],
         };
         if world.get_block_state_id(bp) != glass {
+            debug!("integrity restores glass at {pos:?} of jar {jar_id} (tick {})", state::current_tick());
             world.set_block_state(bp, glass, no_physics_flags());
             hooks::preview::transport_block(rec.world(), pos);
             repaired = repaired.saturating_add(1);
