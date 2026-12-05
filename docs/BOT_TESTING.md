@@ -1,0 +1,309 @@
+# In-game tests with a headless bot player
+
+`scripts/bot-test.sh` runs scripted scenarios with a real (headless) Minecraft Java client against
+a throwaway Pumpkin server that has the plugin loaded. It covers the player-driven code paths that
+`/jar selftest` and the unit tests cannot reach: placing, clicking faces, walking through portals,
+breaking jars, item pickups, deaths, relogs, combining and detaching.
+
+```
+scripts/bot-test.sh                       # build plugin + bot, run every scenario
+scripts/bot-test.sh jar_portal            # one scenario (name or path of a .scn file)
+scripts/bot-test.sh --no-build -v jar_combine   # reuse the last build, echo the transcript live
+```
+
+Exit code 0 means every assertion passed **and** the server log has no `ERROR`, panic, wasm trap or
+`store failed` line. Output: one `PASS`/`FAIL` line per assertion, a `SUMMARY` per scenario, then
+the server-log check.
+
+| File | Content |
+|---|---|
+| `target/bot-server/results/<scenario>.report` | the PASS/FAIL lines |
+| `target/bot-server/results/<scenario>.transcript` | everything the bot did and received (chat, teleports, world changes, inventory, item entities, pickups, nearby block updates), time-stamped |
+| `target/bot-server/results/<scenario>.server.log` | the full server log, plugin `DEBUG` lines included |
+| `target/bot-server/results/<scenario>.errors` | the offending log lines when the server-log check failed |
+| `target/bot-server/server.log` | the server log of the last scenario |
+
+## How it works
+
+- **Server.** For every scenario the script recreates `target/bot-server/` from `run/pumpkin` and
+  `run/pumpkin.toml` (only read). The toml is rewritten: Java on `127.0.0.1:${BOT_PORT:-25600}`,
+  `online_mode = false`, `encryption = false`, authentication, Bedrock, query, management and LAN
+  broadcast off, `allow_flight = true` (the bot has no gravity, see Limitations),
+  `spawn_protection = 0`, `use_tty = false`, no log file. The world and `plugins/data` start empty.
+  `RUST_LOG=info,pumpkin_wasm_host_common=debug` makes the plugin's `debug!` lines visible
+  (override with `BOT_RUST_LOG`). Console commands go through a FIFO (`target/bot-server/console`).
+  The script refuses to start when the port is taken, and a `trap` stops the server and the bot on
+  any exit (also Ctrl-C). It never touches `run/` (beyond reading two files), `playtest/` or ports
+  25565/25570, so it can run beside the playtest server and a smoke run.
+- **Plugin build.** The working tree (tracked + untracked, not ignored) is copied to
+  `target/bot-src/` and built there with `CARGO_TARGET_DIR=target/bot-plugin`; the main checkout's
+  `target/` dirs are not used, so a build in progress elsewhere is not disturbed.
+- **Bot.** `tools/wiaj-bot/` is a small Rust client (own workspace, host target, built into
+  `target/bot-build/`). It depends on `pumpkin-protocol`, `pumpkin-data`, `pumpkin-util` and
+  `pumpkin-nbt` from git at commit `f8a6960` — the same source as `.reference/pumpkin-master` and the
+  `run/pumpkin` nightly — so packet ids and layouts always match the server (protocol 777). The
+  first build downloads the vanilla 26.3 server jar once (pumpkin-data's build script, into the
+  cargo git checkout) and takes about a minute; later builds take seconds.
+
+### What Pumpkin's own `tools/pumpkin-headless-client-bot` provides (f8a6960), and what was added
+
+The upstream tool is a test runner, not a reusable client: it starts an **in-process** `Server`
+(temporary world, no plugins, compression/encryption off, keep-alive 600 s) and drives it with
+`server.tick()`. Its `HeadlessBot` can only:
+
+| Capability | Upstream bot | wiaj-bot |
+|---|---|---|
+| Handshake/login/configuration (offline, protocol 777) | yes | yes (+ config keep-alive, ping, code of conduct) |
+| Compression (`SetCompression`) | no (server must disable it) | yes |
+| Keep-alive replies | no (kicked after `keep_alive_time` on a real server) | yes |
+| Teleport confirmation | first one only | every one (relative flags handled), then a move packet, `player_loaded` after each world change |
+| Chunk-batch acknowledgement, play ping/pong | no | yes |
+| Move | `move_to` (position only) | `move`, `walk` (interpolated, stops on a server teleport), `look`, `look_at` |
+| Chat commands, reading chat/system/action-bar/title text | no | yes |
+| Sneak / sprint / jump input, hotbar slot | no | yes |
+| Use item on block face (aims at the face first), use item, break block (survival dig), drop (Q / Ctrl-Q), swap hands, click container slots, respawn | no | yes |
+| Own position, world changes, health, deaths, inventory (with item name, lore, custom data), item entities (spawn, movement, removal), pickups, block updates | no | yes |
+| Disconnect / reconnect as the same player (offline UUID) | no | yes |
+
+Nothing of `pumpkin-headless-client-bot` itself is used; wiaj-bot reuses its approach and the
+protocol crates.
+
+## Writing a scenario
+
+Scenarios live in `tools/wiaj-bot/scenarios/*.scn`; every file there is run by default. One step
+per line, `#` starts a comment, arguments are whitespace separated, `"double quotes"` group words.
+Steps run in order; the first failing assertion stops the scenario unless the step is prefixed with
+`soft` (then it is counted as a failure and the scenario continues).
+
+**Coordinates** (`<pos>`): `x y z` where each value is absolute (`-533`) or relative to the
+**anchor** block (`~`, `~-2`, `~0.5`), or one token `$name` / `$name:dx,dy,dz` for a position saved
+with `save_pos` (plus an offset). `anchor` sets the anchor to the block that contains the bot's feet
+(at the start: the spawn block). Block arguments are floored. Placeholders: `{bot}` (bot name),
+`{ax} {ay} {az}` (anchor), `{var}` from `capture_chat`.
+
+**Durations**: `20t` (ticks, 50 ms), `500ms`, `2s` or a plain number of seconds.
+
+Actions:
+
+| Step | Meaning |
+|---|---|
+| `console <command…>` | run a server console command (e.g. `console op {bot}`) |
+| `cmd <command…>` | run a chat command as the bot (no leading slash needed) |
+| `wait <dur>` | sleep |
+| `anchor` / `save_pos <name>` | set the anchor / remember the current position |
+| `move <pos>` | set the position in one packet (no collision checks) |
+| `walk <pos> [blocks per tick=0.2]` | walk in a straight line, one move per tick, facing the direction; stops early when the server teleports the bot |
+| `look <yaw> <pitch>` / `look_at <block>` | turn |
+| `sneak on\|off`, `sprint on\|off`, `jump on\|off` | input flags |
+| `hotbar <0-8>` | select a hotbar slot |
+| `use_on <block> <face> [cursor=x,y,z]` | right-click a face (`down up north south west east`): looks at the face centre (or `cursor`, 0..1 in the block) first, as the plugin resolves clicks by ray trace |
+| `use_item` | right-click the air |
+| `break <block> [face=up] [ticks=12]` | survival digging: start, wait, finish (glass by hand needs ~7 ticks) |
+| `drop [stack]` | Q / Ctrl-Q with the held item (the bot predicts the removal locally, like the vanilla client) |
+| `swap_hands` | F |
+| `click <window> <slot> [button=0] [mode=0]` | container click (window 0 = own inventory: 36–44 hotbar, 9–35 main, 45 off hand; modes 0 pickup, 1 shift, 2 swap, 4 throw, 6 pickup-all) |
+| `respawn` | the respawn button after a death |
+| `disconnect` / `reconnect [delay=1s]` | quit / quit and join again as the same player |
+| `pickup [radius=6] [timeout=5s]` | walk onto the nearest item entity that appeared since the last `mark`, following it, until the server reports this bot picked something up (PASS/FAIL) |
+| `mark` | move every "seen since" cursor (chat, item entities, pickups, world changes, deaths, server log) to now |
+| `print_state`, `echo <text>` | write the bot state / a note to the report |
+
+Assertions (all poll until they hold or the timeout, default in brackets, runs out):
+
+| Step | Passes when |
+|---|---|
+| `expect_chat <text> [5s]` | a chat/system/action-bar/title message containing `<text>` arrived after the chat cursor; the cursor moves past it, so consecutive `expect_chat` must follow the arrival order |
+| `capture_chat <var> <prefix> [5s]` | like `expect_chat`; the text after `<prefix>` becomes `{var}` |
+| `expect_no_chat <text> [2s]` | no such message arrives during the duration |
+| `expect_inv <text> [5s]` / `expect_no_inv <text> [5s]` | an inventory item's description (`key xN name="…" lore=[…] data={…}`) contains / no item contains `<text>` |
+| `expect_slot <slot> <text\|empty> [3s]` | window-0 slot content |
+| `expect_held <text> [3s]` / `expect_held_empty [3s]` | the selected hotbar slot |
+| `expect_world_change [5s]` / `expect_no_world_change [2s]` | a respawn/world-change packet arrived / did not arrive since the last one consumed |
+| `expect_near <pos> <radius> [5s]` / `expect_far <pos> <distance> [5s]` | distance of the bot's position |
+| `expect_item_entity <pos> [radius=4] [5s]` | a new item entity spawned within the radius |
+| `expect_pickup [5s]` | the server reported this bot collecting an item entity |
+| `expect_block <block> <name> [3s]` | the last block update received for that block names `<name>` (only changes after the chunk was sent are seen) |
+| `expect_log <text> [5s]` / `expect_no_log <text>` | a server-log line after the log cursor contains / no line contains `<text>` |
+| `expect_dead [5s]`, `expect_health <min>`, `expect_connected [wait]` | death, health, still connected |
+
+Example (from `tools/wiaj-bot/scenarios/jar_lifecycle.scn`):
+
+```
+wait 1s                                   # let the spawn chunks arrive
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone   # a flat, clear work area
+wait 5t                                   # commands of one player may run out of order
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up                      # place the jar 2 blocks north (portal faces south)
+expect_chat "Jar placed. Right-click the side facing you to enter."
+mark
+use_on ~0 ~ ~-2 south                     # right-click the portal face
+expect_world_change
+expect_far $outside 64
+cmd jar admin info
+expect_chat "Occupants: {bot}"
+cmd jar exit
+expect_world_change
+expect_near ~0.5 ~ ~-0.5 2.5
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_inv "World in a Jar"
+```
+
+Tips: build a platform with `/fill` (spawn height differs between runs although the seed is fixed);
+place jars relative to the anchor; save positions before teleports and compare with
+`expect_near`/`expect_far` (interior cells are hundreds of blocks from spawn); use `capture_chat` to
+get a jar id (`cmd jar admin info` then `capture_chat jar_id "Id: "`).
+
+### Existing scenarios
+
+| Scenario | Covers |
+|---|---|
+| `jar_lifecycle` | create, place, right-click enter, `/jar admin info`, `/jar exit`, break, item drop + pickup with lore, inventory clicks, Q-drop and pickup |
+| `jar_portal` | non-portal face ignored, walk-through enter and exit, right-click enter and inner-wall exit, teleport guard (`/tp` inside the interior world, `execute in … tp` out of it), death inside a jar → respawn inside, relog inside a jar, portal side remove / pick up / install on another face |
+| `jar_combine` | two jars, sneak-attach on a face, enter the 2x1x1 jar, break → one combined item, re-place, sneak-break the part without the portal → detached jar item |
+
+## Timing guidance
+
+- After `console op`, wait for the "Made … a server operator" message before op-only commands.
+- Commands sent back-to-back by the same player can execute out of order (seen with two `/fill`):
+  put `wait 5t` between commands that depend on each other.
+- After a teleport or world change, wait **10 ticks** before acting in the new place: chunks are
+  still arriving and the bot sends `player_loaded` only after confirming the teleport; until the
+  server has it (or 60 ticks pass), clicks and moves are ignored.
+- The plugin's walk-through has a **5-tick cooldown** after every transfer: wait ≥ 5 ticks before
+  walking back through a door.
+- Right after `use_on`/`break` the bot waits 60 ms between turning and clicking so the rotation is
+  applied before the ray trace.
+- Item entities thrown with Q cannot be picked up for 2 s; items scattered by the plugin's drop can
+  be picked up after ~0.5 s. Use `pickup` (it follows the item) rather than walking to a fixed spot.
+- Default timeouts (5 s) are generous; a typical scenario runs in 10–25 s plus ~3 s of server start.
+
+## Limitations and known flakiness
+
+- **No physics.** The bot does not fall, collide or get pushed: the server only sees the positions
+  the scenario sends. `allow_flight = true` stops the server from kicking it for "flying". Walks must
+  stop where a real client would collide (0.3 blocks in front of a wall) — walking *into* a barrier
+  wall gives suffocation damage and an unrealistically deep position. Falling after a teleport,
+  landing positions and "the player falls through the floor" cannot be observed.
+- **No world identity.** The interior world and the overworld share the dimension type
+  `minecraft:overworld`, and the bot cannot read the world name. World changes are counted from
+  respawn packets; *which* world the bot is in must be inferred from coordinates, from plugin
+  replies (`/jar admin info`) or from what a click does. A `move` to overworld coordinates while the
+  bot is (still) in the interior world "succeeds" without error.
+- **No chunk parsing.** Blocks are known only from block-update packets (changes after the chunk
+  was sent). To check existing blocks, use commands with feedback or the plugin's replies.
+- **One player per scenario.** Everything that needs a second player (a friend inside, carrying a
+  jar, two-client races) needs multi-bot support (several `Bot`s in one scenario, steps prefixed
+  with the bot name) — not implemented yet.
+- **No GUI semantics.** Container windows other than the player inventory are logged but not
+  stored; no anvil rename, crafting result or chest reading yet.
+- **No config overrides / restarts.** A scenario cannot edit `plugins/data/WorldInAJar/config.toml`
+  or restart/kill the server mid-scenario.
+- Assertions are only as good as the cursors: `expect_chat` consumes messages in arrival order;
+  `mark` before an action whose effects you check.
+- Observed flakiness while building the harness: a fixed walk to the spawn point of a scattered
+  item missed it once (hence `pickup`, which follows the item); otherwise repeated runs gave the
+  same results.
+
+## Manual steps of `docs/TESTING.md` (plans 05–07) vs the harness
+
+"Automated" = covered by an existing scenario. "Automatable now" = possible with the current steps,
+not written yet. Otherwise the missing bot/harness feature is named.
+
+| Manual step | Status |
+|---|---|
+| 05 §1.1 place a jar, message, item consumed, portal faces you | **Automated** (`jar_lifecycle`) |
+| 05 §1.2 not enough space (combined jar into an occupied block) | Automatable now (place a 2x1x1 item next to a block) |
+| 05 §1.3 creative: placing a bound jar twice creates a new blank jar | Automatable now (`cmd gamemode creative`, `use_on` twice, `/jar list`) |
+| 05 §2.1 right-click portal face enters | **Automated** |
+| 05 §2.2 other face does nothing | **Automated** (`jar_portal`, east face) |
+| 05 §2.3 no `WorldInAJar:enter` permission | Needs a way to remove a plugin permission (no vanilla command; GourdPerms on the bot server) |
+| 05 §2.4 clogged door on enter | Automatable now with a partial block in front and `use_on … cursor=` (a full block hides the face from a real client too) |
+| 05 §2.5 sneak-click with another item still enters | Automatable now (`cmd give`, `sneak on`) |
+| 05 §3.1 right-click inner door wall exits | **Automated** |
+| 05 §3.2 `/jar exit` | **Automated** |
+| 05 §3.3 clogged exit messages | Automatable now (`console setblock` in front of the portal while inside) |
+| 05 §4.1 break: jar item drops with name/lore, pickup | **Automated** |
+| 05 §4.2 re-placed jar keeps its interior | Needs a block check inside (chunk parsing, or command feedback such as `execute if block` — not verified on Pumpkin) |
+| 05 §4.3 friend stays inside while the jar is broken | Needs multi-bot |
+| 05 §4.4 barrier cannot be broken (creative) | Automatable now |
+| 05 §4.5 sneak-break of a single-part jar | Automatable now |
+| 05 §5.1–5.2 portal side remove, pick up, install, "already has a portal side" | **Automated** (remove/install); the refusal is automatable now |
+| 05 §5.3 portal side on the top face does nothing | Automatable now |
+| 05 §6 anvil rename persists | Needs bot feature: anvil window + rename-item packet |
+| 05 §7.1 TNT next to a jar is repaired | Automatable now (`console setblock`/`summon tnt`, `expect_block … glass` after a delay) |
+| 05 §7.2 pistons are blocked | Automatable now (piston + redstone block via `setblock`, `expect_block`) |
+| 05 §7.3 `/setblock air` on jar glass is repaired | Automatable now |
+| 05 §8.1–8.2 drops with a full inventory, `doMobLoot false` | Automatable now (`cmd give` 36 stacks, `expect_item_entity`, `expect_no_chat "Modified entity data"`) |
+| 05 §8.3 portal-side drop lands at the jar | **Automated** (portal side removal) |
+| 05 §8.4 no ERROR after drops | **Automated** (every run checks the log) |
+| 05 §9 lore of carried jars lists the friend inside | Needs multi-bot |
+| 05 §10 selftest with a player online | Automatable now (`console jar selftest`, `expect_log "SELFTEST DONE"`, `expect_no_log "SELFTEST FAIL"`) |
+| 06 §1 attach on each of the 6 faces | **Automated** for the east face; the other faces are automatable now |
+| 06 §2 attach a prepared jar with builds and a chest | Building is automatable now (`cmd give`, `use_on`); verifying blocks/chest contents needs chunk parsing or container reading |
+| 06 §3.1, 3.2, 3.5, 3.6 refusal messages | Automatable now |
+| 06 §3.3, 3.4 different scale / size limit | Needs harness feature: config overrides + `/jar reload` |
+| 06 §3.7, 3.8, §8.2, §11 races and "not ready" windows | Needs multi-bot and tight timing (likely flaky) |
+| 06 §4 portal adoption / portal-side drop on attach | Automatable now |
+| 06 §5, §7 friends inside during combine/detach | Needs multi-bot |
+| 06 §6 detach a part | **Automated** (part without portal); the part with the portal is automatable now |
+| 06 §9 restart mid-combination | Needs harness feature: kill/restart the server inside a scenario |
+| 06 §10 performance | Partly: `expect_no_log "exceeds budget"` (see the observation below) |
+| 06 §12–13 doomed list, selftest | Selftest via console: automatable now |
+| 07 §1 walk into the portal face | **Automated** (walking); sprint/jump/sneak variants automatable now; no physics (see Limitations) |
+| 07 §1.3 `/jar admin info` lists you | **Automated** |
+| 07 §2.1 walk into the inner door wall | **Automated** (stopping 0.3 before the wall like a real client) |
+| 07 §2.2 5-tick cooldown, no ping-pong | Automatable now |
+| 07 §3 walk-through ignores permission/clog | Needs permission removal (clog part automatable now) |
+| 07 §4, §5 friend carries the jar / jar in a chest / dropped | Needs multi-bot |
+| 07 §6.1 teleport into a jar is redirected | Automatable now if `execute in <interior world>` resolves the plugin world (unverified) |
+| 07 §6.2 teleport out of a jar refused | **Automated** (`execute in minecraft:overworld run tp`) |
+| 07 §6.3 jar → other jar refused | Automatable now (two jars); a plain `/tp` inside the interior world already yields this message |
+| 07 §6.4 ender pearl inside a jar | Automatable now in principle (`cmd give`, `use_item`); pearls are server-simulated |
+| 07 §6.5 jar inside a jar | Automatable now (place a jar inside an interior) |
+| 07 §6.6 `isolation.teleports: false` | Needs config overrides |
+| 07 §7.1 death inside → respawn inside | **Automated** |
+| 07 §7.2–7.3 bed sets the jar respawn point | Automatable now (`cmd give` a bed, place it inside, `use_on`, `/kill`) |
+| 07 §7.4 `isolation.respawns: false` | Needs config overrides |
+| 07 §8.1 relog inside a jar | **Automated** — currently FAILS (see below) |
+| 07 §8.2 relog after the jar was picked up | Needs multi-bot |
+| 07 §9 strayed in the interior world | Needs config overrides (or a working `execute in` into the plugin world) |
+| 07 §10 mob spawning | Not practical (minutes of night time); automatable but slow |
+| 07 §11 spectator/creative lore bookkeeping | Needs multi-bot (someone must carry the jar) |
+| 07 §12 idle cost | Automatable now (`expect_no_log "Tick loop EMA"`) |
+| 07 §13 kill -9 during a combination | Needs harness feature: server kill/restart |
+| 07 §14 selftest | Automatable now |
+
+## Plugin problems found with the bot (2026-12-05)
+
+Reproduced with a clean build of commit `e963f16` and with the working tree of that day (which had
+uncommitted changes of another task); both behave the same in all three scenarios.
+
+1. **Relog inside a jar loses the session (07 §8.1 / 03 §3).** Right after the player leaves from
+   inside a jar, `sessions.json` is rewritten empty (`Serialized sessions.json (37 bytes)` within a
+   second of `WiajBot left the game`). On rejoin the player stands at the interior coordinates
+   (`16.00 65.10 29.50`) but in the main overworld (clicks there hit the overworld jar), and
+   `/jar admin info`, `/jar exit` and `/jar admin exit` all answer `You are not inside a jar.`
+   No restore happens.
+2. Exit messages differ from `docs/TESTING.md` Plan 03 §2: the docs expect `Exited the jar.` and
+   `Force-exited the jar world.`; the plugin sends no message on a successful `/jar exit`, and its
+   catalogue has `You were forced out of the jar.` for the admin exit (docs or code to be aligned).
+3. `docs/TESTING.md` 06 §3.6 says `/jar create` always gives a bound item with an id; the item's
+   custom data has no `jar_id` until the jar is placed.
+4. In each of the three `jar_portal` runs checked (one player, one jar) the tick budget warning appeared once, around
+   the walk-through/teleport steps, e.g.
+   `WARN Tick loop EMA (2.06 ms) exceeds budget (2.00 ms); total overrun ticks = 22`
+   (also 2.69 ms / 24 ticks and 2.00 ms / 19 ticks in other runs).
+5. Pumpkin (not the plugin) prints `Teleported WiajBot to …` for a `/tp` that the plugin's guard
+   cancelled.

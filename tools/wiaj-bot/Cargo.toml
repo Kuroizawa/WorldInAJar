@@ -1,0 +1,32 @@
+# Scripted headless Minecraft (Java, protocol 777) client used by scripts/bot-test.sh.
+# It reuses Pumpkin's own protocol crates at the commit of the nightly server we run
+# (f8a6960, the same source as .reference/pumpkin-master), so packet ids and layouts always
+# match the server. Build it for the host, never for wasm:
+#   cargo build --release --manifest-path tools/wiaj-bot/Cargo.toml --target <host triple>
+# (the repo's .cargo/config.toml defaults to wasm32-wasip2; scripts/bot-test.sh passes the host).
+[package]
+name = "wiaj-bot"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Headless scripted Minecraft client for World in a Jar integration tests"
+
+# Not a member of the plugin workspace (the plugin is a wasm cdylib).
+[workspace]
+
+[dependencies]
+pumpkin-protocol = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "f8a69604b4b18fcd9fab3e5cf47e0484785a6b22" }
+pumpkin-data = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "f8a69604b4b18fcd9fab3e5cf47e0484785a6b22" }
+pumpkin-util = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "f8a69604b4b18fcd9fab3e5cf47e0484785a6b22" }
+pumpkin-nbt = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "f8a69604b4b18fcd9fab3e5cf47e0484785a6b22" }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync", "fs"] }
+bytes = "1.12"
+uuid = { version = "1.29", features = ["v3", "v4"] }
+
+[profile.release]
+# Fast to build; this is a test tool.
+opt-level = 2
+lto = false
+codegen-units = 16
+debug = false

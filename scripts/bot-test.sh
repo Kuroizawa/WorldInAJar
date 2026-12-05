@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# In-game integration tests with a headless bot player (tools/wiaj-bot).
+#   scripts/bot-test.sh [options] [scenario...]
+#     scenario   name or path of a .scn file (default: every tools/wiaj-bot/scenarios/*.scn)
+#     --no-build reuse the last plugin wasm and bot binary
+#     -v         echo the bot transcript live to stderr
+#   env: BOT_PORT (default 25600), BOT_NAME (default WiajBot), BOT_RUST_LOG (server log filter,
+#        default "info,pumpkin_wasm_host_common=debug" so the plugin's debug lines are visible)
+#
+# For every scenario: copies the working tree to target/bot-src, builds the plugin there with a
+# private target dir (target/bot-plugin), builds the bot (target/bot-build), creates a fresh
+# throwaway server in target/bot-server/ (from run/: binary + pumpkin.toml, port BOT_PORT,
+# offline mode, fresh world, empty plugin data), starts it, runs the scenario, stops it.
+# Results: target/bot-server/results/<scenario>.{report,transcript,server.log}; the last server
+# log also stays at target/bot-server/server.log. Exit code non-zero if any assertion failed.
+# Never touches run/ (except reading the binary and pumpkin.toml) or playtest/.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT="$ROOT/target/bot-server"
+RESULTS="$OUT/results"
+SRC_COPY="$ROOT/target/bot-src"
+PLUGIN_TARGET="$ROOT/target/bot-plugin"
+BOT_TARGET="$ROOT/target/bot-build"
+SCN_DIR="$ROOT/tools/wiaj-bot/scenarios"
+PORT="${BOT_PORT:-25600}"
+NAME="${BOT_NAME:-WiajBot}"
+SERVER_RUST_LOG="${BOT_RUST_LOG:-info,pumpkin_wasm_host_common=debug}"
+HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+BOT_BIN="$BOT_TARGET/$HOST_TRIPLE/release/wiaj-bot"
+WASM="$PLUGIN_TARGET/wasm32-wasip2/release/world_in_a_jar.wasm"
+
+build=1; verbose=(); scenarios=()
+for a in "$@"; do
+  case "$a" in
+    --no-build) build=0 ;;
+    -v) verbose=(-v) ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    *) scenarios+=("$a") ;;
+  esac
+done
+if [ ${#scenarios[@]} -eq 0 ]; then
+  for f in "$SCN_DIR"/*.scn; do scenarios+=("$f"); done
+fi
+
+SERVER_PID=""; BOT_PID=""
+cleanup() {
+  local rc=$?
+  if [ -n "$BOT_PID" ] && kill -0 "$BOT_PID" 2>/dev/null; then kill "$BOT_PID" 2>/dev/null || true; fi
+  stop_server
+  exec 3>&- 2>/dev/null || true
+  exit $rc
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+stop_server() {
+  [ -z "$SERVER_PID" ] && return 0
+  if kill -0 "$SERVER_PID" 2>/dev/null; then
+    { echo "stop" >&3; } 2>/dev/null || true
+    for _ in $(seq 1 40); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
+    kill -INT "$SERVER_PID" 2>/dev/null || true
+    for _ in $(seq 1 20); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
+    kill -9 "$SERVER_PID" 2>/dev/null || true
+  fi
+  wait "$SERVER_PID" 2>/dev/null || true
+  SERVER_PID=""
+}
+
+port_busy() { ss -Hltn "sport = :$1" 2>/dev/null | grep -q .; }
+
+# ---------------------------------------------------------------- build
+if [ "$build" = 1 ]; then
+  echo "== building plugin from the working tree (private copy: target/bot-src)"
+  mkdir -p "$SRC_COPY"
+  ( cd "$ROOT" && git ls-files -co --exclude-standard -z \
+      | grep -zv -e '^playtest/' -e '^run/' -e '^tools/' -e '^target/' \
+      | rsync -a --delete --from0 --files-from=- ./ "$SRC_COPY/" )
+  ( cd "$SRC_COPY" && CARGO_TARGET_DIR="$PLUGIN_TARGET" cargo build --release 2>&1 | tail -3 )
+  echo "== building wiaj-bot"
+  ( cd "$ROOT/tools/wiaj-bot" && CARGO_TARGET_DIR="$BOT_TARGET" \
+      cargo build --release --target "$HOST_TRIPLE" 2>&1 | grep -v -e 'future version of Rust' -e 'future-incompat' | tail -3 )
+fi
+[ -f "$WASM" ] || { echo "no plugin wasm at $WASM (run without --no-build)"; exit 2; }
+[ -x "$BOT_BIN" ] || { echo "no bot binary at $BOT_BIN (run without --no-build)"; exit 2; }
+[ -x "$ROOT/run/pumpkin" ] || { echo "run/pumpkin missing (the nightly server binary)"; exit 2; }
+
+# ---------------------------------------------------------------- server dir
+prepare_server() {
+  rm -rf "$OUT/world" "$OUT/plugins" "$OUT/data" "$OUT/logs" "$OUT/server.log" "$OUT/console"
+  mkdir -p "$OUT/plugins" "$RESULTS"
+  if ! cmp -s "$ROOT/run/pumpkin" "$OUT/pumpkin" 2>/dev/null; then cp "$ROOT/run/pumpkin" "$OUT/pumpkin"; fi
+  cp "$WASM" "$OUT/plugins/world_in_a_jar.wasm"
+  # Section-aware rewrite of run/pumpkin.toml.
+  awk -v port="$PORT" '
+    /^\[/ { sec=$0 }
+    sec=="" && /^allow_flight *=/      { print "allow_flight = true"; next }
+    sec=="" && /^spawn_protection *=/  { print "spawn_protection = 0"; next }
+    sec=="[networking.java]" && /^address *=/     { print "address = \"127.0.0.1:" port "\""; next }
+    sec=="[networking.java]" && /^online_mode *=/ { print "online_mode = false"; next }
+    sec=="[networking.java]" && /^encryption *=/  { print "encryption = false"; next }
+    sec=="[networking.java]" && /^view_distance *=/ { print "view_distance = 6"; next }
+    sec=="[networking.java.authentication]" && /^enabled *=/ { print "enabled = false"; next }
+    sec=="[networking.bedrock]" && /^enabled *=/  { print "enabled = false"; next }
+    sec=="[networking.query]" && /^enabled *=/    { print "enabled = false"; next }
+    sec=="[networking.management]" && /^enabled *=/ { print "enabled = false"; next }
+    sec=="[networking.lan_broadcast]" && /^enabled *=/ { print "enabled = false"; next }
+    sec=="[logging]" && /^color *=/ { print "color = false"; next }
+    sec=="[logging]" && /^file *=/  { print "file = \"\""; next }
+    sec=="[commands]" && /^use_tty *=/ { print "use_tty = false"; next }
+    sec=="[update_checker]" && /^enabled *=/ { print "enabled = false"; next }
+    sec=="[telemetry]" && /^enabled *=/ { print "enabled = false"; next }
+    { print }
+  ' "$ROOT/run/pumpkin.toml" > "$OUT/pumpkin.toml"
+  grep -q '^address = "127.0.0.1:'"$PORT"'"' "$OUT/pumpkin.toml" || { echo "could not set the port in pumpkin.toml"; exit 2; }
+  grep -q '^online_mode = false' "$OUT/pumpkin.toml" || { echo "could not set offline mode"; exit 2; }
+}
+
+start_server() {
+  mkfifo "$OUT/console"
+  # fd 3 keeps a writer open on the fifo so the server never reads EOF from stdin.
+  exec 3<>"$OUT/console"
+  ( cd "$OUT" && RUST_LOG="$SERVER_RUST_LOG" exec ./pumpkin < "$OUT/console" > "$OUT/server.log" 2>&1 ) &
+  SERVER_PID=$!
+  for _ in $(seq 1 240); do
+    if grep -q 'Server is now running' "$OUT/server.log" 2>/dev/null; then return 0; fi
+    kill -0 "$SERVER_PID" 2>/dev/null || break
+    sleep 0.25
+  done
+  echo "server did not start; tail of server.log:"; tail -20 "$OUT/server.log"; return 1
+}
+
+# ---------------------------------------------------------------- run
+total_fail=0
+for scn in "${scenarios[@]}"; do
+  [ -f "$scn" ] || scn="$SCN_DIR/${scn%.scn}.scn"
+  [ -f "$scn" ] || { echo "no such scenario: $scn"; total_fail=1; continue; }
+  base="$(basename "$scn" .scn)"
+  echo "== scenario $base"
+  if port_busy "$PORT"; then echo "FAIL port $PORT is already in use (another bot-test run?)"; total_fail=1; break; fi
+  prepare_server
+  if ! start_server; then total_fail=1; stop_server; continue; fi
+  set +e
+  "$BOT_BIN" --scenario "$scn" --port "$PORT" --name "$NAME" \
+    --console "$OUT/console" --server-log "$OUT/server.log" \
+    --transcript "$RESULTS/$base.transcript" --report "$RESULTS/$base.report" "${verbose[@]}" &
+  BOT_PID=$!
+  wait "$BOT_PID"; rc=$?
+  BOT_PID=""
+  set -e
+  stop_server
+  exec 3>&- 2>/dev/null || true
+  sed -i 's/\x1b\[[0-9;]*m//g' "$OUT/server.log"
+  # Plugin errors are failures even when every assertion passed.
+  if grep -E -i 'panicked|wasm trap|wasm backtrace|store failed| ERROR ' "$OUT/server.log" > "$RESULTS/$base.errors"; then
+    echo "FAIL server log has errors (target/bot-server/results/$base.errors):"
+    cut -c1-240 "$RESULTS/$base.errors" | head -10
+    rc=1
+  else
+    echo "PASS server log has no ERROR/panic/trap lines"
+    rm -f "$RESULTS/$base.errors"
+  fi
+  cp "$OUT/server.log" "$RESULTS/$base.server.log"
+  if [ "$rc" -ne 0 ]; then total_fail=1; echo "== $base: FAILED (exit $rc)"; else echo "== $base: OK"; fi
+  echo "   transcript: target/bot-server/results/$base.transcript  server log: target/bot-server/results/$base.server.log"
+done
+exit $total_fail

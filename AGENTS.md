@@ -24,5 +24,7 @@ World in a Jar for **Pumpkin MC** — a Rust/WASM port of the Paper plugin at
 - `scripts/dev.sh build` — release wasm
 - `SMOKE_COMMANDS=$'jar selftest' scripts/dev.sh smoke 15` — boot the server headless, run
   console commands, fail on plugin errors
+- `scripts/bot-test.sh` — play the in-game scenarios with the headless bot client
+  (`tools/wiaj-bot`, `docs/BOT_TESTING.md`)
 
 Do not commit or push; leave finished work in the working tree for review.

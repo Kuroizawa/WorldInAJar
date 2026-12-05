@@ -1,0 +1,89 @@
+# Combining and detaching (plan 06) with one bot player:
+#   two blank jars -> place A -> sneak + right-click A's east face with B -> "Jar attached."
+#   -> enter, /jar admin info shows a 2x1x1 jar -> exit -> break (no sneak) -> one 2x1x1 item
+#   -> place it again -> sneak-break the part without the portal -> "Jar part detached."
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_chat "Created a blank World Jar."
+cmd jar create
+expect_chat "Created a blank World Jar."
+expect_held "World in a Jar"
+
+# --- place A (hotbar 0) two blocks north; its portal faces south
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+
+# --- attach B (hotbar 1) to A's east face, standing south-east of A
+hotbar 1
+expect_held "World in a Jar"
+move ~1.5 ~ ~-0.5
+wait 3t
+sneak on
+wait 2t
+use_on ~0 ~ ~-2 east
+expect_chat "Jar attached. Its interior is being prepared in the background."
+sneak off
+expect_held_empty
+soft expect_block ~1 ~ ~-2 glass
+
+# --- enter through A's portal and look at the record
+wait 1s
+move ~0.5 ~ ~0.5
+wait 3t
+use_on ~0 ~ ~-2 south
+expect_world_change
+expect_far $outside 64
+wait 10t
+cmd jar admin info
+expect_chat "Size: 2x1x1"
+expect_chat "Occupants: {bot}"
+cmd jar exit
+expect_world_change
+expect_near $outside 2.5
+wait 10t
+move ~0.5 ~ ~0.5
+wait 3t
+
+# --- break the combined jar (no sneak): the whole jar comes back as one item
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~1 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_inv "Footprint: 2x1x1"
+soft expect_block ~1 ~ ~-2 air
+
+# --- place it again (the 2-wide jar needs the block east of the clicked one)
+wait 10t
+move ~0.5 ~ ~0.5
+hotbar 0
+expect_held "Footprint: 2x1x1"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+soft expect_block ~0 ~ ~-2 glass
+soft expect_block ~1 ~ ~-2 glass
+
+# --- sneak-break the eastern part (no portal): it is detached as its own jar
+move ~1.5 ~ ~-0.5
+wait 3t
+sneak on
+wait 2t
+mark
+break ~1 ~ ~-2 south 12
+expect_chat "Jar part detached. Its interior is being prepared in the background."
+sneak off
+expect_item_entity ~1.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_inv "Footprint: 1x1x1"
+soft expect_block ~0 ~ ~-2 glass
+expect_connected

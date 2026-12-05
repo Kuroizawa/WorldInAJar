@@ -26,7 +26,8 @@ description: Mandatory working rules for porting World in a Jar from Java (Paper
 3. Put logic that does not need a host call into `crates/wiaj-core` with unit tests.
 4. Implement the plugin glue in `src/`.
 5. `scripts/dev.sh test` → `cargo build --release` (zero warnings) → `scripts/dev.sh smoke`
-   with the selftest commands the plan lists. Fix until all are green.
+   with the selftest commands the plan lists → `scripts/bot-test.sh` (all scenarios). Fix until
+   all are green.
 6. Do **not** run `git commit`, `git push`, `git stash` or `git checkout`: leave your changes in
    the working tree; the project owner commits after review.
 7. Final report: what was implemented (per requirement number), deviations, anything that could
@@ -96,16 +97,23 @@ reviewer can diff behavior against the spec.
 - **R13 Always the release profile.** Every cargo invocation uses `--release` (`scripts/dev.sh`
   already does): tests, clippy, builds. Never build the debug profile and never run `cargo clean`.
 
-## 5. Testing without a client
-No Minecraft client can join during your task. Therefore:
-- Everything testable as pure logic must be in `wiaj-core` with tests (port the Java tests 1:1).
-- Every plan adds checks to the console command `/jar selftest` (permission
-  `WorldInAJar:admin`, console allowed). It exercises host-facing code paths that do not need a
-  player and logs `SELFTEST OK <name>` / `SELFTEST FAIL <name>: <reason>` lines; smoke fails on
-  any `SELFTEST FAIL`. Player-dependent paths get a debug log line (level `debug`) at each
-  decision point so a human tester can diagnose them later.
+## 5. Testing
+There is no human at a Minecraft client during your task, but there **is** a headless bot client:
+- `scripts/bot-test.sh [scenario…]` builds the plugin from the working tree, starts a throwaway
+  server (port 25600, fresh world, offline mode) and plays the `.scn` scenarios in
+  `tools/wiaj-bot/scenarios/` as a real player (join, commands, walking, looking, sneaking,
+  right-clicking block faces, digging, dropping, inventory clicks, respawn, relog), with
+  PASS/FAIL assertions on chat, position, inventory, item entities and block changes. Read
+  `docs/BOT_TESTING.md` for the scenario language, timing guidance and limits (one player per
+  scenario, no physics, no anvil/chest windows). Only one bot run can be active at a time.
+- **Every task that adds or changes player-facing behavior must add or extend a scenario for it
+  and leave all existing scenarios passing.** A scenario that cannot express a step (see the
+  limits) is listed in your report instead of being skipped silently.
+- Everything testable as pure logic must still be in `wiaj-core` with unit tests (port the Java
+  tests 1:1), and host-facing paths that need no player go into the console command
+  `/jar selftest` (`SELFTEST OK|FAIL <name>` lines; smoke fails on any `SELFTEST FAIL`).
 - Add a short "Manual test script" section to `docs/TESTING.md` for each task: numbered in-game
-  steps a human will execute, with the expected result of each step.
+  steps a human will execute, with the expected result of each step — for what the bot cannot do.
 
 ## 6. Definition of done
 All plan requirements implemented · unit tests ported and green · release build has zero

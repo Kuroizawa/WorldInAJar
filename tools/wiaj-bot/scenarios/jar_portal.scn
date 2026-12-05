@@ -1,0 +1,156 @@
+# Portal mechanics with one bot player (plans 03, 05, 07):
+#   non-portal face does nothing -> walk through the portal face (enter) -> walk into the inner
+#   door wall (exit) -> right-click enter -> right-click the inner door wall (exit) ->
+#   /tp out of a jar is refused -> relog inside the jar restores the session ->
+#   death inside the jar respawns inside -> remove and re-install the portal side.
+#
+# The bot has no physics/collision: walks must stop where a real client would collide
+# (0.3 blocks before a wall). Interior offsets below are relative to the saved arrival point.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+
+# --- a face that is not the portal does nothing (stand east of the jar, click its east face)
+move ~1.5 ~ ~-1.5
+wait 3t
+mark
+use_on ~0 ~ ~-2 east
+expect_no_world_change 1s
+move ~0.5 ~ ~0.5
+wait 3t
+
+# --- walk-through: walk north into the portal face from 3 blocks away (plan 07 #1)
+move ~0.5 ~ ~1.5
+wait 5t
+walk ~0.5 ~ ~-1.9 0.2
+expect_world_change
+expect_far $outside 64
+save_pos walk_in
+print_state
+wait 1s
+soft expect_health 20
+
+# --- walk-through exit: walk south into the inner door wall (plan 07 #2). The door wall plane
+# is 0.55 behind the walk-in arrival point; a real client stops 0.3 before it.
+walk $walk_in:0,0,0.25 0.1
+expect_world_change
+expect_near $outside 2.5
+print_state
+soft expect_health 20
+
+# --- right-click enter, then right-click the inner door wall (plan 05 #2.1, #3.1)
+wait 10t
+move ~0.5 ~ ~0.5
+wait 3t
+use_on ~0 ~ ~-2 south
+expect_world_change
+expect_far $outside 64
+save_pos click_in
+print_state
+cmd jar admin info
+capture_chat jar_id "Id: "
+wait 10t
+use_on $click_in:0,1,1.5 north
+expect_world_change
+expect_near $outside 2.5
+
+# --- teleport guard (plan 07 #6.2). A plain `/tp x y z` from inside stays in the interior
+# world and lands outside every cell: Java treats that as "jar -> other place in the
+# interior world" (DenyJarToJar). Leaving the interior world needs `execute in`.
+wait 10t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+mark
+cmd tp {bot} {ax} {ay} {az}
+expect_chat "You cannot teleport from one jar into another."
+wait 5t
+expect_far $outside 64
+expect_no_world_change 1s
+soft cmd execute in minecraft:overworld run tp {bot} {ax} {ay} {az}
+soft expect_chat "You cannot teleport out of a jar."
+wait 5t
+expect_far $outside 64
+
+# --- death inside the jar: respawn inside the same jar (plan 07 #7.1)
+wait 10t
+cmd kill {bot}
+expect_dead
+wait 10t
+respawn
+expect_world_change 5s
+wait 10t
+print_state
+soft expect_far $outside 64 3s
+soft cmd jar admin info
+soft expect_chat "Occupants: {bot}" 2s
+
+# --- relog inside the jar: the session is restored (plan 03 #3)
+# (if the death step above already left the jar, re-enter first)
+cmd jar admin enter {jar_id}
+wait 10t
+save_pos before_relog
+soft expect_far $outside 64 1s
+cmd jar admin info
+soft expect_chat "Occupants: {bot}" 2s
+reconnect 1s
+# Pumpkin f8a6960 already puts the player back into the interior world on join (no extra
+# world change); the plugin's restore (plan 03) must keep it there and keep the session.
+wait 1s
+expect_near $before_relog 1.5 5s
+cmd jar admin info
+soft expect_chat "Occupants: {bot}" 3s
+cmd jar exit
+soft expect_near $outside 2.5
+# Back to the start point whatever happened above. NOTE: the bot cannot tell worlds apart
+# (the interior world and the overworld share a dimension type), so this move "works" even
+# when the player is still in the interior world; the portal-side steps below would then fail.
+cmd jar admin exit
+wait 10t
+move ~0.5 ~ ~0.5
+wait 10t
+
+# --- portal side: sneak + empty hand on the portal face removes it (plan 05 #5)
+mark
+sneak on
+wait 2t
+use_on ~0 ~ ~-2 south
+expect_chat "Portal side removed."
+expect_item_entity ~0.5 ~0.5 ~-1.5 3
+sneak off
+pickup 6 5s
+expect_held "Portal Side"
+# the face no longer enters (click it with an empty hand: hotbar slot 1)
+hotbar 1
+expect_held_empty
+mark
+move ~0.5 ~ ~0.5
+wait 3t
+use_on ~0 ~ ~-2 south
+expect_no_world_change 1s
+# install it on the east face
+hotbar 0
+expect_held "Portal Side"
+move ~1.5 ~ ~-1.5
+wait 3t
+use_on ~0 ~ ~-2 east
+expect_chat "Portal side installed."
+expect_held_empty
+wait 5t
+use_on ~0 ~ ~-2 east
+expect_world_change
+expect_far $outside 64
+expect_connected
