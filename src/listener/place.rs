@@ -46,8 +46,11 @@ impl EventHandler<BlockPlaceEvent> for JarPlaceHandler {
         server: Server,
         event: EventData<BlockPlaceEvent>,
     ) -> EventData<BlockPlaceEvent> {
-        // The temporary barrel of `drop::drop_stack` is never a jar block.
-        if crate::drop::is_temp_block([event.block_pos.x, event.block_pos.y, event.block_pos.z]) {
+        // The temporary barrel of `drop::drop_stack` is never a jar block; neither are the writes
+        // of the cell materialization.
+        if crate::interior::materialize::is_writing()
+            || crate::drop::is_temp_block([event.block_pos.x, event.block_pos.y, event.block_pos.z])
+        {
             return event;
         }
         // Hot path: every block placement on the server lands here. Only glass can be a jar, so

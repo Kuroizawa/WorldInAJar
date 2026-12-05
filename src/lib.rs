@@ -31,6 +31,7 @@ mod selftest_mirrors;
 mod selftest_outside;
 mod selftest_preview;
 mod selftest_back;
+mod selftest_shell;
 mod selftest_spectator;
 mod selftest_transfer;
 mod spectator;
@@ -74,6 +75,7 @@ impl Plugin for WorldInAJar {
         preview::mirrors::on_unload(&context.get_server());
         preview::flush_all(&context.get_server());
         spectator::on_unload();
+        interior::materialize::on_unload(&context.get_server());
         storage::force_save();
         info!("WorldInAJar {} unloaded", env!("CARGO_PKG_VERSION"));
         Ok(())
@@ -95,10 +97,13 @@ fn load_inner(context: &Context) -> Result<(), String> {
     }
     storage::load_deferred();
     storage::load_pending_ops();
+    // Cell materialization (cells created before it are inspected once, newer ones are tracked).
+    interior::materialize::init();
     // Plan 10 C5: mirrors of a crashed run are orphans (needs the deferred queue).
     preview::mirrors::init();
     let server = context.get_server();
     interior::init(&server);
+    interior::materialize::warn_view_reach(&server);
     // Plan 11: the spectator return points (the first world's name is the default fallback).
     let default_world = server
         .get_all_worlds()

@@ -53,6 +53,13 @@ pub fn has_pending(world: &str, cx: i32, cz: i32) -> bool {
     state::with_deferred(|d| d.queue.has_pending(world, cx, cz)).unwrap_or(false)
 }
 
+/// Whether a `SetBlockEntity` for exactly block `pos` is pending in `world` (cell materialization
+/// does not queue a block entity that compose already queued).
+#[must_use]
+pub fn has_set_block_entity_at(world: &str, pos: [i32; 3]) -> bool {
+    state::with_deferred(|d| d.queue.has_set_block_entity_at(world, pos)).unwrap_or(false)
+}
+
 /// Removes a pending entry by its unique id (used by selftest cleanup).
 pub fn remove_by_id(id: u64) -> bool {
     state::with_deferred(|d| d.queue.remove_by_id(id)).unwrap_or(false)
@@ -179,6 +186,12 @@ pub fn probe_now(server: &Server, budget: &mut Budget) -> u32 {
         let Some(world) = world_opt.as_ref() else {
             continue;
         };
+
+        // A chunk of a jar cell that is not materialized yet holds air where the block entities
+        // belong: its actions wait (no probe needed).
+        if crate::interior::materialize::blocks_deferred(world_name, cx, cz) {
+            continue;
+        }
 
         probes = probes.saturating_add(1);
         if world.get_chunk(cx, cz).is_none() {

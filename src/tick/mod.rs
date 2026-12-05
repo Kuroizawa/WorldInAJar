@@ -199,6 +199,9 @@ const PHASES: &[Phase] = &[
     ("jobs", phase_delayed_jobs),
     // Bulk background work, in the order of how soon its result is needed. It only gets what is
     // left of the shared budget.
+    // Cell materialization first: the scanner must not read a chunk before it was written, and
+    // an arriving player is frozen until their chunks are done (priority slice).
+    ("materialize", interior::materialize::tick),
     ("scanner", interior::scanner::tick_scan),
     ("preview_viewers", preview::tick_viewers),
     ("preview_sample", preview::tick_sample),
@@ -224,6 +227,7 @@ pub const PHASE_COUNT: usize = PHASES.len();
 pub fn log_phase_times() {
     spectator::log_stats();
     preview::outside::log_summary();
+    interior::materialize::log_stats();
     let names: Vec<&str> = PHASES.iter().map(|&(name, _)| name).collect();
     let lines = state::with_tick(|t| t.phase_times.take_report(&names));
     if let Some([avg, max]) = lines {

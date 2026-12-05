@@ -1,0 +1,155 @@
+# Cell materialization of a LEGACY cell (a world created before the fix; requirement 5):
+#
+#   Same setup as jar_combine_shell (the east edge of the future combined cell is generated as
+#   void from inside a jar), but right after the attach `/jar selftest legacy` makes every cell
+#   "legacy": the plugin forgets that it tracked the cell from creation, as if it had just been
+#   upgraded. Entering the combined jar must then
+#     * write the shell and the content into the void chunks (shell not "fully shelled"),
+#     * mark the chunks the generator built correctly WITHOUT writing ("fully shelled"),
+#   and a block a player removed afterwards must not come back when the records are forgotten
+#   again and the chunks are inspected a second time (nothing is resurrected in a chunk that was
+#   generated correctly).
+#
+# Positions are the same as in jar_combine_shell (combined cell 2 at 848/64/848): gold 853/70/853
+# (from A), emerald 900/75/858 (from B), diamond 857/70/857 (from A, removed later).
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~8 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~8 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_chat "Created a blank World Jar."
+cmd jar create
+expect_chat "Created a blank World Jar."
+
+# --- place A (hotbar 0, cell 0) and B (hotbar 1, cell 1)
+hotbar 0
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+move ~4.5 ~ ~0.5
+wait 3t
+hotbar 1
+use_on ~4 ~-1 ~-2 up
+expect_chat "Jar placed."
+move ~0.5 ~ ~0.5
+wait 3t
+
+# --- inside A: a marker, then generate the future combined cell's east edge as void
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 20t
+cmd setblock 5 70 5 minecraft:gold_block
+cmd setblock 9 70 9 minecraft:diamond_block
+wait 5t
+mark
+cmd jar selftest shell
+expect_log "SELFTEST OK shell_live" 5s
+move 960 70 860
+wait 25t
+move 16 70 16
+wait 10t
+cmd jar exit
+expect_world_change
+wait 10t
+move ~4.5 ~ ~0.5
+wait 3t
+
+# --- inside B: a marker, a block entity-free build in chunk 56 later; then pick B up
+use_on ~4 ~ ~-2 south
+expect_world_change
+wait 20t
+cmd setblock 868 75 10 minecraft:emerald_block
+wait 5t
+cmd jar exit
+expect_world_change
+wait 10t
+move ~4.5 ~ ~0.5
+wait 3t
+mark
+break ~4 ~ ~-2 south 12
+expect_item_entity ~4.5 ~0.5 ~-1.5 4
+pickup 6 5s
+hotbar_find "World in a Jar"
+expect_held "World in a Jar"
+
+# --- attach B (it has its interior) to A's east face
+move ~1.5 ~ ~-0.5
+wait 3t
+sneak on
+wait 2t
+use_on ~0 ~ ~-2 east
+expect_chat "Jar attached. Its interior is being prepared in the background."
+sneak off
+wait 2s
+# Both jars had a portal: the unused portal side was returned and picked up into the hotbar; an
+# empty hand is needed to enter.
+hotbar 5
+expect_held_empty
+
+# --- the plugin was just upgraded: cell 2 is legacy now
+mark
+cmd jar selftest legacy
+expect_log "SELFTEST INFO legacy" 5s
+
+# --- enter the combined jar (cell 2)
+move ~0.5 ~ ~0.5
+wait 3t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 80t
+# the void chunks of the legacy cell were completed (shell + content written)
+expect_log "legacy=true shell_blocks=" 5s
+cmd jar admin info
+expect_chat "Size: 2x1x1"
+mark
+cmd jar selftest shell
+expect_log "SELFTEST OK shell_live" 10s
+cmd jar selftest marker 853 70 853 gold_block
+expect_log "SELFTEST OK marker (853,70,853)" 5s
+cmd jar selftest marker 900 75 858 emerald_block
+expect_log "SELFTEST OK marker (900,75,858)" 5s
+cmd jar selftest marker 857 70 857 diamond_block
+expect_log "SELFTEST OK marker (857,70,857)" 5s
+cmd jar selftest content
+expect_log "SELFTEST OK content_live" 5s
+
+# --- a player removes a block; the records are forgotten again (another upgrade): the chunks are
+# inspected, found fully shelled, and nothing is written - the removed block stays removed
+cmd setblock 857 70 857 minecraft:air
+wait 10t
+cmd jar exit
+expect_world_change
+wait 20t
+mark
+cmd jar selftest legacy
+expect_log "SELFTEST INFO legacy" 5s
+move ~0.5 ~ ~0.5
+wait 3t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 60t
+# every chunk is fully shelled: marked without a single write
+expect_log "marked materialized without writing" 5s
+expect_no_log "legacy=true shell_blocks="
+mark
+cmd jar selftest shell
+expect_log "SELFTEST OK shell_live" 10s
+cmd jar selftest marker 853 70 853 gold_block
+expect_log "SELFTEST OK marker (853,70,853)" 5s
+cmd jar selftest marker 900 75 858 emerald_block
+expect_log "SELFTEST OK marker (900,75,858)" 5s
+cmd jar selftest marker 857 70 857 air
+expect_log "SELFTEST OK marker (857,70,857)" 5s
+cmd jar selftest content
+expect_log "SELFTEST OK content_live" 5s
+expect_no_log "SELFTEST FAIL"
+expect_connected

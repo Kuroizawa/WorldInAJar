@@ -3,6 +3,7 @@
 
 pub mod content;
 pub mod generator;
+pub mod materialize;
 pub mod palette;
 pub mod policy;
 pub mod scanner;

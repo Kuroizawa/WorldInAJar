@@ -239,6 +239,8 @@ pub fn forget_cell(cell: i32) {
     if let Err(err) = storage::remove_file(&rel) {
         warn!("Failed to delete snapshot {rel}: {err}");
     }
+    // The materialization record of the abandoned cell goes with it.
+    crate::interior::materialize::forget_cell(cell);
 }
 
 /// Evicts the least-recently-used non-occupied snapshots while total memory exceeds
@@ -724,6 +726,9 @@ pub fn compose_into(
     let sync_first_step =
         job.estimated_non_uniform_sections() <= SYNC_COMPOSE_MAX_NON_UNIFORM_SECTIONS;
 
+    // Chunks of the target cell generated from now until the job finishes lack the final content
+    // (the generator must not mark them materialized).
+    crate::interior::materialize::compose_started(target_cell);
     let token = state::with_snapshots(|cache| {
         cache.next_compose_token = cache.next_compose_token.wrapping_add(1).max(1);
         let tok = cache.next_compose_token;
@@ -822,6 +827,8 @@ fn advance_compose_job_by_token(token: u64, mut budget: Option<&mut Budget>) -> 
 
     // Store & save immediately.
     put(target_cell, result_snap);
+    // The snapshot is final: chunks generated from now on get the complete content.
+    crate::interior::materialize::compose_finished(target_cell);
 
     // Notify completion through the unified Job::ComposeDone event.
     tick::run_later(

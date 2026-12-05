@@ -1502,3 +1502,70 @@ the bot:** a real server restart (the harness cannot stop the server mid-scenari
 `/jar reload`, which drops every scene and flushes the cache, and a relog, which together are what the
 expiry of a kept scene and a restart do to the scene state), two players for the "friend inside while
 somebody changes the outside" case (step 4 above), and the look of the result on a real client.
+## Fix — cell materialization (attached cells of a combined jar had no barrier shell)
+
+**Root cause.** A freshly allocated layout cell was assumed never to have been generated, so the plugin's
+`ChunkGenerator` would build the barrier shell and write the composed snapshot when its chunks were first
+generated. But a player inside one jar loads — and *generates, as void*, because no jar is assigned there yet —
+every chunk within the view distance, and chunk generation reaches about **9 chunks beyond** it (measured on the
+nightly server: with server view distance 6 chunks were generated up to 15 chunks from the player). Every
+combine / detach allocates a new cell, usually next to cells players have been in. When a jar is assigned to a
+cell whose chunks were generated earlier the generator never runs for them: no shell, no content — and the
+scanner then read the empty chunks back into the snapshot, erasing the composed interior.
+
+**What the plugin does now.**
+
+* Per cell a bitmap of *materialized* chunk columns (`plugins/data/WorldInAJar/cells/<cell>.wjm`). The generator
+  marks a chunk it wrote while the jar existed and its content was final; the tick loop (phase `materialize`)
+  writes every other loaded chunk it sees near a player: the shell always, the snapshot content only where the
+  live block is air, then the block-entity NBT through the deferred queue, then it marks the chunk (once).
+* The scanner never reads, and the deferred queue never applies to, a chunk that is not materialized.
+* A player sent into the interior is **frozen** (`set_movement_locked`) while unmaterialized chunks within one
+  chunk of them are written, then released (debug log `frozen at chunk ...` / `released ...`; capped at 20 s).
+* Cells created before the fix are *legacy* (`cells/tracked_from` holds the first newer cell index): each chunk is
+  inspected once — a bounded sample of its shell positions all holding a barrier means it was generated correctly
+  and is marked **without writing**; otherwise it is materialized.
+* New installs get `interior.cell-gap = 528` (`32 * 16 + 16`); existing servers keep the layout stored in
+  `jars.json`. At start-up one warning explains when the view distance can reach a neighbouring cell.
+
+### Manual test script
+
+1. Fresh server, view distance 16, two admins/accounts not needed. `/jar create` twice, place both jars apart,
+   enter jar A (right-click the portal face), place a gold block and an emerald block, `/jar exit`.
+2. Break jar B's glass (it comes back as an item carrying its interior), then **inside jar A again** walk to the
+   far east wall of A and look around for a few seconds (this generates void chunks of neighbouring cells).
+3. Leave, then sneak-right-click A's east face with B (`Jar attached. ...`), wait a few seconds.
+4. Enter the combined jar. **Expected:** the floor under your feet is there at once (you may be held in place for
+   up to ~1 s at the very first moment, the log shows `frozen at chunk` / `released`); walk to every wall of
+   **both** halves: all closed, nothing to fall through; the gold block and the emerald block are where they were
+   (shifted by the cell offset). `/jar selftest shell` prints `SELFTEST OK shell_live ...`, `/jar selftest
+   content` prints `SELFTEST OK content_live ... missing=0`.
+5. `/jar exit`, enter again after a minute: everything is still there (the scanner did not overwrite the snapshot
+   with the empty chunks).
+6. Stop the server, start it again, enter again: nothing changes, nothing is re-written (`/jar selftest phases`
+   shows `materialize: chunks=0 ...`: the bitmap was loaded from `cells/<cell>.wjm`).
+7. **Existing world** (upgrade): start the new build on a world made with the old one. The log prints
+   `cell materialization: cells >= N are tracked from creation, N older cell(s) are inspected once`. Enter an old
+   combined jar: chunks that already hold their shell are marked silently (`marked materialized without
+   writing`), chunks that were pre-generated empty get their shell and the content the snapshot still has
+   (`materialized cell=... legacy=true ...`). A block you removed before the upgrade stays removed in chunks that
+   were generated correctly. **Content that the old scanner already erased from the snapshot cannot be
+   recovered** — only the shell comes back for such a jar.
+8. Admin: `/jar selftest shell`, `/jar selftest content`, `/jar selftest marker <x> <y> <z> <block>`,
+   `/jar selftest legacy` (pretend an upgrade: forget the bitmaps, every cell legacy; memory only),
+   `/jar selftest phases` (adds a `materialize:` line with chunks, writes, µs per write, slowest chunk, freezes).
+
+### Selftest lines added by this fix
+
+`materialize_map_file` (the bitmap through the real storage layer, truncated file rejected), `materialize_idle`
+(nothing queued, active or frozen when nobody is inside).
+
+### What the bot covers and what it cannot
+
+`scenarios/jar_combine_shell.scn` reproduces the bug (a void-generated east edge of the future cell, via a `move`
+to the edge from inside a jar) and checks shell, both markers, the snapshot content, the freeze/release log lines
+and the same again after leaving and re-entering. `scenarios/jar_combine_legacy.scn` repeats it for a legacy cell
+(`/jar selftest legacy`), including "a removed block is not resurrected" and the no-write inspection. **Not
+verifiable without a real client:** how the 0.2-1 s freeze feels, and that the client shows the new walls without a
+chunk resend (the plugin writes with `NOTIFY_LISTENERS` / the chunk handle, both documented to notify clients).
+Not reachable by the bot: a server restart in the middle of a scenario (step 6).

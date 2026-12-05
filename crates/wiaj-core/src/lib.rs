@@ -42,6 +42,7 @@ pub mod layout;
 pub mod legacy;
 pub mod list_format;
 pub mod lore;
+pub mod materialize;
 pub mod mob_blob;
 pub mod occlusion;
 pub mod pending_ops;

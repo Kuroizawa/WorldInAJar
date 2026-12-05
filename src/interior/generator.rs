@@ -12,6 +12,10 @@
 //! 3. Active layout parameters (`stride`, `gap`, `base_y`) and the resolved barrier block state id
 //!    are read lock-free via atomics.
 //! 4. Nothing elsewhere in the plugin may hold `repo` across a host call (Workflow R2).
+//! 5. After writing a chunk it calls [`materialize::on_generated`], which takes only the
+//!    `materialize` lock, briefly (it queues "this chunk is materialized"; no I/O). A chunk the
+//!    generator did **not** write because it was generated before the jar existed is completed by
+//!    the tick loop instead (`interior::materialize`).
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
@@ -25,7 +29,7 @@ use wiaj_core::layout;
 use wiaj_core::repo::LayoutConfig;
 use wiaj_core::shell;
 
-use crate::interior::content;
+use crate::interior::{content, materialize};
 use crate::state;
 
 /// Sentinel stored in [`BARRIER_STATE_ID`] until `minecraft:barrier` is resolved.
@@ -200,14 +204,14 @@ impl ChunkGenerator for InteriorGenerator {
 
         // Briefly lock ONLY `repo` to look up jars by cell index and clone their CellGeos.
         // The lock is dropped before touching `buffer`.
-        let matching_geos: Vec<(JarId, CellGeo)> = state::with_repo(|repo| {
+        let matching_geos: Vec<(JarId, CellGeo, i32)> = state::with_repo(|repo| {
             let mut found = Vec::new();
             if let Some(indices) = cell_indices.get(..cell_count) {
                 for &cell_idx in indices {
                     if let Some(record) = repo.by_cell(cell_idx) {
                         let geo =
                             CellGeo::from_record_with_layout(record, stride, gap, base_y);
-                        found.push((record.id(), geo));
+                        found.push((record.id(), geo, cell_idx));
                     }
                 }
             }
@@ -219,8 +223,9 @@ impl ChunkGenerator for InteriorGenerator {
             return;
         }
 
-        for (jar_id, geo) in &matching_geos {
+        for (jar_id, geo, cell_idx) in &matching_geos {
             let fills = shell::shell_fills(geo, cx, cz, min_y, max_y);
+            let mut complete = true;
             for fill in fills {
                 let Some(lx0) = fill
                     .min[0]
@@ -229,6 +234,7 @@ impl ChunkGenerator for InteriorGenerator {
                     .filter(|&v| v < 16)
                 else {
                     debug!("Skipping shell fill with invalid local min_x in chunk ({cx}, {cz}): {fill:?}");
+                    complete = false;
                     continue;
                 };
                 let Some(lx1) = fill
@@ -238,6 +244,7 @@ impl ChunkGenerator for InteriorGenerator {
                     .filter(|&v| v < 16)
                 else {
                     debug!("Skipping shell fill with invalid local max_x in chunk ({cx}, {cz}): {fill:?}");
+                    complete = false;
                     continue;
                 };
                 let Some(lz0) = fill
@@ -247,6 +254,7 @@ impl ChunkGenerator for InteriorGenerator {
                     .filter(|&v| v < 16)
                 else {
                     debug!("Skipping shell fill with invalid local min_z in chunk ({cx}, {cz}): {fill:?}");
+                    complete = false;
                     continue;
                 };
                 let Some(lz1) = fill
@@ -256,6 +264,7 @@ impl ChunkGenerator for InteriorGenerator {
                     .filter(|&v| v < 16)
                 else {
                     debug!("Skipping shell fill with invalid local max_z in chunk ({cx}, {cz}): {fill:?}");
+                    complete = false;
                     continue;
                 };
 
@@ -263,6 +272,11 @@ impl ChunkGenerator for InteriorGenerator {
             }
 
             content::generate(geo, *jar_id, cx, cz, buffer);
+            // Shell and content were written while the jar existed: the chunk is materialized
+            // (queued under a brief lock; persisted by the tick loop, no I/O here).
+            if complete {
+                materialize::on_generated(*cell_idx, geo, cx, cz);
+            }
         }
     }
 }

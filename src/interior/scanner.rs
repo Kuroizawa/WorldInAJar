@@ -17,7 +17,7 @@ use wiaj_core::scan_budget::{self, ROWS_PER_UNIT, UNIT_READS, UnitRequest};
 use wiaj_core::snapshot::{AIR_STATE, SECTION_VOLUME, Snapshot, section_index};
 
 use crate::deferred;
-use crate::interior::{content, palette, preview_hooks, world};
+use crate::interior::{content, materialize, palette, preview_hooks, world};
 use crate::state::{self, PartialSection};
 use crate::tick::Budget;
 
@@ -165,8 +165,9 @@ impl EventHandler<BlockBreakEvent> for InteriorBlockBreakHandler {
 }
 
 fn mark_block_hot(pos: BlockPos) {
-    // The temporary barrel of `drop::drop_stack` is not a player edit.
-    if crate::drop::is_temp_block([pos.x, pos.y, pos.z]) {
+    // The temporary barrel of `drop::drop_stack` and the cell materialization writes are not
+    // player edits.
+    if materialize::is_writing() || crate::drop::is_temp_block([pos.x, pos.y, pos.z]) {
         return;
     }
     let active_layout = world::active_layout();
@@ -374,28 +375,46 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
         let current = state::with_scanner(|s| {
             let cursor = s.cursors.entry(jar_id).or_default();
             if let Some(partial) = cursor.partial.take() {
-                return Some(partial);
+                return Some((partial, false));
             }
-            let key = if let Some(hot_key) = cursor.hot.pop_front() {
+            let (key, hot) = if let Some(hot_key) = cursor.hot.pop_front() {
                 cursor.hot_set.remove(&hot_key);
-                hot_key
+                (hot_key, true)
             } else {
                 let idx = cursor.section_idx % all_keys.len();
                 cursor.section_idx = idx.saturating_add(1) % all_keys.len();
-                *all_keys.get(idx)?
+                (*all_keys.get(idx)?, false)
             };
-            Some(PartialSection {
-                key,
-                next_row: 0,
-                states: vec![AIR_STATE; SECTION_VOLUME],
-                be_positions: Vec::new(),
-            })
+            Some((
+                PartialSection {
+                    key,
+                    next_row: 0,
+                    states: vec![AIR_STATE; SECTION_VOLUME],
+                    be_positions: Vec::new(),
+                },
+                hot,
+            ))
         })
         .flatten();
-        let Some(partial) = current else {
+        let Some((partial, was_hot)) = current else {
             visited_jars = visited_jars.saturating_add(1);
             continue;
         };
+        // A section in a chunk that is not materialized yet is not scanned; a hot (edited)
+        // section waits until it is.
+        if !materialize::section_ready(cell, &geo, partial.key) {
+            if was_hot {
+                let key = partial.key;
+                state::with_scanner(|s| {
+                    let cursor = s.cursors.entry(jar_id).or_default();
+                    if cursor.hot.len() < HOT_QUEUE_CAP && cursor.hot_set.insert(key) {
+                        cursor.hot.push_back(key);
+                    }
+                });
+            }
+            visited_jars = visited_jars.saturating_add(1);
+            continue;
+        }
 
         let t0 = Instant::now();
         let (reads, remaining) = scan_unit(
@@ -581,10 +600,16 @@ fn chunk_is_loaded(
 fn section_overlapped_chunks_ready(
     world: &World,
     world_name: &str,
+    cell: i32,
     geo: &CellGeo,
     sec_key: [i16; 3],
     chunk_cache: &mut HashMap<(i32, i32), bool>,
 ) -> bool {
+    // A chunk that was never materialized (generated as void before the jar existed) must not be
+    // read: its air would overwrite the composed snapshot.
+    if !materialize::section_ready(cell, geo, sec_key) {
+        return false;
+    }
     let wx0 = geo.min[0].saturating_add(i32::from(sec_key[0]) << 4);
     let wz0 = geo.min[2].saturating_add(i32::from(sec_key[2]) << 4);
     let wx1 = wx0.saturating_add(15);
@@ -679,7 +704,7 @@ fn scan_unit(
     be_reads_left: &mut u32,
     mut partial: PartialSection,
 ) -> (u32, Option<PartialSection>) {
-    if !section_overlapped_chunks_ready(world, world_name, geo, partial.key, chunk_cache) {
+    if !section_overlapped_chunks_ready(world, world_name, cell, geo, partial.key, chunk_cache) {
         return (0, None);
     }
     let end = partial.next_row.saturating_add(ROWS_PER_UNIT).min(SECTION_ROWS);
@@ -719,7 +744,7 @@ fn scan_one_section(
     chunk_cache: &mut HashMap<(i32, i32), bool>,
     be_reads_left: &mut u32,
 ) -> u32 {
-    if !section_overlapped_chunks_ready(world, world_name, geo, sec_key, chunk_cache) {
+    if !section_overlapped_chunks_ready(world, world_name, cell, geo, sec_key, chunk_cache) {
         return 0;
     }
     let mut states = [AIR_STATE; SECTION_VOLUME];

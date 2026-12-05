@@ -44,8 +44,9 @@ impl EventHandler<BlockBreakEvent> for JarBreakHandler {
         if event.cancelled {
             return event;
         }
-        // The temporary barrel of `drop::drop_stack` is never a jar block.
-        if crate::drop::is_temp_block(pos) {
+        // The temporary barrel of `drop::drop_stack` is never a jar block; neither are the writes
+        // of the cell materialization.
+        if crate::interior::materialize::is_writing() || crate::drop::is_temp_block(pos) {
             return event;
         }
 

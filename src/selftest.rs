@@ -211,6 +211,20 @@ pub fn run(server: &Server) {
         check_sessions_roundtrip(),
     );
 
+    // Cell materialization.
+    record_check(
+        &mut ok,
+        &mut fail,
+        "materialize_map_file",
+        crate::selftest_shell::check_materialize_map_file(),
+    );
+    record_check(
+        &mut ok,
+        &mut fail,
+        "materialize_idle",
+        crate::selftest_shell::check_materialize_idle(),
+    );
+
     // Plan 04 Section F & G checks.
     record_check(&mut ok, &mut fail, "air_is_state_zero", check_air_is_state_zero());
     record_check(&mut ok, &mut fail, "palette_roundtrip", check_palette_roundtrip());

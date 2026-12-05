@@ -37,6 +37,12 @@ pub fn teleport(
         i.in_flight_teleports.insert(player_id, expiry);
     });
 
+    // A player sent into the interior world is watched until the chunks around the arrival point
+    // are materialized (frozen meanwhile, see `interior::materialize`).
+    if world_name == crate::interior::world::world_name() {
+        crate::interior::materialize::note_arrival(player_id);
+    }
+
     // Detached teleport — lock is NOT held across this host call.
     player.teleport((pos[0], pos[1], pos[2]), Some(yaw), Some(pitch), target_world);
     true

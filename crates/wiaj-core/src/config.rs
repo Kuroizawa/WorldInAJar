@@ -54,7 +54,12 @@ mob-blacklist = ["minecraft:villager", "minecraft:wandering_trader", "minecraft:
 [interior]
 world = "world_in_a_jar"
 base-y = 64
-cell-gap = 24
+# Distance in blocks between the allocation squares of two jar cells. A player inside one jar
+# loads (and generates, as void) every chunk within the server view distance; the gap keeps that
+# area from reaching a cell that is assigned to a jar later (view distance 32 needs 32*16+16 =
+# 528). Existing servers keep the layout stored in jars.json; changing this key afterwards is
+# refused while jars exist.
+cell-gap = 528
 # Fixed allocation spacing prevents cells created under different scale settings overlapping.
 # Keep this at least jar.scale * jar.max-combined-size.
 allocation-stride = 320
@@ -249,7 +254,8 @@ pub struct InteriorConfig {
     pub world: String,
     /// Base Y level of every interior cell (`interior.base-y`, default `64`).
     pub base_y: i32,
-    /// Gap in blocks between adjacent interior cells (`interior.cell-gap`, default `24`).
+    /// Gap in blocks between adjacent interior cells (`interior.cell-gap`, default `528` =
+    /// `32 * 16 + 16`, so a view distance of 32 cannot reach a neighbouring cell).
     pub cell_gap: i32,
     /// Fixed allocation stride per cell (`interior.allocation-stride`, default `320`).
     pub allocation_stride: i32,
@@ -266,7 +272,7 @@ impl Default for InteriorConfig {
         Self {
             world: "world_in_a_jar".to_owned(),
             base_y: 64,
-            cell_gap: 24,
+            cell_gap: 528,
             allocation_stride: 320,
             mob_spawning: true,
             combination_blocks_per_tick: 2048,
@@ -522,7 +528,7 @@ impl Config {
 
     /// Distance between adjacent interior cell origins (`allocation-stride + cell-gap`).
     ///
-    /// Java: `CellLayout.cell` (`stride + gap` = `320 + 24 = 344` by default).
+    /// Java: `CellLayout.cell` (`stride + gap` = `320 + 528 = 848` by default; the Java shipped value was `24`).
     #[must_use]
     pub const fn cell_pitch(&self) -> i32 {
         self.interior
@@ -1062,13 +1068,17 @@ mod tests {
         assert_eq!(cfg, Config::default());
     }
 
-    // Spec §17 #2 / Plan R10: Shipped defaults (cell-gap = 24, outside-radius = 12)
+    // Spec §17 #2 / Plan R10: shipped defaults (outside-radius = 12). The Java cell-gap of 24 was
+    // replaced by 528 = 32 * 16 + 16 so that a player's view (up to 32 chunks) cannot reach a
+    // neighbouring cell and generate its chunks as void before a jar is assigned there (the
+    // materialization fix); existing servers keep the layout stored in jars.json.
     #[test]
     fn quirk_config_shipped_defaults_cell_gap_and_outside_radius() {
         let cfg = Config::default();
-        assert_eq!(cfg.interior.cell_gap, 24);
+        assert_eq!(cfg.interior.cell_gap, 528);
+        assert_eq!(cfg.interior.cell_gap, crate::materialize::safe_gap_for_view_distance(32));
         assert_eq!(cfg.preview.interior.outside_radius, 12);
-        assert_eq!(cfg.cell_pitch(), 344);
+        assert_eq!(cfg.cell_pitch(), 848);
         assert_eq!(cfg.maximum_interior_size(), 320);
         assert_eq!(cfg.maximum_interior_height(320), 256);
         assert_eq!(cfg.maximum_interior_height(50), 1);

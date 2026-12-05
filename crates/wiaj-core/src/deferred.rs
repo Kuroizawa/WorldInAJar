@@ -607,6 +607,21 @@ impl Queue {
         self.chunks.contains_key(&(wid, cx, cz))
     }
 
+    /// Returns `true` if a `SetBlockEntity` for exactly block `pos` is pending in `world`.
+    #[must_use]
+    pub fn has_set_block_entity_at(&self, world: &str, pos: [i32; 3]) -> bool {
+        let Some(&wid) = self.world_ids.get(world) else {
+            return false;
+        };
+        self.chunks
+            .get(&(wid, pos[0] >> 4, pos[2] >> 4))
+            .is_some_and(|entries| {
+                entries.iter().any(|e| {
+                    matches!(&e.action, Action::SetBlockEntity { pos: p, .. } if *p == pos)
+                })
+            })
+    }
+
     /// Removes and returns all pending entries for `(world, cx, cz)` in push order.
     pub fn take_chunk(&mut self, world: &str, cx: i32, cz: i32) -> Vec<Entry> {
         let Some(&wid) = self.world_ids.get(world) else {
@@ -1184,6 +1199,20 @@ mod tests {
             },
         };
         assert_eq!(drop_neg.chunk_coords(), (-2, -1));
+    }
+
+    #[test]
+    fn has_set_block_entity_at_matches_only_the_exact_position() {
+        let mut q = Queue::new();
+        q.push("w", Action::SetBlockEntity { pos: [17, 70, -5], nbt: vec![1] });
+        q.push("w", Action::SetBlock { pos: [18, 70, -5], state: "minecraft:stone".into() });
+        assert!(q.has_set_block_entity_at("w", [17, 70, -5]));
+        assert!(!q.has_set_block_entity_at("w", [18, 70, -5]), "a SetBlock is not a block entity");
+        assert!(!q.has_set_block_entity_at("w", [17, 71, -5]));
+        assert!(!q.has_set_block_entity_at("other", [17, 70, -5]));
+        let taken = q.take_chunk("w", 1, -1);
+        assert_eq!(taken.len(), 2);
+        assert!(!q.has_set_block_entity_at("w", [17, 70, -5]));
     }
 
     #[test]

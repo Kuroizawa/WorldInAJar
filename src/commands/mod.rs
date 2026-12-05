@@ -82,7 +82,22 @@ pub fn register_all(context: &Context) -> Result<(), String> {
             .execute(selftest::SelftestHandler)
             .then(CommandNode::literal("phases").execute(selftest::PhasesHandler))
             .then(CommandNode::literal("mirror_demo").execute(selftest::MirrorDemoHandler))
-            .then(CommandNode::literal("outside_drop").execute(selftest::OutsideDropHandler)),
+            .then(CommandNode::literal("outside_drop").execute(selftest::OutsideDropHandler))
+            .then(
+                CommandNode::literal("shell")
+                    .execute(selftest::LiveCheckHandler { content: false }),
+            )
+            .then(
+                CommandNode::literal("content")
+                    .execute(selftest::LiveCheckHandler { content: true }),
+            )
+            .then(CommandNode::literal("legacy").execute(selftest::LegacyHandler))
+            .then(
+                CommandNode::literal("marker").then(
+                    CommandNode::argument("spec", &ArgumentType::String(StringType::Greedy))
+                        .execute(selftest::MarkerHandler),
+                ),
+            ),
     )
     .then(
         CommandNode::argument("unknown", &ArgumentType::String(StringType::Greedy))

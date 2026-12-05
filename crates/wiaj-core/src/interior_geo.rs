@@ -454,7 +454,9 @@ mod tests {
 
     #[test]
     fn two_by_one_by_two_assembly_with_non_origin_door() {
-        let cfg = Config::default(); // stride=320, gap=24, base_y=64 -> cell 1 is [344, 64, 0]
+        // stride=320, gap=24 (the old default, set explicitly), base_y=64 -> cell 1 is [344, 64, 0]
+        let mut cfg = Config::default();
+        cfg.interior.cell_gap = 24;
         let parts = vec![JarPart::new(0, 0, 0, 2, 1, 2).unwrap()];
         let rec = make_record(1, 32, parts, Some(Face::East), 1, 0, 1);
         let geo = CellGeo::from_record(&rec, &cfg);

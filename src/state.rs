@@ -7,6 +7,7 @@
 //!
 //! `repo` -> `sessions` -> `interior` -> `snapshots` -> `scanner` -> `deferred` -> `palette` -> `storage` -> `tick`
 //! -> `combine` (the combine table is only ever locked on its own)
+//! -> `materialize` (cell materialization bookkeeping; only ever locked on its own, also by the chunk generator)
 //! -> `preview` / `mirrors` / `outside` (Plan 09 / 10 and the outside cache; each only ever locked on its own: closures never lock another state)
 //! -> `transfer` / `entity_transfer` / `carrier` / `isolation` (Plan 07/08; each is only ever locked on its own)
 //! -> `spectators` (Plan 11; only ever locked on its own)
@@ -46,6 +47,7 @@ use wiaj_core::item_track::{EventLog, Pending, Table};
 use wiaj_core::transfer::Cooldowns;
 
 use crate::combine::PendingOp;
+use crate::interior::materialize::MaterializeState;
 use crate::preview::{EntityData, InteriorPreview, MirrorState, OutsideCacheState, SceneId, Scene};
 use crate::tick::ScheduledJob;
 
@@ -530,6 +532,7 @@ struct State {
     listener: Mutex<ListenerState>,
     lore: Mutex<LoreState>,
     combine: Mutex<CombineState>,
+    materialize: Mutex<MaterializeState>,
     transfer: Mutex<TransferState>,
     entity_transfer: Mutex<EntityTransferState>,
     carrier: Mutex<CarrierState>,
@@ -563,6 +566,7 @@ pub fn init(data_folder: String) -> Result<(), String> {
         listener: Mutex::new(ListenerState::default()),
         lore: Mutex::new(LoreState::default()),
         combine: Mutex::new(CombineState::default()),
+        materialize: Mutex::new(MaterializeState::default()),
         transfer: Mutex::new(TransferState::default()),
         entity_transfer: Mutex::new(EntityTransferState::default()),
         carrier: Mutex::new(CarrierState::default()),
@@ -669,6 +673,15 @@ pub fn with_scanner<R>(f: impl FnOnce(&mut ScannerState) -> R) -> Option<R> {
 pub fn with_deferred<R>(f: impl FnOnce(&mut DeferredState) -> R) -> Option<R> {
     let s = STATE.get()?;
     let mut guard = s.deferred.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to the cell materialization state (only ever locked on its own).
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function or perform file I/O.
+pub fn with_materialize<R>(f: impl FnOnce(&mut MaterializeState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.materialize.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(&mut guard))
 }
 
