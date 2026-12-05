@@ -88,6 +88,19 @@ fn load_inner(context: &Context) -> Result<(), String> {
     storage::load_pending_ops();
     let server = context.get_server();
     interior::init(&server);
+    // Sessions loaded from disk are held for offline players until their join is handled
+    // (`Sessions::mark_offline`). Players already online at load (plugin reload) will not fire
+    // a join event: release their sessions.
+    let online: Vec<_> = server
+        .get_all_players()
+        .iter()
+        .map(|p| state::player_id_from_uuid(p.get_id()))
+        .collect();
+    state::with_sessions(|s| {
+        for id in online {
+            s.mark_online(id);
+        }
+    });
     permissions::register_all(context)?;
     recipes::register_recipes(&server)?;
     recipes::register_events(context)?;

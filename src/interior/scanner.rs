@@ -13,11 +13,12 @@ use tracing::debug;
 use wiaj_core::ids::JarId;
 use wiaj_core::interior_geo::CellGeo;
 use wiaj_core::layout;
+use wiaj_core::scan_budget::{self, ROWS_PER_UNIT, UNIT_READS, UnitRequest};
 use wiaj_core::snapshot::{AIR_STATE, SECTION_VOLUME, Snapshot, section_index};
 
 use crate::deferred;
 use crate::interior::{content, palette, preview_hooks, world};
-use crate::state;
+use crate::state::{self, PartialSection};
 use crate::tick::Budget;
 
 /// Maximum deduplicated hot sections buffered per jar (Plan 04 D3).
@@ -213,22 +214,69 @@ fn mark_block_hot(pos: BlockPos) {
     });
 }
 
-/// Tick phase: incrementally scans occupied jar interiors into their snapshots under the
-/// per-tick read and wall-clock budgets (Plan 04 D1–D7).
+/// Rows (16 reads each) in one section: 16 y-levels x 16 z-lines.
+const SECTION_ROWS: usize = 256;
+
+/// Per-tick scanning state of the incremental scan.
+struct TickScan {
+    started: Instant,
+    /// The scanner's own share of the tick budget, in nanoseconds.
+    share_ns: u64,
+    config_cap: u32,
+    reads_used: u32,
+    scanned_any: bool,
+    /// Set when a unit of work was refused because the budget was used up.
+    denied: bool,
+    be_reads_left: u32,
+    starved_ticks: u32,
+}
+
+impl TickScan {
+    /// Whether another unit of work (`UNIT_READS` block reads) may start within the time budget.
+    /// The number of reads per tick therefore follows the budget and the measured cost per read;
+    /// `performance.snapshot_reads_per_tick` only caps it from above.
+    fn may_start_unit(&mut self, budget: &Budget) -> bool {
+        let used_ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let remaining_ns = u64::try_from(budget.remaining().as_nanos()).unwrap_or(u64::MAX);
+        let cost = state::with_scanner(|s| s.read_cost).unwrap_or_default();
+        let ok = scan_budget::may_start_unit(
+            &UnitRequest {
+                unit_reads: UNIT_READS,
+                reads_used: self.reads_used,
+                config_cap: self.config_cap,
+                remaining_ns,
+                share_left_ns: self.share_ns.saturating_sub(used_ns),
+                scanned_this_tick: self.scanned_any,
+                starved_ticks: self.starved_ticks,
+            },
+            &cost,
+        );
+        if !ok {
+            self.denied = true;
+        }
+        ok
+    }
+}
+
+/// Tick phase: incrementally scans occupied jar interiors into their snapshots under the shared
+/// wall-clock budget (Plan 04 D1–D7, Workflow R4).
 ///
-/// With zero occupied jars, returns after a single `HashSet::is_empty()` check with zero host
-/// calls and zero allocations (Plan 04 D7, G).
+/// The unit of work is a few rows of a section (about 0.13 ms); before each unit the remaining
+/// budget (and the scanner's own quarter of it) is compared with the measured cost, so the
+/// scanner stops early and resumes the same section next tick. With zero occupied jars, returns
+/// after a single `HashSet::is_empty()` check with zero host calls and zero allocations
+/// (Plan 04 D7, G).
 pub fn tick_scan(server: &Server, budget: &mut Budget) {
     // D7 & G: zero host calls and zero allocations when idle.
-    let idle = state::with_scanner(|s| {
-        if s.occupied_jars.is_empty() {
+    let (idle, starved_ticks) = state::with_scanner(|s| {
+        let idle = s.occupied_jars.is_empty();
+        if idle {
             s.last_tick_reads = 0;
-            true
-        } else {
-            false
+            s.starved_ticks = 0;
         }
+        (idle, s.starved_ticks)
     })
-    .unwrap_or(true);
+    .unwrap_or((true, 0));
     if idle {
         return;
     }
@@ -243,10 +291,17 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
         return;
     };
 
-    let max_reads = u32::try_from(state::config().performance.snapshot_reads_per_tick.max(1024))
-        .unwrap_or(16_384);
-    let mut reads_used: u32 = 0;
-    let mut be_reads_left: u32 = MAX_BE_NBT_READS_PER_TICK;
+    let mut run = TickScan {
+        started: Instant::now(),
+        share_ns: (budget.total().as_nanos() as f64 * scan_budget::SCANNER_SHARE) as u64,
+        config_cap: u32::try_from(state::config().performance.snapshot_reads_per_tick.max(1024))
+            .unwrap_or(16_384),
+        reads_used: 0,
+        scanned_any: false,
+        denied: false,
+        be_reads_left: MAX_BE_NBT_READS_PER_TICK,
+        starved_ticks,
+    };
 
     let min_y = interior_world.get_min_y();
     let max_y = min_y.saturating_add(WORLD_HEIGHT - 1);
@@ -274,7 +329,7 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
     let mut visited_jars = 0usize;
     let mut rr_offset = start_idx;
 
-    while reads_used < max_reads && budget.time_left() && visited_jars < jar_list.len() {
+    while visited_jars < jar_list.len() && run.may_start_unit(budget) {
         let Some(&jar_id) = jar_list.get(rr_offset % jar_list.len()) else {
             break;
         };
@@ -305,7 +360,7 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
             cell,
             &geo,
             &mut chunk_cache,
-            &mut be_reads_left,
+            &mut run.be_reads_left,
         );
 
         let all_keys = Snapshot::section_keys_for_geo(&geo);
@@ -314,37 +369,58 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
             continue;
         }
 
-        // Pop next hot section, or advance round-robin cursor across all_keys.
-        let next_key = state::with_scanner(|s| {
+        // Resume the section in progress, else pop the next hot section, else advance the
+        // round-robin cursor across all_keys.
+        let current = state::with_scanner(|s| {
             let cursor = s.cursors.entry(jar_id).or_default();
-            if let Some(hot_key) = cursor.hot.pop_front() {
-                cursor.hot_set.remove(&hot_key);
-                return Some(hot_key);
+            if let Some(partial) = cursor.partial.take() {
+                return Some(partial);
             }
-            let idx = cursor.section_idx % all_keys.len();
-            cursor.section_idx = idx.saturating_add(1) % all_keys.len();
-            all_keys.get(idx).copied()
+            let key = if let Some(hot_key) = cursor.hot.pop_front() {
+                cursor.hot_set.remove(&hot_key);
+                hot_key
+            } else {
+                let idx = cursor.section_idx % all_keys.len();
+                cursor.section_idx = idx.saturating_add(1) % all_keys.len();
+                *all_keys.get(idx)?
+            };
+            Some(PartialSection {
+                key,
+                next_row: 0,
+                states: vec![AIR_STATE; SECTION_VOLUME],
+                be_positions: Vec::new(),
+            })
         })
         .flatten();
-
-        let Some(sec_key) = next_key else {
+        let Some(partial) = current else {
             visited_jars = visited_jars.saturating_add(1);
             continue;
         };
 
-        let reads = scan_one_section(
+        let t0 = Instant::now();
+        let (reads, remaining) = scan_unit(
             &interior_world,
             &interior_world_name,
             jar_id,
             cell,
             &geo,
-            sec_key,
             min_y,
             max_y,
             &mut chunk_cache,
-            &mut be_reads_left,
+            &mut run.be_reads_left,
+            partial,
         );
-        reads_used = reads_used.saturating_add(reads);
+        if reads > 0 {
+            let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            run.reads_used = run.reads_used.saturating_add(reads);
+            run.scanned_any = true;
+            state::with_scanner(|s| s.read_cost.observe(reads, ns));
+        }
+        if let Some(partial) = remaining {
+            state::with_scanner(|s| {
+                s.cursors.entry(jar_id).or_default().partial = Some(partial);
+            });
+        }
         if reads == 0 {
             // Skipped (unloaded or pending deferred): count jar as visited so we don't spin forever
             // if every section of every jar is currently unloaded.
@@ -356,7 +432,13 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
 
     state::with_scanner(|s| {
         s.round_robin = rr_offset;
-        s.last_tick_reads = reads_used;
+        s.last_tick_reads = run.reads_used;
+        // A tick that wanted to scan but could not afford a single unit counts as starved.
+        s.starved_ticks = if run.denied && !run.scanned_any {
+            s.starved_ticks.saturating_add(1)
+        } else {
+            0
+        };
     });
 }
 
@@ -364,6 +446,21 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
 /// scans all hot sections plus as many remaining sections as fit within 25 ms, then marks the
 /// snapshot for immediate save and flushes it.
 pub fn final_pass_for_jar(server: &Server, jar_id: JarId) {
+    let started = Instant::now();
+    run_final_pass(server, jar_id);
+    // Designed budget exception: the interior chunks are released one tick after the last
+    // occupant left (probed: loaded in the transition tick, gone in the next), so the pass
+    // cannot be sliced over ticks. Account for it separately instead of as a tick overrun.
+    let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    state::with_tick(|t| {
+        t.exempt_ns = t.exempt_ns.saturating_add(ns);
+        t.final_pass_count = t.final_pass_count.saturating_add(1);
+        t.final_pass_ns = t.final_pass_ns.saturating_add(ns);
+        t.final_pass_max_ns = t.final_pass_max_ns.max(ns);
+    });
+}
+
+fn run_final_pass(server: &Server, jar_id: JarId) {
     let interior_world_name = world::world_name();
     let Some(interior_world) = server.get_world_by_name(&interior_world_name) else {
         return;
@@ -511,6 +608,104 @@ fn section_overlapped_chunks_ready(
     true
 }
 
+/// Reads rows `rows` of the section `sec_key` (row = `dy * 16 + dz`, 16 reads each) into `states`
+/// and collects the block-entity positions. Returns the number of block reads.
+fn read_rows(
+    world: &World,
+    geo: &CellGeo,
+    sec_key: [i16; 3],
+    (min_y, max_y): (i32, i32),
+    rows: std::ops::Range<usize>,
+    states: &mut [u16],
+    be_positions: &mut Vec<[i32; 3]>,
+) -> u32 {
+    let base_lx = i32::from(sec_key[0]) << 4;
+    let base_ly = i32::from(sec_key[1]) << 4;
+    let base_lz = i32::from(sec_key[2]) << 4;
+    let base_wx = geo.min[0].saturating_add(base_lx);
+    let base_wy = geo.min[1].saturating_add(base_ly);
+    let base_wz = geo.min[2].saturating_add(base_lz);
+    let mut reads: u32 = 0;
+
+    for row in rows {
+        let dy = row / 16;
+        let dz = row % 16;
+        let wy = base_wy.saturating_add(dy as i32);
+        if wy < min_y || wy > max_y {
+            continue;
+        }
+        let wz = base_wz.saturating_add(dz as i32);
+        for dx in 0..16usize {
+            let wx = base_wx.saturating_add(dx as i32);
+            if !geo.contains_block(wx, wy, wz) {
+                continue;
+            }
+            let state_id = world.get_block_state_id(BlockPos {
+                x: wx,
+                y: wy,
+                z: wz,
+            });
+            reads = reads.saturating_add(1);
+            if let Some(idx) = section_index(dx, dy, dz)
+                && let Some(slot) = states.get_mut(usize::from(idx))
+            {
+                *slot = state_id;
+            }
+            if state_id != AIR_STATE && palette::has_block_entity(state_id) {
+                be_positions.push([
+                    base_lx.saturating_add(dx as i32),
+                    base_ly.saturating_add(dy as i32),
+                    base_lz.saturating_add(dz as i32),
+                ]);
+            }
+        }
+    }
+    reads
+}
+
+/// Scans (the next rows of) one section. Returns the reads done and, when the section is not
+/// finished, the partial state to resume next time. A section whose chunks are not ready is
+/// dropped (0 reads, nothing to resume).
+#[allow(clippy::too_many_arguments)]
+fn scan_unit(
+    world: &World,
+    world_name: &str,
+    jar_id: JarId,
+    cell: i32,
+    geo: &CellGeo,
+    min_y: i32,
+    max_y: i32,
+    chunk_cache: &mut HashMap<(i32, i32), bool>,
+    be_reads_left: &mut u32,
+    mut partial: PartialSection,
+) -> (u32, Option<PartialSection>) {
+    if !section_overlapped_chunks_ready(world, world_name, geo, partial.key, chunk_cache) {
+        return (0, None);
+    }
+    let end = partial.next_row.saturating_add(ROWS_PER_UNIT).min(SECTION_ROWS);
+    let reads = read_rows(
+        world,
+        geo,
+        partial.key,
+        (min_y, max_y),
+        partial.next_row..end,
+        &mut partial.states,
+        &mut partial.be_positions,
+    );
+    partial.next_row = end;
+    if end < SECTION_ROWS {
+        // A section made only of rows above/below the world or outside the cell cost nothing:
+        // report at least one read so the caller does not count it as skipped.
+        return (reads.max(1), Some(partial));
+    }
+    let Ok(states) = <[u16; SECTION_VOLUME]>::try_from(partial.states) else {
+        return (reads, None);
+    };
+    finish_section(world, jar_id, cell, geo, partial.key, &states, partial.be_positions, be_reads_left);
+    (reads.max(1), None)
+}
+
+/// Scans one whole section at once (final pass, synchronous). Returns the block reads.
 #[allow(clippy::too_many_arguments)]
 fn scan_one_section(
     world: &World,
@@ -527,55 +722,37 @@ fn scan_one_section(
     if !section_overlapped_chunks_ready(world, world_name, geo, sec_key, chunk_cache) {
         return 0;
     }
-
-    let base_lx = i32::from(sec_key[0]) << 4;
-    let base_ly = i32::from(sec_key[1]) << 4;
-    let base_lz = i32::from(sec_key[2]) << 4;
-    let base_wx = geo.min[0].saturating_add(base_lx);
-    let base_wy = geo.min[1].saturating_add(base_ly);
-    let base_wz = geo.min[2].saturating_add(base_lz);
-
     let mut states = [AIR_STATE; SECTION_VOLUME];
     let mut be_positions: Vec<[i32; 3]> = Vec::new();
-    let mut reads: u32 = 0;
+    let reads = read_rows(
+        world,
+        geo,
+        sec_key,
+        (min_y, max_y),
+        0..SECTION_ROWS,
+        &mut states,
+        &mut be_positions,
+    );
+    finish_section(world, jar_id, cell, geo, sec_key, &states, be_positions, be_reads_left);
+    reads
+}
 
-    for dy in 0..16usize {
-        let wy = base_wy.saturating_add(dy as i32);
-        if wy < min_y || wy > max_y {
-            continue;
-        }
-        for dz in 0..16usize {
-            let wz = base_wz.saturating_add(dz as i32);
-            for dx in 0..16usize {
-                let wx = base_wx.saturating_add(dx as i32);
-                if !geo.contains_block(wx, wy, wz) {
-                    continue;
-                }
-                let state_id = world.get_block_state_id(BlockPos {
-                    x: wx,
-                    y: wy,
-                    z: wz,
-                });
-                reads = reads.saturating_add(1);
-                if let Some(idx) = section_index(dx, dy, dz)
-                    && let Some(slot) = states.get_mut(usize::from(idx))
-                {
-                    *slot = state_id;
-                }
-                if state_id != AIR_STATE && palette::has_block_entity(state_id) {
-                    be_positions.push([
-                        base_lx.saturating_add(dx as i32),
-                        base_ly.saturating_add(dy as i32),
-                        base_lz.saturating_add(dz as i32),
-                    ]);
-                }
-            }
-        }
-    }
-
+/// Stores a completely scanned section into the snapshot and reads the block-entity NBT of its
+/// block entities (up to the remaining per-tick cap; the overflow is deferred to the cursor).
+#[allow(clippy::too_many_arguments)]
+fn finish_section(
+    world: &World,
+    jar_id: JarId,
+    cell: i32,
+    geo: &CellGeo,
+    sec_key: [i16; 3],
+    states: &[u16; SECTION_VOLUME],
+    be_positions: Vec<[i32; 3]>,
+    be_reads_left: &mut u32,
+) {
     // Update snapshot section and prune stale block entities in this section.
     let changed = content::with_snapshot_mut(cell, geo.scale, |snap| {
-        let blocks_changed = snap.replace_section(sec_key, &states);
+        let blocks_changed = snap.replace_section(sec_key, states);
         let be_pruned =
             snap.prune_block_entities_in_section(sec_key, |p| be_positions.contains(&p));
         blocks_changed || be_pruned
@@ -620,8 +797,6 @@ fn scan_one_section(
             }
         });
     }
-
-    reads
 }
 
 fn drain_pending_be_nbt(

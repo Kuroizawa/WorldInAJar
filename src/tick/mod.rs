@@ -99,22 +99,25 @@ impl PartialOrd for ScheduledJob {
 }
 
 /// Per-tick operation and wall-clock budget shared across tick phases (Plan C3).
+///
+/// Every phase checks it **between units of work** and stops (resuming next tick) when it ran
+/// out. The clock is read on every check: units of work are host calls (microseconds to
+/// milliseconds), so a cached answer would let a phase overshoot unnoticed.
 pub struct Budget {
     deadline: Instant,
+    total: Duration,
     ops_left: u32,
-    check_counter: u8,
-    cached_has_time: bool,
 }
 
 impl Budget {
     /// Creates a new budget valid until `deadline` with `ops_left` operations.
     #[must_use]
     pub fn new(deadline: Instant, ops_left: u32) -> Self {
+        let total = deadline.saturating_duration_since(Instant::now());
         Self {
             deadline,
+            total,
             ops_left,
-            check_counter: 0,
-            cached_has_time: true,
         }
     }
 
@@ -133,45 +136,88 @@ impl Budget {
     /// Checks the wall-clock deadline right now (always queries `Instant::now()`), for loops
     /// that already slice their work into coarse chunks (Plan 09 sampling: every 256 blocks).
     pub fn check_time(&mut self) -> bool {
-        self.cached_has_time = Instant::now() < self.deadline;
-        self.cached_has_time
+        self.time_left()
     }
 
-    /// Checks whether the wall-clock deadline has not yet passed.
-    ///
-    /// Queries `Instant::now()` only every 64th invocation and caches the result in between.
+    /// Whether the wall-clock deadline has not yet passed (reads the clock).
     pub fn time_left(&mut self) -> bool {
-        if self.check_counter & 63 == 0 {
-            self.cached_has_time = Instant::now() < self.deadline;
-        }
-        self.check_counter = self.check_counter.wrapping_add(1);
-        self.cached_has_time
+        Instant::now() < self.deadline
+    }
+
+    /// Wall-clock time left until the deadline (zero once it passed).
+    #[must_use]
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// The length of the whole budget this tick started with.
+    #[must_use]
+    pub const fn total(&self) -> Duration {
+        self.total
     }
 }
 
+/// One tick phase: a name (for the timing table) and its entry point.
+type Phase = (&'static str, fn(&Server, &mut Budget));
+
 /// Ordered tick phases executed on every server tick (Plan C2).
 ///
-/// Later plans append one entry here instead of registering additional scheduled tasks.
-const PHASES: &[fn(&Server, &mut Budget)] = &[
-    phase_delayed_jobs,
-    interior::tick_ensure_world,
-    interior::policy::tick_expire,
-    interior::sync_sessions_tick,
-    transfer::players::tick_walkthrough,
-    transfer::items::tick,
-    transfer::mobs::tick,
-    interior::scanner::tick_scan,
-    preview::tick_viewers,
-    preview::tick_sample,
-    preview::tick_send,
-    deferred::tick_probe,
-    listener::protect::tick_integrity_sweep,
-    carrier::tick_scan,
-    lore::tick_lore,
-    doomed::tick_doomed,
-    interior::content::tick_flush,
-    storage::tick_flush,
+/// Order = priority: cheap latency-sensitive work (queued jobs, session sync, walk-through
+/// detection) runs before bulk background work (scanner, probes, integrity sweep, carrier scan,
+/// lore), which only gets what is left of the shared [`Budget`]. Later plans append one entry
+/// here instead of registering additional scheduled tasks.
+const PHASES: &[Phase] = &[
+    // Cheap, latency-sensitive: world readiness, teleport marks, walk-through detection (every
+    // tick), session sync (every 5th tick), queued jobs (restore, redirects, after-transition).
+    ("ensure_world", interior::tick_ensure_world),
+    ("policy_expire", interior::policy::tick_expire),
+    ("walkthrough", transfer::players::tick_walkthrough),
+    ("sync_sessions", interior::sync_sessions_tick),
+    ("items", transfer::items::tick),
+    ("mobs", transfer::mobs::tick),
+    ("jobs", phase_delayed_jobs),
+    // Bulk background work, in the order of how soon its result is needed. It only gets what is
+    // left of the shared budget.
+    ("scanner", interior::scanner::tick_scan),
+    ("preview_viewers", preview::tick_viewers),
+    ("preview_sample", preview::tick_sample),
+    ("preview_send", preview::tick_send),
+    ("integrity", listener::protect::tick_integrity_sweep),
+    ("carrier", carrier::tick_scan),
+    ("lore", lore::tick_lore),
+    ("probe", deferred::tick_probe),
+    ("doomed", doomed::tick_doomed),
+    ("content_flush", interior::content::tick_flush),
+    ("storage_flush", storage::tick_flush),
 ];
+
+/// Number of tick phases (size of the timing table).
+pub const PHASE_COUNT: usize = PHASES.len();
+
+/// Prints (and resets) the per-phase timing window as two `SELFTEST INFO` lines:
+/// the average and the maximum microseconds per phase since the previous call.
+pub fn log_phase_times() {
+    let names: Vec<&str> = PHASES.iter().map(|&(name, _)| name).collect();
+    let lines = state::with_tick(|t| t.phase_times.take_report(&names));
+    if let Some([avg, max]) = lines {
+        tracing::info!("SELFTEST INFO phase_times: {avg}");
+        tracing::info!("SELFTEST INFO phase_max_us: {max}");
+    }
+    let fp = state::with_tick(|t| {
+        let out = (t.final_pass_count, t.final_pass_ns, t.final_pass_max_ns);
+        t.final_pass_count = 0;
+        t.final_pass_ns = 0;
+        t.final_pass_max_ns = 0;
+        out
+    });
+    if let Some((count, total_ns, max_ns)) = fp {
+        tracing::info!(
+            "SELFTEST INFO final_pass: count={count} total_us={:.0} max_us={:.0} (designed exception, not counted as overrun)",
+            total_ns as f64 / 1000.0,
+            max_ns as f64 / 1000.0
+        );
+    }
+}
 
 /// Starts the single repeating 1-tick task for the entire plugin (Plan C1).
 pub fn start(context: &Context) {
@@ -250,18 +296,30 @@ pub fn cached_players(server: &Server) -> Vec<PlayerSnapshot> {
 fn on_tick(server: Server) {
     let start = Instant::now();
     let tick = state::increment_tick();
+    state::with_tick(|t| t.exempt_ns = 0);
 
     let cfg = state::config();
     let budget_ms = cfg.performance.max_millis_per_tick;
     let budget_dur = Duration::from_secs_f64(budget_ms.max(0.1) / 1000.0);
     let mut budget = Budget::new(start + budget_dur, u32::MAX);
 
-    for &phase in PHASES {
+    // Per-phase wall-clock accounting: two clock reads per phase, one lock per tick.
+    let mut phase_ns = [0u64; PHASE_COUNT];
+    let mut phase_start = start;
+    for (&(_, phase), slot) in PHASES.iter().zip(phase_ns.iter_mut()) {
         phase(&server, &mut budget);
+        let phase_end = Instant::now();
+        *slot = u64::try_from(phase_end.duration_since(phase_start).as_nanos()).unwrap_or(u64::MAX);
+        phase_start = phase_end;
     }
 
-    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let elapsed = start.elapsed();
+    let total_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
     let warn_info = state::with_tick(|t| {
+        t.phase_times.record(&phase_ns, total_ns);
+        // The synchronous final pass (chunks of an abandoned cell are gone one tick later, so it
+        // cannot be spread over ticks) is a designed exception: it does not count as an overrun.
+        let elapsed_ms = total_ns.saturating_sub(t.exempt_ns) as f64 / 1_000_000.0;
         t.players_cache.clear();
         t.players_cache_tick = None;
         if t.ema_initialized {
@@ -296,23 +354,26 @@ fn on_tick(server: Server) {
 
 fn phase_delayed_jobs(server: &Server, budget: &mut Budget) {
     let now = state::current_tick();
-    let due_jobs = state::with_tick(|t| {
-        let mut ready = Vec::new();
-        while ready.len() < MAX_JOBS_PER_TICK {
+    let mut executed = 0usize;
+    // Jobs are popped one at a time so the budget is checked between them; whatever is still
+    // due when it runs out stays queued (order preserved) and runs next tick. The first job of a
+    // tick always runs so the queue cannot starve behind the earlier phases.
+    while executed < MAX_JOBS_PER_TICK && (executed == 0 || budget.time_left()) {
+        let next = state::with_tick(|t| {
             let is_due = t.jobs.peek().is_some_and(|next| next.due_tick <= now);
-            if !is_due {
-                break;
-            }
-            if let Some(entry) = t.jobs.pop() {
-                ready.push(entry.job);
-            }
-        }
-        ready
-    })
-    .unwrap_or_default();
+            if is_due { t.jobs.pop().map(|entry| entry.job) } else { None }
+        })
+        .flatten();
+        let Some(job) = next else {
+            break;
+        };
+        executed += 1;
+        run_job(server, budget, job);
+    }
+}
 
-    for job in due_jobs {
-        match job {
+fn run_job(server: &Server, budget: &mut Budget, job: Job) {
+    match job {
             Job::ConvertMarkers(player_id) => {
                 if let Some(player) =
                     server.get_player_by_uuid(state::uuid_from_player_id(player_id))
@@ -374,6 +435,5 @@ fn phase_delayed_jobs(server: &Server, budget: &mut Budget) {
             } => {
                 listener::isolation::run_redirect(server, player, jar, yaw_bits, pitch_bits);
             }
-        }
     }
 }

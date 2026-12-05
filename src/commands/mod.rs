@@ -78,7 +78,11 @@ pub fn register_all(context: &Context) -> Result<(), String> {
                     .execute(admin::AdminUsageHandler),
             ),
     )
-    .then(CommandNode::literal("selftest").execute(selftest::SelftestHandler))
+    .then(
+        CommandNode::literal("selftest")
+            .execute(selftest::SelftestHandler)
+            .then(CommandNode::literal("phases").execute(selftest::PhasesHandler)),
+    )
     .then(
         CommandNode::argument("unknown", &ArgumentType::String(StringType::Greedy))
             .execute(UsageHandler),

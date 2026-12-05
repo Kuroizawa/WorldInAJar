@@ -151,7 +151,12 @@ for scn in "${scenarios[@]}"; do
   exec 3>&- 2>/dev/null || true
   sed -i 's/\x1b\[[0-9;]*m//g' "$OUT/server.log"
   # Plugin errors are failures even when every assertion passed.
-  if grep -E -i 'panicked|wasm trap|wasm backtrace|store failed| ERROR ' "$OUT/server.log" > "$RESULTS/$base.errors"; then
+  # (The host warnings "Failed to send packet batch / flush packets ... Writing packet failed:
+  # Broken pipe (os error 32)" are expected when a scenario quits right after a join; they are
+  # not a plugin problem.)
+  if grep -E -i 'panicked|wasm trap|wasm backtrace|store failed| ERROR ' "$OUT/server.log" \
+      | grep -v 'Writing packet failed: Broken pipe' > "$RESULTS/$base.errors" \
+      && [ -s "$RESULTS/$base.errors" ]; then
     echo "FAIL server log has errors (target/bot-server/results/$base.errors):"
     cut -c1-240 "$RESULTS/$base.errors" | head -10
     rc=1

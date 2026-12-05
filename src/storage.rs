@@ -80,6 +80,18 @@ pub fn write_atomic(name: &str, contents: &str) -> io::Result<()> {
 /// the target and retries the rename. On any error before the target is replaced, leaves the old
 /// file intact and cleans up the `.tmp` file if possible.
 pub fn write_atomic_bytes(name: &str, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_bytes_opts(name, bytes, true)
+}
+
+/// Like [`write_atomic`] for a file that can be rebuilt after a power loss and is rewritten
+/// often (`sessions.json`): the data is not fsynced (an fsync costs several milliseconds on the
+/// game thread, Workflow R4). The write is still atomic (`.tmp` + rename); a file damaged by a
+/// power loss is quarantined at load like any corrupt file.
+pub fn write_atomic_unsynced(name: &str, contents: &str) -> io::Result<()> {
+    write_atomic_bytes_opts(name, contents.as_bytes(), false)
+}
+
+fn write_atomic_bytes_opts(name: &str, bytes: &[u8], sync: bool) -> io::Result<()> {
     let target = data_path(name);
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
@@ -93,7 +105,9 @@ pub fn write_atomic_bytes(name: &str, bytes: &[u8]) -> io::Result<()> {
         let mut file = File::create(&tmp)?;
         file.write_all(bytes)?;
         // Best-effort sync (WASI sandboxes may return ENOSYS/EINVAL).
-        let _ = file.sync_all();
+        if sync {
+            let _ = file.sync_all();
+        }
         Ok(())
     })();
 
@@ -529,7 +543,7 @@ fn flush_sessions_if_due() {
         "Serialized {SESSIONS_FILE} ({} bytes) in {elapsed:?}",
         json.len()
     );
-    match write_atomic(SESSIONS_FILE, &json) {
+    match write_atomic_unsynced(SESSIONS_FILE, &json) {
         Ok(()) => {
             state::with_storage(|s| {
                 s.last_sessions_save_tick = now;
@@ -705,7 +719,7 @@ fn force_save_repo() {
 
 fn force_save_sessions() {
     let serialized = state::with_sessions(|sessions| {
-        if !sessions.take_dirty() {
+        if !sessions.take_dirty_forced() {
             return None;
         }
         let start = Instant::now();

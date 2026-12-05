@@ -129,10 +129,22 @@ pub struct SnapshotCacheState {
 /// Per-jar incremental scan cursor and hot-section queue (Plan 04 D1–D4).
 #[derive(Debug, Default)]
 pub struct JarScanCursor {
+    /// Section being scanned row by row over several units / ticks (resumed where it stopped).
+    pub partial: Option<PartialSection>,
     pub section_idx: usize,
     pub hot: VecDeque<[i16; 3]>,
     pub hot_set: HashSet<[i16; 3]>,
     pub pending_be: VecDeque<[i32; 3]>,
+}
+
+/// A section scan in progress: rows `0..next_row` are in `states` (Workflow R4: the scanner never
+/// spends more than its slice of the tick budget, it resumes next tick).
+#[derive(Debug)]
+pub struct PartialSection {
+    pub key: [i16; 3],
+    pub next_row: usize,
+    pub states: Vec<u16>,
+    pub be_positions: Vec<[i32; 3]>,
 }
 
 /// Occupied-jar tracking and scan cursors for the interior scanner (Plan 04 D1–D7).
@@ -143,6 +155,10 @@ pub struct ScannerState {
     pub cursors: HashMap<JarId, JarScanCursor>,
     pub round_robin: usize,
     pub last_tick_reads: u32,
+    /// Measured host cost of a block read (derives the per-tick read allowance).
+    pub read_cost: wiaj_core::scan_budget::ReadCost,
+    /// Consecutive ticks on which the scanner could not afford a single unit of work.
+    pub starved_ticks: u32,
 }
 
 /// Persistent deferred-action queue and probe cursor (Plan 04 E2–E5).
@@ -212,6 +228,16 @@ pub struct TickState {
     pub overrun_ticks: u64,
     /// Last tick on which an overrun warning was logged (rate-limited to once per 600 ticks).
     pub last_overrun_warn_tick: Option<u64>,
+    /// Per-phase wall-clock accumulators since the last `/jar selftest` report.
+    pub phase_times: wiaj_core::phase_times::PhaseTimes,
+    /// Nanoseconds of the running tick spent in designed budget exceptions (the synchronous D5
+    /// final pass, see `scanner::final_pass_for_jar`); excluded from the overrun accounting.
+    /// Reset at the start of every tick.
+    pub exempt_ns: u64,
+    /// Final passes since the last report: count, total and maximum nanoseconds.
+    pub final_pass_count: u32,
+    pub final_pass_ns: u64,
+    pub final_pass_max_ns: u64,
 }
 
 impl Default for TickState {
@@ -226,6 +252,11 @@ impl Default for TickState {
             ema_initialized: false,
             overrun_ticks: 0,
             last_overrun_warn_tick: None,
+            phase_times: wiaj_core::phase_times::PhaseTimes::new(crate::tick::PHASE_COUNT),
+            exempt_ns: 0,
+            final_pass_count: 0,
+            final_pass_ns: 0,
+            final_pass_max_ns: 0,
         }
     }
 }

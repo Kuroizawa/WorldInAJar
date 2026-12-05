@@ -13,7 +13,7 @@ use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::interior_geo::{CellGeo, DoorInfo};
 use wiaj_core::layout;
 use wiaj_core::record::JarRecord;
-use wiaj_core::sessions::Session;
+use wiaj_core::sessions::{OutsideVerdict, Session};
 
 use crate::interior::{content, policy, scanner, world};
 use crate::state;
@@ -245,15 +245,10 @@ pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
     let now = state::current_tick();
 
     if player_world != interior_world {
-        let removed_jar = state::with_sessions(|sessions| {
-            let keep_pending = sessions
-                .get(player_id)
-                .is_some_and(|s| s.pending_until.is_some_and(|u| u > now));
-            if keep_pending {
-                None
-            } else {
-                sessions.remove(player_id).map(|s| s.jar)
-            }
+        // A restoring player (offline-marked or inside a pending window) keeps the session.
+        let removed_jar = state::with_sessions(|sessions| match sessions.outside_verdict(player_id, now) {
+            OutsideVerdict::Drop { .. } => sessions.remove(player_id).map(|s| s.jar),
+            OutsideVerdict::Keep | OutsideVerdict::NoSession => None,
         })
         .flatten();
         if let Some(old_jar) = removed_jar {
@@ -287,6 +282,7 @@ pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
                         pending_until: None,
                     },
                 );
+                sessions.mark_online(player_id);
                 prev
             })
             .flatten();
@@ -382,6 +378,7 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                                 pending_until: None,
                             },
                         );
+                        sessions.mark_online(snap.id);
                         prev
                     })
                     .flatten();
@@ -423,17 +420,17 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
         } else {
             left_ids.push(snap.id);
             // Player is online outside the interior world: keep only if within pending window.
-            let removed = state::with_sessions(|sessions| {
-                let existing = sessions.get(snap.id)?;
-                if existing.pending_until.is_some_and(|until| until > now) {
-                    None
-                } else {
-                    let session = existing.clone();
+            // `outside_verdict` keeps the session of a restoring player: one whose join has not
+            // been handled yet (Pumpkin adds a joining player to the world before it fires the
+            // join event) or whose entry/restore teleport is in flight.
+            let removed = state::with_sessions(|sessions| match sessions.outside_verdict(snap.id, now) {
+                OutsideVerdict::NoSession | OutsideVerdict::Keep => None,
+                OutsideVerdict::Drop { confirmed } => {
+                    let session = sessions.remove(snap.id)?;
                     let jar = session.jar;
-                    sessions.remove(snap.id);
                     // Plan 07 D1 fallback: a confirmed occupant is outside without a permitted
                     // exit -> remember the session so the move can be undone after the loop.
-                    if session.pending_until.is_none() {
+                    if confirmed {
                         illegal_exits.push((snap.id, session));
                     }
                     Some(jar)
@@ -647,6 +644,8 @@ impl EventHandler<PlayerJoinEvent> for InteriorJoinHandler {
         // `Job::RestoreSession` runs (Plan 07 D6, spec03 §A.9).
         let now = state::current_tick();
         let session_jar = state::with_sessions(|sessions| {
+            // The join is handled: from here on the pending window protects the session.
+            sessions.mark_online(player_id);
             let existing = sessions.get(player_id).cloned()?;
             let jar = existing.jar;
             sessions.insert(
@@ -684,18 +683,48 @@ impl EventHandler<PlayerLeaveEvent> for InteriorLeaveHandler {
         let player_id = state::player_id_from_uuid(event.player.get_id());
         let interior_world = world::world_name();
         let current_world = event.player.get_world().get_name();
-        let mut leaving_jar: Option<JarId> = None;
+        // The session is kept for the rejoin restore (Plan 03 C7, replaces Java `interiors.forget`):
+        // store the latest position when the player really stands inside a jar, then hold it for
+        // the offline player so that no poll (not even the one that sees them re-added to the
+        // default world before their join event) can drop it.
+        let mut left_jars: Vec<Option<JarId>> = Vec::new();
         if current_world == interior_world {
             let pos = event.player.get_position();
-            let yaw = event.player.get_yaw();
-            let pitch = event.player.get_pitch();
-            leaving_jar = state::with_sessions(|sessions| {
-                // Keep the session on disconnect so rejoin restores them to this exact pose (C7).
-                let _ = sessions.update_pose(player_id, [pos.0, pos.1, pos.2], yaw, pitch);
-                sessions.get(player_id).map(|s| s.jar)
-            })
-            .flatten();
+            let pose = ([pos.0, pos.1, pos.2], event.player.get_yaw(), event.player.get_pitch());
+            let at = resolve_jar_at_position(pose.0).map(|r| r.id());
+            let relocating = crate::combine::is_relocating_position(pose.0);
+            state::with_sessions(|sessions| {
+                let prev = sessions.get(player_id).map(|s| s.jar);
+                match at {
+                    Some(jar) => {
+                        sessions.insert(
+                            player_id,
+                            Session {
+                                jar,
+                                pos: pose.0,
+                                yaw: pose.1,
+                                pitch: pose.2,
+                                pending_until: None,
+                            },
+                        );
+                        // The final pose is persisted promptly (offline player, restore data).
+                        sessions.mark_dirty();
+                        left_jars.push(prev);
+                        left_jars.push(Some(jar));
+                    }
+                    // In a cell that is being relocated (combine / detach): keep the session's
+                    // jar, remember where the player really stood so the relocation maps that
+                    // spot into the new cell (Plan 06 C2).
+                    None => {
+                        if relocating && sessions.update_pose(player_id, pose.0, pose.1, pose.2) {
+                            sessions.mark_dirty();
+                        }
+                        left_jars.push(prev);
+                    }
+                }
+            });
         }
+        state::with_sessions(|sessions| sessions.mark_offline(player_id));
         clear_env_throttle(player_id);
         policy::mark_arrived(player_id);
         state::with_listener(|l| {
@@ -704,8 +733,15 @@ impl EventHandler<PlayerLeaveEvent> for InteriorLeaveHandler {
 
         // If this was the last online occupant of the jar, run the D5 final snapshot pass while
         // the interior chunks are still loaded.
-        if let Some(jar_id) = leaving_jar {
-            crate::lore::request_refresh(jar_id);
+        if !left_jars.is_empty() {
+            crate::lore::request_refresh_many(&left_jars);
+        }
+        let mut finalized: Vec<JarId> = Vec::new();
+        for jar_id in left_jars.iter().flatten().copied() {
+            if finalized.contains(&jar_id) {
+                continue;
+            }
+            finalized.push(jar_id);
             let others_inside = occupants(&server, jar_id)
                 .into_iter()
                 .any(|(pid, _)| pid != player_id);
@@ -718,6 +754,11 @@ impl EventHandler<PlayerLeaveEvent> for InteriorLeaveHandler {
 }
 
 /// Delayed-job handler for `Job::RestoreSession` (Plan 03 C7).
+///
+/// Pumpkin puts a player who quit inside the interior world back into the default world at the
+/// same coordinates, so until this job's teleport lands the player stands in the main world. The
+/// session stays protected meanwhile (offline mark, then a pending window that every attempt
+/// re-arms) and the walk-through phase ignores such players.
 pub fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) {
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(player_id)) else {
         return;
@@ -725,9 +766,22 @@ pub fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) {
     let Some(session) = state::with_sessions(|s| s.get(player_id).cloned()).flatten() else {
         return;
     };
-
-    if !world::ready() {
+    let retry = |reason: &str| {
         if attempt < REJOIN_MAX_ATTEMPTS {
+            // Keep the session pending until the retry runs.
+            let now = state::current_tick();
+            state::with_sessions(|s| {
+                s.mark_online(player_id);
+                if let Some(existing) = s.get(player_id).cloned() {
+                    s.insert(
+                        player_id,
+                        Session {
+                            pending_until: Some(now.saturating_add(ENTRY_PENDING_TICKS)),
+                            ..existing
+                        },
+                    );
+                }
+            });
             tick::run_later(
                 REJOIN_RETRY_DELAY_TICKS,
                 Job::RestoreSession {
@@ -737,15 +791,20 @@ pub fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) {
             );
         } else {
             warn!(
-                "Could not restore interior session for {player_id} after {REJOIN_MAX_ATTEMPTS} retries: interior world not ready"
+                "Could not restore interior session for {player_id} after {REJOIN_MAX_ATTEMPTS} retries: {reason}"
             );
         }
+    };
+
+    if !world::ready() {
+        retry("interior world not ready");
         return;
     }
 
     let jar = state::with_repo(|repo| repo.by_id(session.jar).cloned()).flatten();
     let Some(jar) = jar else {
         // Jar was deleted while the player was offline: remove session and notify player (C7).
+        // No teleport: the player stays where the server put them.
         state::with_sessions(|sessions| {
             sessions.remove(player_id);
         });
@@ -758,18 +817,18 @@ pub fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) {
     // Plan 06 F: never restore into a jar that is being combined / detached; its new cell is
     // not composed yet (the relocation at completion rewrites the session). Retry later.
     if crate::hooks::is_reserved(jar.id()) {
-        if attempt < REJOIN_MAX_ATTEMPTS {
-            tick::run_later(
-                REJOIN_RETRY_DELAY_TICKS,
-                Job::RestoreSession {
-                    player: player_id,
-                    attempt: attempt.saturating_add(1),
-                },
-            );
-        } else {
-            warn!("Could not restore interior session for {player_id}: jar {} is still being changed", jar.id());
-        }
+        retry("the jar is still being changed");
         return;
+    }
+
+    let interior_world = world::world_name();
+    // A future Pumpkin may already put the player back into the plugin world: nothing to do,
+    // the session poll confirms the session.
+    if player.get_world().get_name() == interior_world {
+        let pos = player.get_position();
+        if resolve_jar_at_position([pos.0, pos.1, pos.2]).is_some_and(|r| r.id() == jar.id()) {
+            return;
+        }
     }
 
     let active_layout = world::active_layout();
@@ -789,6 +848,7 @@ pub fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) {
 
     let now = state::current_tick();
     state::with_sessions(|sessions| {
+        sessions.mark_online(player_id);
         sessions.insert(
             player_id,
             Session {
@@ -801,15 +861,16 @@ pub fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) {
         );
     });
 
-    let interior_world = world::world_name();
-    let _ = policy::teleport(
+    if !policy::teleport(
         server,
         &player,
         &interior_world,
         target_pos,
         target_yaw,
         target_pitch,
-    );
+    ) {
+        retry("the teleport could not be started");
+    }
 }
 
 /// Returns all online players with a confirmed session inside `jar` (Plan 03 C8, spec02 §3.9.6).

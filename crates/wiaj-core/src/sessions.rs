@@ -6,7 +6,7 @@
 use crate::error::CoreError;
 use crate::ids::{JarId, PlayerId};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Current `sessions.json` schema version.
 pub const SESSIONS_SCHEMA_VERSION: i64 = 1;
@@ -32,7 +32,31 @@ pub struct Session {
 pub struct Sessions {
     by_player: HashMap<PlayerId, Session>,
     by_jar: HashMap<JarId, Vec<PlayerId>>,
+    /// Players whose session was loaded from disk or kept at quit and whose join has not been
+    /// handled yet. Runtime-only. Pumpkin adds a joining player to the world *before* it fires
+    /// `PlayerJoinEvent`, so a poll that runs in between sees the player in the default world
+    /// without a pending window; this set keeps their session safe until the join handler
+    /// ([`Sessions::mark_online`]) re-arms it.
+    offline: HashSet<PlayerId>,
+    /// A session was added, removed or moved to another jar: persist soon.
     dirty: bool,
+    /// Only a stored position / look changed: persisted with the next write and at shutdown, but
+    /// it does not trigger a write (and its fsync) on its own — a walking player would otherwise
+    /// rewrite the file once per second (Workflow R4).
+    pose_dirty: bool,
+}
+
+/// What the session poll does with the session of an online player who stands **outside** the
+/// interior world (see [`Sessions::outside_verdict`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OutsideVerdict {
+    /// The player has no session.
+    NoSession,
+    /// The session must stay: the player is offline-restoring or an entry teleport is in flight.
+    Keep,
+    /// The player really left the jar: drop the session. `confirmed` is true when the session
+    /// was a settled one (no pending window), i.e. the exit was not done by the plugin.
+    Drop { confirmed: bool },
 }
 
 impl Sessions {
@@ -78,7 +102,11 @@ impl Sessions {
                 .map_err(|reason| CoreError::Parse(format!("Invalid session #{idx}: {reason}")))?;
             table.insert(player, session);
         }
+        // Nobody is online while the file is being loaded: every loaded session belongs to a
+        // player whose join has not been handled yet.
+        table.offline = table.by_player.keys().copied().collect();
         table.dirty = false;
+        table.pose_dirty = false;
         Ok(table)
     }
 
@@ -109,15 +137,35 @@ impl Sessions {
         out
     }
 
-    /// Returns `true` once if persisted session state changed since the last call, then clears the flag.
+    /// Returns `true` once if the persisted session set changed (session added, removed or
+    /// moved to another jar) since the last call, then clears the flags. Position-only changes
+    /// do not count (see [`Sessions::take_dirty_forced`]) but are written along with it.
     pub fn take_dirty(&mut self) -> bool {
-        std::mem::replace(&mut self.dirty, false)
+        let dirty = std::mem::replace(&mut self.dirty, false);
+        if dirty {
+            // The write carries the current positions too.
+            self.pose_dirty = false;
+        }
+        dirty
     }
 
-    /// Returns whether there are unsaved changes.
+    /// Like [`Sessions::take_dirty`] but also reports position-only changes: used by the forced
+    /// flush at shutdown.
+    pub fn take_dirty_forced(&mut self) -> bool {
+        let pose = std::mem::replace(&mut self.pose_dirty, false);
+        std::mem::replace(&mut self.dirty, false) || pose
+    }
+
+    /// Returns whether there are unsaved changes that warrant a write on their own.
     #[must_use]
     pub const fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Returns whether a stored position changed since the last write.
+    #[must_use]
+    pub const fn is_pose_dirty(&self) -> bool {
+        self.pose_dirty
     }
 
     /// Marks the session table dirty (e.g. after a failed flush to disk).
@@ -160,12 +208,12 @@ impl Sessions {
 
     /// Inserts or replaces a player's session, keeping the reverse index in sync.
     ///
-    /// Marks `dirty` only when persisted fields (`jar`, `pos`, `yaw`, `pitch`) differ from any
-    /// previously stored session for `player`.
+    /// Marks `dirty` when the session is new or its jar changed, and only `pose_dirty` when just
+    /// the position / look differ from the previously stored session for `player`.
     pub fn insert(&mut self, player: PlayerId, session: Session) {
-        let persisted_changed = match self.by_player.get(&player) {
-            Some(existing) => !same_persisted(existing, &session),
-            None => true,
+        let (jar_changed, pose_changed) = match self.by_player.get(&player) {
+            Some(existing) => (existing.jar != session.jar, !same_persisted(existing, &session)),
+            None => (true, true),
         };
 
         if let Some(old) = self.by_player.insert(player, session.clone()) {
@@ -177,13 +225,15 @@ impl Sessions {
             self.add_to_jar_index(session.jar, player);
         }
 
-        if persisted_changed {
+        if jar_changed {
             self.dirty = true;
+        } else if pose_changed {
+            self.pose_dirty = true;
         }
     }
 
     /// Updates a player's saved position/look in place without altering their jar, if a session
-    /// exists. Marks `dirty` only when the coordinates/orientation actually changed.
+    /// exists. Marks `pose_dirty` only when the coordinates/orientation actually changed.
     pub fn update_pose(&mut self, player: PlayerId, pos: [f64; 3], yaw: f32, pitch: f32) -> bool {
         let Some(existing) = self.by_player.get_mut(&player) else {
             return false;
@@ -192,9 +242,59 @@ impl Sessions {
             existing.pos = pos;
             existing.yaw = yaw;
             existing.pitch = pitch;
-            self.dirty = true;
+            self.pose_dirty = true;
         }
         true
+    }
+
+    /// Marks `player`'s session (if any) as belonging to an offline / not-yet-joined player. The
+    /// session is then never dropped by the outside-world poll. Returns whether a session exists.
+    pub fn mark_offline(&mut self, player: PlayerId) -> bool {
+        if self.by_player.contains_key(&player) {
+            self.offline.insert(player);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears the offline mark of `player` (their join was handled, or they are seen online
+    /// inside a jar). Does not touch the persisted state.
+    pub fn mark_online(&mut self, player: PlayerId) {
+        self.offline.remove(&player);
+    }
+
+    /// Whether `player`'s session is held for an offline / not-yet-joined player.
+    #[must_use]
+    pub fn is_offline(&self, player: PlayerId) -> bool {
+        self.offline.contains(&player)
+    }
+
+    /// Whether `player` has a session that is still being restored or entered: the player is
+    /// offline-marked, or an entry/restore teleport is in flight at tick `now`. Such a player
+    /// standing in the main world is *not* inside a jar yet and must not be treated as being in
+    /// one (nor transferred by a jar portal next to them).
+    #[must_use]
+    pub fn is_restoring(&self, player: PlayerId, now: u64) -> bool {
+        match self.by_player.get(&player) {
+            Some(s) => self.offline.contains(&player) || s.pending_until.is_some_and(|u| u > now),
+            None => false,
+        }
+    }
+
+    /// The poll's decision for an online player who is **not** in the interior world at tick
+    /// `now`: keep the session while the player is restoring, otherwise drop it.
+    #[must_use]
+    pub fn outside_verdict(&self, player: PlayerId, now: u64) -> OutsideVerdict {
+        let Some(session) = self.by_player.get(&player) else {
+            return OutsideVerdict::NoSession;
+        };
+        if self.offline.contains(&player) || session.pending_until.is_some_and(|u| u > now) {
+            return OutsideVerdict::Keep;
+        }
+        OutsideVerdict::Drop {
+            confirmed: session.pending_until.is_none(),
+        }
     }
 
     /// Clears `pending_until` on a player's session without marking disk state dirty.
@@ -207,6 +307,7 @@ impl Sessions {
     /// Removes a player's session, updating the reverse index and marking `dirty` if present.
     pub fn remove(&mut self, player: PlayerId) -> Option<Session> {
         let removed = self.by_player.remove(&player)?;
+        self.offline.remove(&player);
         self.remove_from_jar_index(removed.jar, player);
         self.dirty = true;
         Some(removed)
@@ -219,6 +320,7 @@ impl Sessions {
         };
         let mut removed = Vec::with_capacity(players.len());
         for player in players {
+            self.offline.remove(&player);
             if let Some(session) = self.by_player.remove(&player) {
                 removed.push((player, session));
             }
@@ -397,7 +499,16 @@ mod tests {
         sessions.update_pose(p1, [5.0, 65.0, 5.0], 90.0, -15.5);
         assert!(!sessions.is_dirty());
         sessions.update_pose(p1, [6.0, 65.0, 5.0], 90.0, -15.5);
-        assert!(sessions.take_dirty());
+        // A moved position alone does not ask for a write ...
+        assert!(!sessions.is_dirty());
+        assert!(sessions.is_pose_dirty());
+        assert!(!sessions.take_dirty());
+        assert!(sessions.is_pose_dirty(), "a skipped pose change is kept for the forced flush");
+        // ... but a forced flush (shutdown) writes it.
+        sessions.update_pose(p1, [7.0, 65.0, 5.0], 90.0, -15.5);
+        assert!(sessions.take_dirty_forced());
+        assert!(!sessions.take_dirty_forced());
+        sessions.mark_dirty();
 
         // Remove p2 -> j1 has no occupants left
         assert!(sessions.remove(p2).is_some());
@@ -421,5 +532,119 @@ mod tests {
             Sessions::from_json(r#"{"version":1,"sessions":[{"player":"bad","jar":"bad","pos":[0,0,0],"yaw":0,"pitch":0}]}"#)
                 .is_err()
         );
+    }
+
+    fn settled(jar_num: u128) -> Session {
+        Session {
+            pending_until: None,
+            ..session(jar_num, 16.0, 65.1, 29.5)
+        }
+    }
+
+    /// Regression: a player who quit inside a jar rejoins in the default world. Pumpkin adds them
+    /// to the world before `PlayerJoinEvent` fires, so a poll in between sees a settled session
+    /// with the player outside the interior world. It must be kept (offline mark), not dropped.
+    #[test]
+    fn loaded_sessions_are_offline_and_survive_the_pre_join_poll() {
+        let p = PlayerId::from_u128(7);
+        let mut sessions = Sessions::new();
+        sessions.insert(p, settled(1));
+        let json = sessions.to_json();
+
+        let loaded = Sessions::from_json(&json).unwrap();
+        assert!(loaded.is_offline(p));
+        assert_eq!(loaded.outside_verdict(p, 1_000), OutsideVerdict::Keep);
+        assert!(loaded.is_restoring(p, 1_000));
+    }
+
+    #[test]
+    fn quit_inside_keeps_the_session_through_the_rejoin_race() {
+        let p = PlayerId::from_u128(8);
+        let mut sessions = Sessions::new();
+        sessions.insert(p, settled(1));
+        // Online and settled, standing outside the interior world: a real (illegal) exit.
+        assert_eq!(
+            sessions.outside_verdict(p, 50),
+            OutsideVerdict::Drop { confirmed: true }
+        );
+
+        // Quit handler: keep the session, hold it for the offline player.
+        assert!(sessions.mark_offline(p));
+        sessions.update_pose(p, [16.0, 65.1, 30.0], 10.0, 5.0);
+        // The poll ticks many times while the player is away and right after they are re-added
+        // to the world (join event not handled yet): the session survives.
+        for tick in [60, 65, 1_000, 100_000] {
+            assert_eq!(sessions.outside_verdict(p, tick), OutsideVerdict::Keep);
+        }
+        assert!(sessions.get(p).is_some());
+
+        // Join handler: online again with a pending restore window.
+        sessions.mark_online(p);
+        sessions.insert(
+            p,
+            Session {
+                pending_until: Some(200),
+                ..settled(1)
+            },
+        );
+        assert_eq!(sessions.outside_verdict(p, 150), OutsideVerdict::Keep);
+        assert!(sessions.is_restoring(p, 150));
+        // The window expires without a landed restore: now the session may be dropped, and the
+        // exit was not a confirmed illegal one.
+        assert_eq!(
+            sessions.outside_verdict(p, 200),
+            OutsideVerdict::Drop { confirmed: false }
+        );
+        assert!(!sessions.is_restoring(p, 200));
+    }
+
+    #[test]
+    fn insert_keeps_the_offline_mark_and_remove_clears_it() {
+        let p = PlayerId::from_u128(9);
+        let q = PlayerId::from_u128(10);
+        let mut sessions = Sessions::new();
+        assert!(!sessions.mark_offline(p), "no session, nothing to hold");
+        sessions.insert(p, settled(1));
+        sessions.insert(q, settled(1));
+        assert!(sessions.mark_offline(p));
+        // A relocation rewrites the session of an offline player: still held.
+        sessions.insert(p, session(2, 400.0, 65.0, 10.0));
+        assert!(sessions.is_offline(p));
+        assert!(!sessions.is_offline(q));
+        assert_eq!(sessions.outside_verdict(q, 500), OutsideVerdict::Drop { confirmed: true });
+
+        sessions.remove(p);
+        assert!(!sessions.is_offline(p));
+        assert_eq!(sessions.outside_verdict(p, 0), OutsideVerdict::NoSession);
+
+        assert!(sessions.mark_offline(q));
+        sessions.remove_jar(JarId::from_u128(1));
+        assert!(!sessions.is_offline(q));
+    }
+
+    /// Regression (Workflow R4): a player walking around inside a jar changes the stored position
+    /// every poll; that must not make the table ask for a write (fsync) each second.
+    #[test]
+    fn walking_inside_does_not_dirty_the_file_but_a_jar_change_does() {
+        let p = PlayerId::from_u128(11);
+        let mut sessions = Sessions::new();
+        sessions.insert(p, settled(1));
+        assert!(sessions.take_dirty());
+        for step in 0..20 {
+            sessions.insert(
+                p,
+                Session {
+                    pos: [16.0 + f64::from(step), 65.1, 29.5],
+                    ..settled(1)
+                },
+            );
+            assert!(!sessions.take_dirty(), "pose-only change at step {step}");
+        }
+        sessions.insert(p, settled(2));
+        assert!(sessions.take_dirty());
+        // Quit handler stores the final pose and asks for a write explicitly.
+        sessions.update_pose(p, [20.0, 65.1, 20.0], 1.0, 2.0);
+        sessions.mark_dirty();
+        assert!(sessions.take_dirty());
     }
 }

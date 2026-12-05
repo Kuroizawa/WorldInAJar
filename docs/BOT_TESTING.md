@@ -177,7 +177,7 @@ get a jar id (`cmd jar admin info` then `capture_chat jar_id "Id: "`).
 | Scenario | Covers |
 |---|---|
 | `jar_lifecycle` | create, place, right-click enter, `/jar admin info`, `/jar exit`, break, item drop + pickup with lore, inventory clicks, Q-drop and pickup |
-| `jar_portal` | non-portal face ignored, walk-through enter and exit, right-click enter and inner-wall exit, teleport guard (`/tp` inside the interior world, `execute in … tp` out of it), death inside a jar → respawn inside, relog inside a jar, portal side remove / pick up / install on another face |
+| `jar_portal` | per-phase tick timings (`jar selftest phases`), non-portal face ignored, walk-through enter and exit, right-click enter and inner-wall exit, teleport guard (`/tp` inside the interior world, `execute in … tp` out of it), death inside a jar → respawn inside, relog inside a jar, portal side remove / pick up / install on another face |
 | `jar_combine` | two jars, sneak-attach on a face, enter the 2x1x1 jar, break → one combined item, re-place, sneak-break the part without the portal → detached jar item |
 | `preview_exterior` | the exterior miniature (plan 09): blank jar = portal face only; build inside (gold, emerald, glass, barrier, a 3x3x3 stone cube with an enclosed centre) → exit → exactly the visible blocks as scaled block displays with decoded block state, scale and translation; one spawn per display; static jar = no packets; portal face flips with metadata only; walk away → removed, back → shown once; break one block → 28; pick up → removed; re-place; relog → shown again without duplicates |
 
@@ -290,7 +290,7 @@ not written yet. Otherwise the missing bot/harness feature is named.
 | 07 §7.1 death inside → respawn inside | **Automated** |
 | 07 §7.2–7.3 bed sets the jar respawn point | Automatable now (`cmd give` a bed, place it inside, `use_on`, `/kill`) |
 | 07 §7.4 `isolation.respawns: false` | Needs config overrides |
-| 07 §8.1 relog inside a jar | **Automated** — currently FAILS (see below) |
+| 07 §8.1 relog inside a jar | **Automated** (`jar_portal`, including a double relog inside the restore window) |
 | 07 §8.2 relog after the jar was picked up | Needs multi-bot |
 | 07 §9 strayed in the interior world | Needs config overrides (or a working `execute in` into the plugin world) |
 | 07 §10 mob spawning | Not practical (minutes of night time); automatable but slow |
@@ -299,25 +299,33 @@ not written yet. Otherwise the missing bot/harness feature is named.
 | 07 §13 kill -9 during a combination | Needs harness feature: server kill/restart |
 | 07 §14 selftest | Automatable now |
 
-## Plugin problems found with the bot (2026-12-05)
+## Plugin problems found with the bot (2026-12-05) and their status
 
 Reproduced with a clean build of commit `e963f16` and with the working tree of that day (which had
-uncommitted changes of another task); both behave the same in all three scenarios.
+uncommitted changes of another task); both behaved the same in all three scenarios.
 
-1. **Relog inside a jar loses the session (07 §8.1 / 03 §3).** Right after the player leaves from
-   inside a jar, `sessions.json` is rewritten empty (`Serialized sessions.json (37 bytes)` within a
-   second of `WiajBot left the game`). On rejoin the player stands at the interior coordinates
-   (`16.00 65.10 29.50`) but in the main overworld (clicks there hit the overworld jar), and
-   `/jar admin info`, `/jar exit` and `/jar admin exit` all answer `You are not inside a jar.`
-   No restore happens.
-2. Exit messages differ from `docs/TESTING.md` Plan 03 §2: the docs expect `Exited the jar.` and
-   `Force-exited the jar world.`; the plugin sends no message on a successful `/jar exit`, and its
-   catalogue has `You were forced out of the jar.` for the admin exit (docs or code to be aligned).
-3. `docs/TESTING.md` 06 §3.6 says `/jar create` always gives a bound item with an id; the item's
-   custom data has no `jar_id` until the jar is placed.
-4. In each of the three `jar_portal` runs checked (one player, one jar) the tick budget warning appeared once, around
-   the walk-through/teleport steps, e.g.
-   `WARN Tick loop EMA (2.06 ms) exceeds budget (2.00 ms); total overrun ticks = 22`
-   (also 2.69 ms / 24 ticks and 2.00 ms / 19 ticks in other runs).
+1. **Relog inside a jar lost the session (07 §8.1 / 03 §3) — fixed.** Pumpkin adds a joining
+   player to the world (in the default world, at the saved coordinates) *before* it fires
+   `PlayerJoinEvent`. The 5-tick session poll (`sync_sessions_tick`) ran in that gap, saw an
+   online player outside the interior world whose session had no pending window yet, and removed
+   it (`sessions.json` rewritten empty, `You are not inside a jar.`, no restore). Sessions of
+   offline / not-yet-joined players are now held by an `offline` mark in `Sessions` (set at quit
+   and for everything loaded from disk, cleared by the join handler), see
+   `Sessions::outside_verdict`. `jar_portal` now also relogs twice in a row (second quit inside
+   the pending restore window) and checks the restore teleport (a world change after the join),
+   the occupant list, `/jar exit` and the absence of the guard's corrective teleports.
+2. **Exit messages (docs only) — fixed in `docs/TESTING.md`.** A successful `/jar exit` sends no
+   message (spec02 §4.2), the admin exit says `You were forced out of the jar.` (spec02 §4.3), the
+   clogged text is `The jar door is clogged. You cannot leave.`; the plugin was right.
+3. **`/jar create` jars have no id until placed (docs only) — fixed in `docs/TESTING.md`** (spec01
+   `idKey`: absent on a blank, never-placed jar).
+4. **Tick budget warning with one player and one jar — fixed.** Per-phase timing is now measured:
+   `console jar selftest phases` (any time; the scenario calls it) prints
+   `SELFTEST INFO phase_times: ticks=<n> total=<avg µs> <phase>=<avg µs> …`, the maxima as
+   `phase_max_us:` and the final snapshot passes as `final_pass:`. In `jar_portal` the
+   walk-in/walk-out window averaged 1.4–1.6 ms per tick before (scanner 1.0–1.1 ms, max 5–12 ms;
+   `Tick loop EMA (2.1 ms) exceeds budget`), and 0.35 ms after (scanner 0.15 ms, max 0.6 ms); the
+   synchronous final snapshot pass of the last occupant (8–15 ms) is a designed exception and is
+   excluded from the overrun accounting. The scenario asserts `expect_no_log "exceeds budget"`.
 5. Pumpkin (not the plugin) prints `Teleported WiajBot to …` for a `/tp` that the plugin's guard
    cancelled.

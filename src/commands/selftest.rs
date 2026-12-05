@@ -27,3 +27,23 @@ impl CommandHandler for SelftestHandler {
         Ok(1)
     }
 }
+
+/// `/jar selftest phases`: prints and resets the per-phase tick timing window
+/// (`SELFTEST INFO phase_times: ...`), without running the checks.
+pub struct PhasesHandler;
+
+impl CommandHandler for PhasesHandler {
+    fn handle(
+        &self,
+        sender: CommandSender,
+        server: Server,
+        _args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+            text::send_sender(&sender, msg::NO_PERMISSION);
+            return Ok(1);
+        }
+        crate::tick::log_phase_times();
+        Ok(1)
+    }
+}

@@ -906,6 +906,7 @@ fn check_recipes_registered() -> Result<(), String> {
 fn check_budget_stats() -> Result<(), String> {
     let (ema_ms, overruns) = tick::budget_stats();
     info!("SELFTEST INFO budget_stats: ema={ema_ms:.3}ms overruns={overruns}");
+    tick::log_phase_times();
     Ok(())
 }
 

@@ -131,13 +131,32 @@ pub fn run_phase(server: &Server, players: &[PlayerSnapshot], now: u64) -> Phase
     })
     .unwrap_or_default();
 
+    // A player whose session is still being restored (rejoined in the main world at the interior
+    // coordinates, or an entry teleport is in flight) is not inside a jar and must not be moved
+    // by a jar portal that happens to stand at those coordinates.
+    let restoring: Vec<PlayerId> = if has_portals {
+        state::with_sessions(|s| {
+            if s.is_empty() {
+                return Vec::new();
+            }
+            players
+                .iter()
+                .filter(|p| p.world_name != interior_world && s.is_restoring(p.id, now))
+                .map(|p| p.id)
+                .collect()
+        })
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     for (snap, (prev, on_cooldown)) in players.iter().zip(tracked) {
         if on_cooldown || !snap.pos.iter().all(|c| c.is_finite()) {
             continue;
         }
         if snap.world_name == interior_world {
             interior_candidate(server, snap, prev, now, &mut stats);
-        } else if has_portals {
+        } else if has_portals && !restoring.contains(&snap.id) {
             exterior_candidate(server, snap, prev, now, &mut stats);
         }
     }

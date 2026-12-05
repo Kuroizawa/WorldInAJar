@@ -173,13 +173,13 @@ Test with an **op (level >= 2)** player:
 
 1. While inside the jar, run `/jar admin exit`:
    - Expected: returns you to the jar's outside location (or default world spawn if unplaced) with
-     `Force-exited the jar world.`.
+     green `You were forced out of the jar.` (spec02 §4.3 step 8).
    - Running `/jar admin exit` again while outside prints red `You are not inside a jar.`.
 2. Re-enter the jar with `/jar admin enter <jar id or name>`, then test `/jar exit`:
    - If the jar is placed with an unobstructed glass door and non-blocking front block, `/jar exit`
-     teleports you outside the door with green `Exited the jar.`.
+     teleports you outside the door **without any message** (spec02 §4.2: `EXITED` sends none).
    - If the jar is unplaced or the outside door/front block is obstructed, `/jar exit` replies red
-     `The jar entrance is clogged or missing.` and leaves you inside.
+     `The jar door is clogged. You cannot leave.` and leaves you inside.
 
 ### 3. Session Persistence Across Disconnect and Server Restart
 
@@ -192,6 +192,23 @@ Test with an **op (level >= 2)** player:
    and rejoin:
    - Expected: `sessions.json` persisted your session across the restart, and you are restored back
      inside the jar at the same coordinates.
+4. Pumpkin puts a player who quit inside a plugin world back into the **default** world, at the
+   same coordinates, *before* the plugin's join handler runs; the plugin keeps the session for an
+   offline (or just re-added) player and teleports them back about 0.5 s after the join. Check:
+   - While you are **offline** (after step 2's disconnect, before rejoining), open
+     `run/plugins/data/WorldInAJar/sessions.json` (it is rewritten about a second after the quit):
+     expected one entry with your player UUID, the jar id and your last position — never an empty
+     `"sessions": []`.
+   - Disconnect and rejoin **twice in a row** within a second (the second quit happens before the
+     restore teleport of the first join): expected you end up inside the jar again.
+   - Stop the server while you are still inside, start it, **wait a minute before joining**, then
+     join: expected restored inside the jar (the session survives a restart with the player offline;
+     `/jar admin info` lists you).
+   - Rejoin when the jar record was deleted in `jars.json` meanwhile (stop the server, edit the
+     file, start, join): expected red `The jar you were in no longer exists.`, no teleport, and
+     `/jar admin info` says `You are not inside a jar.`
+   - While the restore is pending you stand in the main world at the interior coordinates. If a
+     placed jar's portal happens to be at those coordinates you must **not** be sent through it.
 
 ### 4. Multi-Occupant Tracking
 
@@ -470,7 +487,9 @@ Perform each and check the exact message, and that nothing changes (item not con
 3. **Different scale**: set `jar.scale` to a different value in `config.toml`, `/jar reload`, create
    a new jar with the other scale, and attach it to an old-scale jar →
    `Jars created with different interior scales cannot be attached.` (a *blank, id-less* item
-   adopts the target's scale instead; `/jar create` always gives a bound item with an id.)
+   adopts the target's scale instead; a jar from `/jar create` or the recipe is such a blank item:
+   its custom data has **no `jar_id` until it is placed**, spec01 `idKey`; only a jar that was
+   placed once, picked up again or `/give`-copied has an id, so use one of those for this step.)
 4. **Size limit**: set `jar.max-combined-size: 2`, `/jar reload`, attach a third cell to a
    2-cell jar → `The held jar does not fit on that side or exceeds the size limit.`
 5. **No space**: put a block where the new part would stand (or stand next to a wall) →
@@ -664,8 +683,14 @@ Each step needs `isolation.teleports: true`.
    command or plugin that switches to the interior world; `/jar admin info` shows the cell).
    - Expected: you do **not** end up in the interior; you are brought to the jar
      (`That destination is inside a jar. You were brought to the jar itself.`).
-2. Inside a jar, `/tp` or `/spawn` out of the interior world.
-   - Expected: cancelled, `You cannot teleport out of a jar.`
+2. Inside a jar, leave the interior world (`/spawn`, or `/execute in minecraft:overworld run tp @s
+   <x> <y> <z>`).
+   - Expected: cancelled, `You cannot teleport out of a jar.` (A.13 step 6: only when the
+     destination is in another world.)
+   - A plain `/tp @s <x> <y> <z>` stays in the interior world, so it is a "both inside" move
+     (A.13 step 5): to a point outside every cell it is cancelled with `You cannot teleport from
+     one jar into another.` (jar → free space of the interior world counts as another jar); inside
+     the same jar it is allowed.
 3. Inside jar A, teleport (command / plugin) to inside jar B.
    - Expected: cancelled, `You cannot teleport from one jar into another.`
 4. Inside a jar, throw an **ender pearl** inside the same jar.
@@ -721,6 +746,16 @@ Each step needs `isolation.teleports: true`.
 1. With no player near a portal and nobody inside a jar, the plugin's tick time must not grow
    (`Tick loop EMA` warnings must stay absent). `/jar selftest` prints
    `SELFTEST INFO walkthrough_idle: ... 0 host calls`.
+2. Per-phase tick timing: `/jar selftest phases` prints (and resets) the window since the last
+   call as `SELFTEST INFO phase_times: ticks=<n> total=<avg µs> <phase>=<avg µs> ...`, the maxima
+   as `phase_max_us:` and `final_pass: count=… total_us=… max_us=…`. Idle (one jar placed, nobody
+   inside) the whole tick averages well under 0.1 ms. With a player inside a jar the `scanner` phase
+   stays at a fraction of the 2 ms budget (it takes at most a quarter of it, in small resumable
+   units) and `Tick loop EMA … exceeds budget` never appears. The synchronous final snapshot pass
+   when the last occupant leaves (a few ms, up to 25 ms) shows up in `walkthrough`/`jobs`/
+   `sync_sessions` maxima and in `final_pass:` — it is a designed exception (the interior chunks
+   are released one tick after the player left, so it cannot be spread over ticks) and is not
+   counted as an overrun.
 
 ### 13. Kill the server during a combination (crash recovery)
 

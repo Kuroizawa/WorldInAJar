@@ -343,7 +343,7 @@ pub fn flush_dirty(force: bool) {
         return;
     }
 
-    let due: Vec<(i32, u64, Snapshot)> = state::with_snapshots(|cache| {
+    let mut due: Vec<(bool, i32, u64, Snapshot)> = state::with_snapshots(|cache| {
         cache
             .entries
             .iter()
@@ -353,10 +353,18 @@ pub fn flush_dirty(force: bool) {
                         || e.force_save
                         || now.saturating_sub(e.last_saved_tick) >= SNAPSHOT_SAVE_DEBOUNCE_TICKS)
             })
-            .map(|(&cell, e)| (cell, e.snapshot.version(), e.snapshot.clone()))
+            .map(|(&cell, e)| (e.force_save, cell, e.snapshot.version(), e.snapshot.clone()))
             .collect()
     })
     .unwrap_or_default();
+    // Writes cost milliseconds (fsync): outside a forced flush at most one snapshot is written
+    // per call (per tick), immediate saves first; the others follow on the next ticks (R4).
+    due.sort_by_key(|&(immediate, cell, _, _)| (!immediate, cell));
+    if !force {
+        due.truncate(1);
+    }
+    let due: Vec<(i32, u64, Snapshot)> =
+        due.into_iter().map(|(_, cell, version, snap)| (cell, version, snap)).collect();
 
     for (cell, version, snap) in due {
         if save_snapshot_to_disk(cell, &snap) {
