@@ -109,6 +109,11 @@ reviewer can diff behavior against the spec.
   (on disk) or under the repository's git-ignored `target/` directory, and delete what you no
   longer need when you finish.
 
+- **R16 The server binary has no `--version`/`--help`.** `./pumpkin <any flag>` STARTS the
+  server in the current directory. Never run the binary inside `run/` or `playtest/` to inspect
+  it; read the version from an existing log, and start servers only through the scripts or in
+  your own copy.
+
 ## 5. Testing
 There is no human at a Minecraft client during your task, but there **is** a headless bot client:
 - `scripts/bot-test.sh [scenario…]` builds the plugin from the working tree, starts a throwaway
