@@ -36,7 +36,10 @@ start_server() {
   # A transient user unit when systemd is there: a process that is only detached with setsid stays
   # in the cgroup of the shell that started it and is terminated with it (seen: exactly 30 minutes
   # after a start from an agent's shell).
-  local run='while true; do cat console; done | ./wiaj-playtest > server.log 2>&1'
+  # Plugin debug lines (click decisions, spectator starts, guard verdicts) are kept: a report from
+  # a real client can then be traced in server.log.
+  local log="${PLAYTEST_RUST_LOG:-info,pumpkin_wasm_host_common=debug}"
+  local run="while true; do cat console; done | RUST_LOG='$log' ./wiaj-playtest > server.log 2>&1"
   if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     # The console feeder loop outlives a stopped server: end the old unit first.
     systemctl --user stop wiaj-playtest.service >/dev/null 2>&1 || true

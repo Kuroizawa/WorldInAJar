@@ -10,6 +10,11 @@
   invisible until the slot was touched or the player relogged. Both hands are now sent again after
   every refused placement. Scenario `place_refused`.
 
+- **`/jar exit` inside a carried jar** now watches the outside through the carrier (the same
+  follow mode as a right-click on the exit wall) instead of only answering that the door is
+  clogged. Without an online carrier the clogged answer stays. `/jar admin exit` is unchanged: it
+  is the forced way out. Scenario `spectate_follow` round 3.
+
 ### Verified
 
 - The real `DistantHorizonsSupportPumpkin` plugin (fork build with the plugin API pinned to the

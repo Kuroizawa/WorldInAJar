@@ -81,10 +81,12 @@ cmd jar admin info
 expect_chat "State: carried as an item"
 console tellraw @a "SYNC_B_RETURNED2B"
 
-# --- round 3: /jar exit while following
+# --- round 3: /jar exit inside a carried jar starts following too (no door to leave through);
+#     /jar exit while following returns
 wait 10t
 mark
-use_on $inside:0,1,1.5 north
+cmd jar exit
+expect_chat "You are now inside the player carrying this jar. Sneak to return."
 expect_gamemode spectator
 expect_world_change
 wait 10t

@@ -34,6 +34,23 @@ impl CommandHandler for ExitHandler {
             spectator::restore_player(&server, pid);
             return Ok(1);
         }
+        // A carried jar has no door to leave through: an exit attempt watches the outside through
+        // the carrier instead, exactly as a right-click on the exit wall does (spec03 §A.7 step
+        // 8.3). Java's command only answered "clogged" here; the owner asked for every exit
+        // attempt from a carried jar to behave the same way. Without an online carrier the
+        // clogged answer stays.
+        if let Some(inside) = interior::sync_player_now(&server, &player)
+            && !inside.placed()
+        {
+            match crate::hooks::spectator::try_start(&server, &player, &inside) {
+                spectator::SpectatorStart::Started => return Ok(1),
+                spectator::SpectatorStart::Unavailable => {
+                    text::send_player(&player, msg::SPECTATOR_NOT_AVAILABLE);
+                    return Ok(1);
+                }
+                spectator::SpectatorStart::NoCarrier => {}
+            }
+        }
         match interior::exit(&server, &player) {
             ExitResult::NotInside => text::send_player(&player, msg::NOT_INSIDE_JAR),
             ExitResult::Clogged => text::send_player(&player, msg::DOOR_CLOGGED),
