@@ -28,6 +28,13 @@ Do not guess API names. If a function is not written in this skill or in its ref
 > when a player pressed TAB; this is fixed on master (`baf84cb`) and verified with a real client on the nightly binary, so
 > they are allowed again. Keep them cheap: they run on the server tick.
 
+> **Events fire BEFORE the host applies the change, and our tick can run in that gap** [RUN, bot]. `BlockBreakEvent` is
+> fired on the network task and the block becomes air only after the handler returns; `PlayerDropItemEvent` fires before
+> the hand is emptied and before the item entity exists. The plugin's tick task runs on another task and may start
+> between the event and the change. Never conclude "the action was cancelled" from one look at the world on the next
+> tick: re-check for a few ticks (see `wiaj_core::interaction::break_follow_up`, `item_track::drop_progress`), and do not
+> read the world inside the event handler expecting the new state.
+
 ## 1. Mental model (read this even if you read nothing else)
 
 1. **A plugin is a WASM component.** It is built for `wasm32-wasip2` (not wasip3). It is a `cdylib` that calls `pumpkin_plugin_api::register_plugin!(T)`, and it is dropped into `run/plugins/`. There is exactly one instance per plugin and one wasmtime Store.
