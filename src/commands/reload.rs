@@ -4,12 +4,15 @@ use pumpkin_plugin_api::Server;
 use pumpkin_plugin_api::command::{CommandError, CommandSender, ConsumedArgs};
 use pumpkin_plugin_api::commands::CommandHandler;
 
+use crate::interior;
 use crate::permissions::{self, perm};
 use crate::storage;
 use crate::text::{self, msg};
 
-/// Extension hook called at the end of `/jar reload` (later plans restart previews, etc.).
-pub fn reload_hooks(_server: &Server) {}
+/// Extension hook called at the end of `/jar reload` (Plan 03 D3; later plans restart previews).
+pub fn reload_hooks(server: &Server) {
+    interior::apply_reload(server);
+}
 
 pub struct ReloadHandler;
 

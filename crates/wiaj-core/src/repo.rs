@@ -77,13 +77,47 @@ impl FootprintEntry {
     }
 }
 
-/// Pure in-memory store of all [`JarRecord`]s with O(1) footprint lookup and JSON codec.
+/// Persisted interior cell layout parameters stored alongside `jars.json`.
+///
+/// Prevents silent cell relocation when `interior.allocation-stride`, `interior.cell-gap`,
+/// or `interior.base-y` are edited after jars already exist.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LayoutConfig {
+    /// `interior.allocation-stride`.
+    pub stride: i32,
+    /// `interior.cell-gap`.
+    pub gap: i32,
+    /// `interior.base-y`.
+    pub base_y: i32,
+}
+
+impl LayoutConfig {
+    /// Constructs a [`LayoutConfig`] from a [`Config`](crate::config::Config).
+    #[must_use]
+    pub const fn from_config(config: &crate::config::Config) -> Self {
+        Self {
+            stride: config.interior.allocation_stride,
+            gap: config.interior.cell_gap,
+            base_y: config.interior.base_y,
+        }
+    }
+
+    /// Returns the horizontal pitch `stride + gap`.
+    #[must_use]
+    pub const fn pitch(self) -> i32 {
+        self.stride.saturating_add(self.gap)
+    }
+}
+
+/// Pure in-memory store of all [`JarRecord`]s with O(1) footprint & cell lookup and JSON codec.
 ///
 /// Java: `JarRepository`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JarRepository {
     records: BTreeMap<JarId, JarRecord>,
     portal_ids: BTreeSet<JarId>,
+    cell_index: HashMap<i32, JarId>,
+    layout: Option<LayoutConfig>,
     next_cell: i32,
     dirty: bool,
     poisoned: bool,
@@ -108,6 +142,8 @@ impl JarRepository {
         Self {
             records: BTreeMap::new(),
             portal_ids: BTreeSet::new(),
+            cell_index: HashMap::new(),
+            layout: None,
             next_cell: 0,
             dirty: false,
             poisoned: false,
@@ -155,7 +191,28 @@ impl JarRepository {
                 })?,
         };
 
+        let stored_layout = match obj.get("layout") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let layout_obj = v.as_object().ok_or_else(|| {
+                    CoreError::Parse("jars.json 'layout' must be a JSON object".to_owned())
+                })?;
+                let stride = parse_required_i32(layout_obj, "stride")
+                    .map_err(|e| CoreError::Parse(format!("jars.json 'layout': {e}")))?;
+                let gap = parse_required_i32(layout_obj, "gap")
+                    .map_err(|e| CoreError::Parse(format!("jars.json 'layout': {e}")))?;
+                let base_y = parse_required_i32(layout_obj, "base_y")
+                    .map_err(|e| CoreError::Parse(format!("jars.json 'layout': {e}")))?;
+                Some(LayoutConfig {
+                    stride,
+                    gap,
+                    base_y,
+                })
+            }
+        };
+
         let mut repo = Self::empty();
+        repo.layout = stored_layout;
         let mut skipped = Vec::new();
         let mut max_next_cell = stored_next_cell;
 
@@ -215,6 +272,13 @@ impl JarRepository {
         let mut root = Map::new();
         root.insert("version".to_owned(), Value::from(REPO_SCHEMA_VERSION));
         root.insert("next_cell".to_owned(), Value::from(self.next_cell));
+        if let Some(layout) = self.layout {
+            let mut layout_obj = Map::new();
+            layout_obj.insert("stride".to_owned(), Value::from(layout.stride));
+            layout_obj.insert("gap".to_owned(), Value::from(layout.gap));
+            layout_obj.insert("base_y".to_owned(), Value::from(layout.base_y));
+            root.insert("layout".to_owned(), Value::Object(layout_obj));
+        }
         let jars: Vec<Value> = self.records.values().map(record_to_json).collect();
         root.insert("jars".to_owned(), Value::Array(jars));
         if !self.quarantined.is_empty() {
@@ -227,6 +291,20 @@ impl JarRepository {
             .unwrap_or_else(|_| "{}".to_owned());
         out.push('\n');
         out
+    }
+
+    /// Returns the persisted interior layout parameters, if recorded.
+    #[must_use]
+    pub const fn layout(&self) -> Option<LayoutConfig> {
+        self.layout
+    }
+
+    /// Records the active interior layout parameters and marks the repository dirty if changed.
+    pub fn set_layout(&mut self, layout: LayoutConfig) {
+        if self.layout != Some(layout) {
+            self.layout = Some(layout);
+            self.dirty = true;
+        }
     }
 
     /// Returns `true` once if any mutation occurred since the last call, then clears the flag.
@@ -435,6 +513,9 @@ impl JarRepository {
     pub fn remove(&mut self, id: JarId) -> Option<JarRecord> {
         let removed = self.records.remove(&id)?;
         self.portal_ids.remove(&id);
+        if self.cell_index.get(&removed.cell()) == Some(&id) {
+            self.cell_index.remove(&removed.cell());
+        }
         self.remove_footprint(&removed);
         self.dirty = true;
         Some(removed)
@@ -445,6 +526,13 @@ impl JarRepository {
     /// Java: `JarRepository.byId`.
     #[must_use]
     pub fn by_id(&self, id: JarId) -> Option<&JarRecord> {
+        self.records.get(&id)
+    }
+
+    /// O(1) lookup of the jar record currently allocated to layout cell `cell`.
+    #[must_use]
+    pub fn by_cell(&self, cell: i32) -> Option<&JarRecord> {
+        let &id = self.cell_index.get(&cell)?;
         self.records.get(&id)
     }
 
@@ -624,6 +712,9 @@ impl JarRepository {
     fn store_internal(&mut self, record: JarRecord) {
         let id = record.id();
         if let Some(old) = self.records.get(&id).cloned() {
+            if self.cell_index.get(&old.cell()) == Some(&id) {
+                self.cell_index.remove(&old.cell());
+            }
             self.remove_footprint(&old);
         }
         if record.has_portal() {
@@ -631,6 +722,7 @@ impl JarRepository {
         } else {
             self.portal_ids.remove(&id);
         }
+        self.cell_index.insert(record.cell(), id);
         self.add_footprint(&record);
         self.records.insert(id, record);
     }
@@ -1555,6 +1647,109 @@ mod tests {
                     }
                 }
             }
+
+            // Also verify cell_index matches brute-force over all records.
+            for c in 0..repo.next_cell() {
+                let expected = repo.all().find(|r| r.cell() == c).map(JarRecord::id);
+                assert_eq!(
+                    repo.by_cell(c).map(JarRecord::id),
+                    expected,
+                    "cell_index mismatch for cell {c}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn cell_index_stays_consistent_across_mutators_and_json_roundtrip() {
+        let mut repo = JarRepository::empty();
+        let j1 = JarId::from_u128(1);
+        let j2 = JarId::from_u128(2);
+
+        let r1 = repo
+            .create(j1, None, "world", 0, 64, 0, Face::North, 32, &JarAssembly::single())
+            .unwrap();
+        assert_eq!(r1.cell(), 0);
+        assert_eq!(repo.by_cell(0).map(JarRecord::id), Some(j1));
+        assert_eq!(repo.by_cell(1), None);
+
+        let r2 = repo
+            .create_carried(
+                j2,
+                None,
+                "world",
+                0,
+                64,
+                0,
+                None,
+                0,
+                0,
+                0,
+                32,
+                &JarAssembly::single(),
+            )
+            .unwrap();
+        assert_eq!(r2.cell(), 1);
+        assert_eq!(repo.by_cell(1).map(JarRecord::id), Some(j2));
+
+        // Replace j1 in a new cell (cell 2): cell 0 must be cleared, cell 2 mapped to j1.
+        let r1_new = repo
+            .replace_in_new_cell(
+                &r1,
+                "world",
+                5,
+                64,
+                5,
+                Some(Face::South),
+                0,
+                0,
+                0,
+                &JarAssembly::single(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(r1_new.cell(), 2);
+        assert_eq!(repo.by_cell(0), None);
+        assert_eq!(repo.by_cell(2).map(JarRecord::id), Some(j1));
+
+        // JSON round-trip preserves cell_index.
+        let decoded = JarRepository::from_json(&repo.to_json()).unwrap().repo;
+        assert_eq!(decoded.by_cell(0), None);
+        assert_eq!(decoded.by_cell(1).map(JarRecord::id), Some(j2));
+        assert_eq!(decoded.by_cell(2).map(JarRecord::id), Some(j1));
+
+        // Remove clears cell_index.
+        repo.remove(j2);
+        assert_eq!(repo.by_cell(1), None);
+    }
+
+    #[test]
+    fn layout_persists_in_json_and_defaults_to_none_when_absent() {
+        let mut repo = JarRepository::empty();
+        assert_eq!(repo.layout(), None);
+        let without_layout = repo.to_json();
+        assert!(!without_layout.contains("\"layout\""));
+        let decoded_absent = JarRepository::from_json(&without_layout).unwrap().repo;
+        assert_eq!(decoded_absent.layout(), None);
+
+        let layout = LayoutConfig {
+            stride: 320,
+            gap: 24,
+            base_y: 64,
+        };
+        repo.set_layout(layout);
+        assert!(repo.take_dirty());
+        // Setting identical layout is a no-op.
+        repo.set_layout(layout);
+        assert!(!repo.is_dirty());
+
+        let json = repo.to_json();
+        assert!(json.contains("\"layout\""));
+        let decoded = JarRepository::from_json(&json).unwrap().repo;
+        assert_eq!(decoded.layout(), Some(layout));
+
+        // Invalid layout fails parse.
+        let bad = r#"{"version":1,"next_cell":0,"layout":{"stride":"nope","gap":24,"base_y":64},"jars":[]}"#;
+        assert!(JarRepository::from_json(bad).is_err());
     }
 }

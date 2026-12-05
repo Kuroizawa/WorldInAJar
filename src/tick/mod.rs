@@ -9,7 +9,8 @@ use pumpkin_plugin_api::{Context, Server};
 use tracing::warn;
 use wiaj_core::ids::PlayerId;
 
-use crate::{recipes, selftest, state, storage};
+use crate::state::PlayerSnapshot;
+use crate::{interior, recipes, selftest, state, storage};
 
 /// Hard cap on delayed jobs executed in a single server tick (Plan C4).
 const MAX_JOBS_PER_TICK: usize = 256;
@@ -23,6 +24,8 @@ const EMA_ALPHA: f64 = 0.05;
 pub enum Job {
     /// Convert recipe marker items in a player's inventory into real jar / portal-side items.
     ConvertMarkers(PlayerId),
+    /// Restore a rejoining player's persisted interior session (Plan 03 C7).
+    RestoreSession { player: PlayerId, attempt: u8 },
     /// Advance a multi-tick selftest step.
     SelftestStep(u32),
 }
@@ -86,7 +89,6 @@ impl Budget {
     /// Checks whether the wall-clock deadline has not yet passed.
     ///
     /// Queries `Instant::now()` only every 64th invocation and caches the result in between.
-    #[allow(dead_code)]
     pub fn time_left(&mut self) -> bool {
         if self.check_counter & 63 == 0 {
             self.cached_has_time = Instant::now() < self.deadline;
@@ -99,7 +101,13 @@ impl Budget {
 /// Ordered tick phases executed on every server tick (Plan C2).
 ///
 /// Later plans append one entry here instead of registering additional scheduled tasks.
-const PHASES: &[fn(&Server, &mut Budget)] = &[phase_delayed_jobs, storage::tick_flush];
+const PHASES: &[fn(&Server, &mut Budget)] = &[
+    phase_delayed_jobs,
+    interior::tick_ensure_world,
+    interior::policy::tick_expire,
+    interior::sync_sessions_tick,
+    storage::tick_flush,
+];
 
 /// Starts the single repeating 1-tick task for the entire plugin (Plan C1).
 pub fn start(context: &Context) {
@@ -133,6 +141,48 @@ pub fn budget_stats() -> (f64, u64) {
     state::with_tick(|t| (t.ema_millis, t.overrun_ticks)).unwrap_or((0.0, 0))
 }
 
+/// Returns the cached online player snapshot list for the current tick, fetching from the host
+/// at most once per tick (Plan 03 C4, F).
+#[must_use]
+pub fn cached_players(server: &Server) -> Vec<PlayerSnapshot> {
+    let now = state::current_tick();
+    let cached = state::with_tick(|t| {
+        if t.players_cache_tick == Some(now) {
+            Some(t.players_cache.clone())
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(snaps) = cached {
+        return snaps;
+    }
+
+    // Fetch outside any lock (Workflow R2).
+    let snaps: Vec<PlayerSnapshot> = server
+        .get_all_players()
+        .into_iter()
+        .map(|p| {
+            let pos = p.get_position();
+            PlayerSnapshot {
+                id: state::player_id_from_uuid(p.get_id()),
+                name: p.get_name(),
+                world_name: p.get_world().get_name(),
+                pos: [pos.0, pos.1, pos.2],
+                yaw: p.get_yaw(),
+                pitch: p.get_pitch(),
+            }
+        })
+        .collect();
+
+    state::with_tick(|t| {
+        t.players_cache_tick = Some(now);
+        t.players_cache = snaps.clone();
+    });
+
+    snaps
+}
+
 fn on_tick(server: Server) {
     let start = Instant::now();
     let tick = state::increment_tick();
@@ -148,6 +198,8 @@ fn on_tick(server: Server) {
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let warn_info = state::with_tick(|t| {
+        t.players_cache.clear();
+        t.players_cache_tick = None;
         if t.ema_initialized {
             t.ema_millis = t.ema_millis * (1.0 - EMA_ALPHA) + elapsed_ms * EMA_ALPHA;
         } else {
@@ -203,6 +255,9 @@ fn phase_delayed_jobs(server: &Server, _budget: &mut Budget) {
                 {
                     let _ = recipes::convert_markers(&player);
                 }
+            }
+            Job::RestoreSession { player, attempt } => {
+                interior::restore_session(server, player, attempt);
             }
             Job::SelftestStep(step) => {
                 selftest::on_step(server, step);

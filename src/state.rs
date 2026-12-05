@@ -1,42 +1,104 @@
 //! Global plugin state with independent fine-grained locks.
 //!
-//! # Lock Ordering (Plan B3)
+//! # Lock Ordering (Plan 02 B3 + Plan 03)
 //!
 //! To prevent deadlocks whenever more than one lock is ever needed, acquire locks strictly in
 //! this order:
 //!
-//! `repo` -> `storage` -> `tick`
+//! `repo` -> `sessions` -> `interior` -> `storage` -> `tick`
 //!
 //! `config` is independent and must only be locked long enough to clone or swap the `Arc<Config>`.
 //! Prefer taking only one lock at a time.
 //!
+//! The chunk generator callback (`interior::generator`) takes ONLY `repo` briefly and releases it
+//! before touching `ChunkBuffer`.
+//!
 //! # Host Re-entrancy Rule (Workflow R2)
 //!
-//! Closures passed to `with_repo`, `with_storage`, `with_tick`, etc. **must NEVER call any
-//! Pumpkin host function** (host calls can synchronously re-enter event handlers in this plugin).
-//! Copy out the small data you need, let the guard drop, then call the host.
+//! Closures passed to `with_repo`, `with_sessions`, `with_interior`, `with_storage`, `with_tick`,
+//! etc. **must NEVER call any Pumpkin host function** (host calls can synchronously re-enter event
+//! handlers or the chunk generator in this plugin). Copy out the small data you need, let the
+//! guard drop, then call the host.
 
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pumpkin_plugin_api::uuid;
 use wiaj_core::config::Config;
 use wiaj_core::ids::{JarId, PlayerId};
-use wiaj_core::repo::JarRepository;
+use wiaj_core::repo::{JarRepository, LayoutConfig};
+use wiaj_core::sessions::Sessions;
 
 use crate::tick::ScheduledJob;
+
+/// Snapshot of an online player's world and pose, refreshed at most once per server tick.
+#[derive(Clone, Debug)]
+pub struct PlayerSnapshot {
+    pub id: PlayerId,
+    /// Player name cached for later tick phases (Plan 03 C4).
+    #[allow(dead_code)]
+    pub name: String,
+    pub world_name: String,
+    pub pos: [f64; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+/// Runtime state for the shared interior world, layout, teleport policy, and env throttling.
+#[derive(Debug)]
+pub struct InteriorState {
+    /// Active interior world name captured at startup (never changed live).
+    pub world_name: String,
+    /// Active cell layout (`stride`, `gap`, `base_y`) — locked while jars exist.
+    pub layout: LayoutConfig,
+    /// Whether `layout` has been locked in for the current server run.
+    pub layout_initialized: bool,
+    /// Registered Pumpkin chunk generator id, once registered.
+    pub generator_id: Option<u32>,
+    /// True once the interior world exists, generator is attached, and barrier state resolved.
+    pub ready: bool,
+    /// Whether the one-time `interior.mob-spawning=false` notice has been logged.
+    pub mob_spawning_warned: bool,
+    /// Last server tick on which `ensure_world` was attempted (retry cadence = 20 ticks).
+    pub last_ensure_attempt_tick: Option<u64>,
+    /// Plugin-initiated teleports currently in flight (`player -> expiry_tick`).
+    pub in_flight_teleports: HashMap<PlayerId, u64>,
+    /// Last tick on which `apply_environment` ran for each player (throttled to 100 ticks).
+    pub env_applied_tick: HashMap<PlayerId, u64>,
+}
+
+impl Default for InteriorState {
+    fn default() -> Self {
+        let cfg = Config::default();
+        Self {
+            world_name: cfg.interior.world.clone(),
+            layout: LayoutConfig::from_config(&cfg),
+            layout_initialized: false,
+            generator_id: None,
+            ready: false,
+            mob_spawning_warned: false,
+            last_ensure_attempt_tick: None,
+            in_flight_teleports: HashMap::new(),
+            env_applied_tick: HashMap::new(),
+        }
+    }
+}
 
 /// Persistent storage debounce and error rate-limiting state.
 #[derive(Debug, Default)]
 pub struct StorageState {
     /// Server tick when `jars.json` was last successfully written.
     pub last_save_tick: u64,
-    /// Server tick when a save error was last logged (rate-limited to once per 200 ticks).
+    /// Server tick when a `jars.json` save error was last logged (rate-limited to once per 200 ticks).
     pub last_save_error_log_tick: Option<u64>,
+    /// Server tick when `sessions.json` was last successfully written.
+    pub last_sessions_save_tick: u64,
+    /// Server tick when a `sessions.json` save error was last logged (rate-limited to once per 200 ticks).
+    pub last_sessions_error_log_tick: Option<u64>,
 }
 
-/// Scheduler, delayed-job queue, and overrun accounting state.
+/// Scheduler, delayed-job queue, per-tick player snapshot cache, and overrun accounting state.
 #[derive(Debug)]
 pub struct TickState {
     /// Registered repeating tick task id (cancelled in `on_unload`).
@@ -45,6 +107,10 @@ pub struct TickState {
     pub jobs: BinaryHeap<ScheduledJob>,
     /// Monotonic sequence number for deterministic FIFO ordering of jobs due on the same tick.
     pub next_job_seq: u64,
+    /// Tick number on which `players_cache` was populated.
+    pub players_cache_tick: Option<u64>,
+    /// Online player snapshots shared across tick phases within a single tick.
+    pub players_cache: Vec<PlayerSnapshot>,
     /// Exponential moving average of tick wall-clock duration in milliseconds.
     pub ema_millis: f64,
     /// Whether the EMA has received its first sample.
@@ -61,6 +127,8 @@ impl Default for TickState {
             task_id: None,
             jobs: BinaryHeap::new(),
             next_job_seq: 0,
+            players_cache_tick: None,
+            players_cache: Vec::new(),
             ema_millis: 0.0,
             ema_initialized: false,
             overrun_ticks: 0,
@@ -73,6 +141,8 @@ struct State {
     data_folder: String,
     config: Mutex<Arc<Config>>,
     repo: Mutex<JarRepository>,
+    sessions: Mutex<Sessions>,
+    interior: Mutex<InteriorState>,
     storage: Mutex<StorageState>,
     tick: Mutex<TickState>,
     current_tick: AtomicU64,
@@ -86,6 +156,8 @@ pub fn init(data_folder: String) -> Result<(), String> {
         data_folder,
         config: Mutex::new(Arc::new(Config::default())),
         repo: Mutex::new(JarRepository::empty()),
+        sessions: Mutex::new(Sessions::new()),
+        interior: Mutex::new(InteriorState::default()),
         storage: Mutex::new(StorageState::default()),
         tick: Mutex::new(TickState::default()),
         current_tick: AtomicU64::new(0),
@@ -127,6 +199,24 @@ pub fn set_config(cfg: Config) {
 pub fn with_repo<R>(f: impl FnOnce(&mut JarRepository) -> R) -> Option<R> {
     let s = STATE.get()?;
     let mut guard = s.repo.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`Sessions`].
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function.
+pub fn with_sessions<R>(f: impl FnOnce(&mut Sessions) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+/// Runs `f` with exclusive access to [`InteriorState`].
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function.
+pub fn with_interior<R>(f: impl FnOnce(&mut InteriorState) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    let mut guard = s.interior.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(&mut guard))
 }
 

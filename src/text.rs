@@ -51,6 +51,11 @@ pub mod msg {
     pub const FEATURE_NOT_AVAILABLE: &str = "§cThis feature is not available in this build yet.";
     pub const SELFTEST_STARTED: &str = "§aRunning WorldInAJar selftest; see server log.";
 
+    // Plan 03 additions
+    pub const JAR_WORLD_NOT_READY: &str = "§cThe jar world is not ready yet. Please wait.";
+    pub const JAR_NO_LONGER_EXISTS: &str = "§cThe jar you were in no longer exists.";
+    pub const ADMIN_INFO_OCCUPANTS_PREFIX: &str = "§7Occupants: §e";
+
     /// Every constant message in this module, verified by `/jar selftest`.
     pub const ALL_CONSTANTS: &[&str] = &[
         PLAYERS_ONLY,
@@ -89,12 +94,76 @@ pub mod msg {
         STORAGE_UNAVAILABLE,
         FEATURE_NOT_AVAILABLE,
         SELFTEST_STARTED,
+        JAR_WORLD_NOT_READY,
+        JAR_NO_LONGER_EXISTS,
+        ADMIN_INFO_OCCUPANTS_PREFIX,
     ];
 
     /// Formats `§aGave a World Jar to <name>.`.
     #[must_use]
     pub fn gave_jar(name: &str) -> String {
         format!("{GAVE_JAR_PREFIX}{name}{GAVE_JAR_SUFFIX}")
+    }
+
+    /// Formats `§aEntered jar <description>.`.
+    #[must_use]
+    pub fn entered_jar(description: &str) -> String {
+        format!("{ENTERED_JAR_PREFIX}{description}{ENTERED_JAR_SUFFIX}")
+    }
+
+    /// Formats `§6Jar (unnamed)` or `§6Jar "<name>"`.
+    #[must_use]
+    pub fn admin_info_header(name: Option<&str>) -> String {
+        match name {
+            Some(n) => format!("{JAR_NAMED_PREFIX}{n}{JAR_NAMED_SUFFIX}"),
+            None => JAR_UNNAMED.to_owned(),
+        }
+    }
+
+    /// Formats `§7Id: §e<id>`.
+    #[must_use]
+    pub fn admin_info_id(id: &str) -> String {
+        format!("{ADMIN_INFO_ID_PREFIX}{id}")
+    }
+
+    /// Formats `§7Owner: §e<owner>`.
+    #[must_use]
+    pub fn admin_info_owner(owner: &str) -> String {
+        format!("{ADMIN_INFO_OWNER_PREFIX}{owner}")
+    }
+
+    /// Formats `§7Last holder: §e<holder>`.
+    #[must_use]
+    pub fn admin_info_last_holder(holder: &str) -> String {
+        format!("{ADMIN_INFO_LAST_HOLDER_PREFIX}{holder}")
+    }
+
+    /// Formats `§7State: §eplaced at <world> <x>,<y>,<z>` or `§7State: §ecarried as an item`.
+    #[must_use]
+    pub fn admin_info_state(placed: bool, world: &str, x: i32, y: i32, z: i32) -> String {
+        if placed {
+            format!("{ADMIN_INFO_STATE_PLACED_PREFIX}{world} {x},{y},{z}")
+        } else {
+            ADMIN_INFO_STATE_CARRIED.to_owned()
+        }
+    }
+
+    /// Formats `§7Size: §e<w>x<h>x<d> §7scale: §e<scale> §7cell: §e<cell>`.
+    #[must_use]
+    pub fn admin_info_size(w: i32, h: i32, d: i32, scale: i32, cell: i32) -> String {
+        format!(
+            "{ADMIN_INFO_SIZE_PREFIX}{w}x{h}x{d}{ADMIN_INFO_SCALE_INFIX}{scale}{ADMIN_INFO_CELL_INFIX}{cell}"
+        )
+    }
+
+    /// Formats `§7Occupants: §e<names or none>`.
+    #[must_use]
+    pub fn admin_info_occupants(names: &[String]) -> String {
+        if names.is_empty() {
+            format!("{ADMIN_INFO_OCCUPANTS_PREFIX}none")
+        } else {
+            format!("{ADMIN_INFO_OCCUPANTS_PREFIX}{}", names.join(", "))
+        }
     }
 }
 

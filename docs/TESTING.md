@@ -125,3 +125,80 @@ Test with an **op (level >= 2)** player:
    - Verify suggestions include `info`, `enter`, `exit`.
 4. Type `/jar admin enter ` and press Tab (as op, when jars exist in `jars.json`):
    - Verify jar custom names and UUIDs are suggested and filtered by prefix (empty for non-op).
+
+---
+
+## Plan 03 — Interior World, Generator-Built Shells, Sessions, Enter/Exit, Admin Commands
+
+### Deliberate Deviations from Java (Plan 03)
+
+- **Generator-built shells instead of block-edit build/repair jobs:** On Pumpkin, chunks load only
+  around players, writes to unloaded chunks vanish, and nothing can force-load a chunk. The barrier
+  shell of each jar cell is therefore generated on demand by the custom `InteriorGenerator` when
+  chunks are first generated rather than written by a build/repair queue; there are no bedrock
+  readiness markers.
+- **Unloaded outside chunk during `/jar exit` clog check:** Java force-loads the door's outside
+  chunk to inspect the door and front block. On Pumpkin, if the outside chunk is unloaded
+  (`get_chunk` returns `None`), `/jar exit` still requires the jar to be placed and treats the door
+  as not clogged-by-collision.
+- **Per-world `mob-spawning` game rule (PARITY D9):** Game rules are global on Pumpkin, so
+  `interior.mob-spawning = false` is logged once and not applied globally.
+- **`/jar admin info` occupants line:** In addition to the 7 Java info lines, `/jar admin info`
+  appends an `Occupants:` line listing online players with confirmed sessions in the inspected jar
+  (or `none`).
+
+### Prerequisites
+
+1. Build and start the server (`./scripts/dev.sh run`) and join with two Minecraft clients (one op
+   account for `/jar admin`, plus a second account for multi-occupant testing).
+2. Create or seed at least one jar record in `run/plugins/data/WorldInAJar/jars.json` (plans 04/05
+   will add placing a crafted `/jar create` jar block; for Plan 03 testing, create a jar record or
+   use `/jar list` to obtain an existing jar's UUID or name).
+
+### 1. Admin Entry, Barrier Box Geometry, and F3 Verification
+
+1. Run `/jar admin enter <jar id or name>` as an op player.
+   - Expected chat message: green `Entered jar <name or id>.`.
+   - Expected position: lands on a barrier floor inside a closed barrier shell with `(scale - 2)³`
+     free interior space (default `scale = 32` → `30 × 30 × 30` open interior).
+   - Open F3 and confirm your current dimension/world is the interior world (`world_in_a_jar`).
+2. Walk against all four interior walls, jump against the ceiling (or fly in creative), and check
+   the floor:
+   - Expected: every face is solid `minecraft:barrier` and blocks walking out.
+3. Run `/jar admin info` while inside the jar:
+   - Expected: prints the jar's id, owner, scale, footprint, world/anchor/portal, interior cell
+     index & origin, and `Occupants: <your name>`.
+
+### 2. `/jar admin exit` and `/jar exit`
+
+1. While inside the jar, run `/jar admin exit`:
+   - Expected: returns you to the jar's outside location (or default world spawn if unplaced) with
+     `Force-exited the jar world.`.
+   - Running `/jar admin exit` again while outside prints red `You are not inside a jar.`.
+2. Re-enter the jar with `/jar admin enter <jar id or name>`, then test `/jar exit`:
+   - If the jar is placed with an unobstructed glass door and non-blocking front block, `/jar exit`
+     teleports you outside the door with green `Exited the jar.`.
+   - If the jar is unplaced or the outside door/front block is obstructed, `/jar exit` replies red
+     `The jar entrance is clogged or missing.` and leaves you inside.
+
+### 3. Session Persistence Across Disconnect and Server Restart
+
+1. Enter a jar with `/jar admin enter <id>`, walk to a distinct corner inside the barrier box, and
+   note your exact `(x, y, z)` coordinates.
+2. Disconnect from the server and rejoin:
+   - Expected: within ~0.5 seconds (10 ticks), you are restored back inside the same jar at the
+     same coordinates.
+3. While still inside the jar, stop the server cleanly (`/stop`), restart it (`./scripts/dev.sh run`),
+   and rejoin:
+   - Expected: `sessions.json` persisted your session across the restart, and you are restored back
+     inside the jar at the same coordinates.
+
+### 4. Multi-Occupant Tracking
+
+1. Have both accounts enter the same jar (e.g., op uses `/jar admin enter <id>`, and second op
+   account also runs `/jar admin enter <id>`).
+2. Run `/jar admin info` while inside the jar:
+   - Expected: the `Occupants:` line lists both online player names.
+3. Have one account run `/jar admin exit` and re-run `/jar admin info`:
+   - Expected: only the remaining account is listed under `Occupants:`.
+

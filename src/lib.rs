@@ -9,6 +9,7 @@
 )]
 
 mod commands;
+mod interior;
 mod items;
 mod permissions;
 mod recipes;
@@ -56,16 +57,20 @@ impl Plugin for WorldInAJar {
 }
 
 fn load_inner(context: &Context) -> Result<(), String> {
-    // Plan K exact lifecycle order:
-    // 1 init STATE (data folder) -> 2 config -> 3 repository -> 4 permissions ->
-    // 5 recipes -> 6 events -> 7 commands -> 8 tick task -> log summary.
+    // Lifecycle order (Plan 02 K + Plan 03 B1):
+    // 1 init STATE (data folder) -> 2 config -> 3 repository & sessions -> 4 interior world &
+    // generator (before events/commands) -> 5 permissions -> 6 recipes -> 7 events -> 8 commands ->
+    // 9 tick task -> log summary.
     state::init(context.get_data_folder())?;
     storage::load_config();
     storage::load_repo();
-    permissions::register_all(context)?;
+    storage::load_sessions();
     let server = context.get_server();
+    interior::init(&server);
+    permissions::register_all(context)?;
     recipes::register_recipes(&server)?;
     recipes::register_events(context)?;
+    interior::register_events(context)?;
     commands::register_all(context)?;
     tick::start(context);
 

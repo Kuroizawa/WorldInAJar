@@ -1,6 +1,8 @@
 //! `/jar` command tree registration (Plan I1).
 
+pub mod admin;
 pub mod create;
+pub mod exit;
 pub mod give;
 pub mod list;
 pub mod reload;
@@ -55,25 +57,25 @@ pub fn register_all(context: &Context) -> Result<(), String> {
     )
     .then(CommandNode::literal("list").execute(list::ListHandler))
     .then(CommandNode::literal("reload").execute(reload::ReloadHandler))
-    .then(CommandNode::literal("exit").execute(stubs::ExitStubHandler))
+    .then(CommandNode::literal("exit").execute(exit::ExitHandler))
     .then(CommandNode::literal("back").execute(stubs::BackStubHandler))
     .then(
         CommandNode::literal("admin")
-            .execute(stubs::AdminUsageHandler)
-            .then(CommandNode::literal("info").execute(stubs::AdminInfoStubHandler))
+            .execute(admin::AdminUsageHandler)
+            .then(CommandNode::literal("info").execute(admin::AdminInfoHandler))
             .then(
                 CommandNode::literal("enter")
-                    .execute(stubs::AdminEnterUsageHandler)
+                    .execute(admin::AdminEnterUsageHandler)
                     .then(
                         CommandNode::argument("jar", &ArgumentType::String(StringType::Greedy))
-                            .suggest(stubs::JarTargetSuggester)
-                            .execute(stubs::AdminEnterStubHandler),
+                            .suggest(admin::JarTargetSuggester)
+                            .execute(admin::AdminEnterHandler),
                     ),
             )
-            .then(CommandNode::literal("exit").execute(stubs::AdminExitStubHandler))
+            .then(CommandNode::literal("exit").execute(admin::AdminExitHandler))
             .then(
                 CommandNode::argument("unknown", &ArgumentType::String(StringType::Greedy))
-                    .execute(stubs::AdminUsageHandler),
+                    .execute(admin::AdminUsageHandler),
             ),
     )
     .then(CommandNode::literal("selftest").execute(selftest::SelftestHandler))

@@ -1,0 +1,71 @@
+//! Plugin teleport policy using detached cross-world teleports (Plan 03 C1, spec02 §2).
+//!
+//! Uses the detached `player.teleport(pos, yaw, pitch, world)` exclusively — never the blocking
+//! cross-world teleport API, which can deadlock when a teleport triggers our own chunk generator.
+
+use pumpkin_plugin_api::{Player, Server};
+use wiaj_core::ids::PlayerId;
+
+use crate::state;
+use crate::tick::Budget;
+
+/// Ticks an in-flight plugin teleport marker stays valid before automatic expiry.
+const IN_FLIGHT_EXPIRY_TICKS: u64 = 40;
+
+/// Performs a plugin-authorized teleport to `world_name` at `pos` with `(yaw, pitch)`.
+///
+/// Marks the player in `in_flight_teleports` before teleporting so later isolation guards can
+/// allow the move, and clears the marker either when arrival is observed or 40 ticks later.
+/// Returns `false` if `world_name` is not loaded.
+pub fn teleport(
+    server: &Server,
+    player: &Player,
+    world_name: &str,
+    pos: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+) -> bool {
+    let Some(target_world) = server.get_world_by_name(world_name) else {
+        return false;
+    };
+
+    let player_id = state::player_id_from_uuid(player.get_id());
+    let expiry = state::current_tick().saturating_add(IN_FLIGHT_EXPIRY_TICKS);
+    state::with_interior(|i| {
+        i.in_flight_teleports.insert(player_id, expiry);
+    });
+
+    // Detached teleport — lock is NOT held across this host call.
+    player.teleport((pos[0], pos[1], pos[2]), Some(yaw), Some(pitch), target_world);
+    true
+}
+
+/// Returns whether a plugin-initiated teleport is currently marked in flight for `player`.
+#[allow(dead_code)]
+#[must_use]
+pub fn is_in_flight(player: PlayerId) -> bool {
+    let now = state::current_tick();
+    state::with_interior(|i| {
+        i.in_flight_teleports
+            .get(&player)
+            .is_some_and(|&expiry| expiry > now)
+    })
+    .unwrap_or(false)
+}
+
+/// Clears the in-flight teleport marker for `player` once their arrival is observed.
+pub fn mark_arrived(player: PlayerId) {
+    state::with_interior(|i| {
+        i.in_flight_teleports.remove(&player);
+    });
+}
+
+/// Tick phase: expires stale in-flight teleport markers after 40 ticks.
+pub fn tick_expire(_server: &Server, _budget: &mut Budget) {
+    let now = state::current_tick();
+    state::with_interior(|i| {
+        if !i.in_flight_teleports.is_empty() {
+            i.in_flight_teleports.retain(|_, &mut expiry| expiry > now);
+        }
+    });
+}
