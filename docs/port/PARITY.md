@@ -22,6 +22,7 @@ Status legend: **1:1** same behavior · **ADAPTED** same user-visible feature, d
 | D8 | `player-interact-event` has no face/hand/item and can fire 1–4 times per click; event priority is ignored. | Clicks are resolved with `player.ray_trace_block` and de-duplicated per player per tick. |
 | D9 | Game rules, weather and spawn are shared by all worlds (`level_info` is global). | `interior.mob-spawning` and interior weather isolation cannot be per-world → PARTIAL. |
 | D10 | Permission nodes must be `"<plugin name>:<node>"`. GourdPerms only calls `player.set_permission`. | Nodes are `WorldInAJar:enter` etc., registered with defaults via the built-in API. That is the whole (soft) GourdPerms integration: no dependency entry, works with or without it. |
+| D12 | Anything the plugin wants to do in a chunk that is not loaded cannot be done now (D1). | **Persistent deferred-action queue** (`deferred.json`), indexed by `(world, chunk)`: spawn entity (type + every property the API can read back: name, health, age/variant data, equipment, scale), set block / block-entity NBT, remove blocks, insert item into container. Actions run, budgeted, the first time their chunk is observed loaded. Only chunks that have pending actions **and** a player within view distance are probed, so an idle queue costs nothing per tick. Used by every feature marked *deferred* below; nothing is silently skipped because a chunk was unloaded. |
 | D11 | Config convention on Pumpkin is TOML in `plugins/data/<Plugin>/`. | `config.toml` with the same key structure as Java `config.yml`; data in `jars.json`, `sessions.json`, `spectators.json` (atomic write, debounced). |
 
 ## 2. Parity table
@@ -55,10 +56,11 @@ Status legend: **1:1** same behavior · **ADAPTED** same user-visible feature, d
 | Budgeted world job queue | ADAPTED | used for snapshot scans and live-cell edits only |
 | Region copy on combine/detach (blocks) | ADAPTED | snapshot → blueprint → generator |
 | Region copy of block entities (chest contents…) | ADAPTED | NBT captured in snapshot, applied after first load of the new cell |
-| Region copy moves non-player entities | PARTIAL | only when the source cell is loaded; otherwise entities stay behind and are lost with the old cell |
+| Region copy moves non-player entities | ADAPTED | entities are part of the interior snapshot (captured while the jar is occupied); the new cell gets them as deferred spawns (D12) |
 | Destroy old cell (wipe) | ADAPTED | old cell index is abandoned (never reused); snapshot file deleted |
 | Sessions, entry/exit locations, occupants | 1:1 | persisted (D3) |
-| Mob spawning toggle, weather lock | PARTIAL | D9 |
+| Mob spawning toggle | ADAPTED | game rule is global (D9) → natural spawns inside the interior world are cancelled through the entity-spawn event when `interior.mob-spawning=false` |
+| Interior weather lock | ADAPTED | per-player clear weather for occupants instead of a world rule |
 | Chunk tickets | DROPPED | D1 |
 
 ### Placing, breaking, portals, combining
@@ -73,17 +75,17 @@ Status legend: **1:1** same behavior · **ADAPTED** same user-visible feature, d
 | Combine jars (all validations, candidates, portal adoption) | 1:1 | planning is synchronous but tiny; copy via D2 |
 | Detach part | 1:1 | |
 | Explosion / piston protection of jar glass | ADAPTED | events are coarse → footprint integrity repair sweep |
-| Jar deletion after failed combination when item vanished | PARTIAL | only inventories/containers the API can read are searched |
+| Jar deletion after failed combination when item vanished | ADAPTED | searched in every inventory/container the API can read now; locations in unloaded chunks are re-checked as deferred actions before the jar is deleted |
 
 ### Transfers
 | Java feature | Status | Notes |
 |---|---|---|
 | Players walking through the portal (both directions), cooldowns | ADAPTED | tick-polled positions instead of move events |
 | Carried jar: exit ejects to carrier / starts spectating | 1:1 | |
-| Living entities walking through portals | PARTIAL | only between loaded chunks; cross-world teleport of non-players is unsupported by the host → DROPPED unless verified working |
+| Living entities walking through portals | ADAPTED | host cannot move non-players across worlds → capture state, remove, respawn on the other side; when the destination chunk is unloaded the spawn is deferred (D12) |
 | Item entities through portals, hopper delivery | DROPPED | D7 |
 | Cursor item → carried jar insertion | DROPPED | D7 (no cursor write) |
-| `realWorldAnchor` (placed / carried / container / dropped) | PARTIAL | dropped-item anchor = last known position |
+| `realWorldAnchor` (placed / carried / container / dropped) | ADAPTED | dropped-item anchor = last known position, refreshed whenever the item is seen again |
 
 ### Isolation
 | Java feature | Status | Notes |
@@ -110,7 +112,7 @@ Status legend: **1:1** same behavior · **ADAPTED** same user-visible feature, d
 |---|---|---|
 | Shift-right-click jar in inventory → inspect interior in spectator mode | ADAPTED | detection via inventory-click event; restore on exit/quit/join, persisted recovery |
 | Follow-carrier spectating from inside a carried jar, sneak to leave | 1:1 | `set_camera` availability decides lock mode |
-| `/jar back` menu, last-holder tracking, recall | ADAPTED | chest GUI without GUI identity → per-player open-menu state; adds pagination; recall searches only API-visible locations |
+| `/jar back` menu, last-holder tracking, recall | ADAPTED | chest GUI without GUI identity → per-player open-menu state; adds pagination; glass of a placed jar in an unloaded chunk is removed as a deferred action (fixes the Java orphan-glass case) |
 
 ## 3. Build order (one Neon task per plan file in `docs/port/plans/`)
 
