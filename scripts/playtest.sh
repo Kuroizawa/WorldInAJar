@@ -33,7 +33,18 @@ stop_server() {
 start_server() {
   cd "$PLAY"
   rm -f console && mkfifo console
-  ( setsid nohup sh -c 'while true; do cat console; done | ./wiaj-playtest > server.log 2>&1' >/dev/null 2>&1 & )
+  # A transient user unit when systemd is there: a process that is only detached with setsid stays
+  # in the cgroup of the shell that started it and is terminated with it (seen: exactly 30 minutes
+  # after a start from an agent's shell).
+  local run='while true; do cat console; done | ./wiaj-playtest > server.log 2>&1'
+  if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    # The console feeder loop outlives a stopped server: end the old unit first.
+    systemctl --user stop wiaj-playtest.service >/dev/null 2>&1 || true
+    systemctl --user reset-failed wiaj-playtest.service >/dev/null 2>&1 || true
+    systemd-run --user --quiet --collect --unit=wiaj-playtest --working-directory="$PLAY" sh -c "$run"
+  else
+    ( setsid nohup sh -c "$run" >/dev/null 2>&1 & )
+  fi
   for _ in $(seq 1 30); do
     if grep -q 'Server is now running' server.log 2>/dev/null; then return 0; fi
     sleep 1
