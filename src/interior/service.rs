@@ -373,6 +373,7 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
     let mut foreign_arrivals: Vec<(PlayerId, JarId)> = Vec::new();
     let mut illegal_exits: Vec<(PlayerId, Session)> = Vec::new();
     let mut left_ids: Vec<PlayerId> = Vec::new();
+    let mut void_rescues: Vec<(PlayerId, Placement)> = Vec::new();
     // Plan 11: players in plugin-driven spectator mode are legitimately in a foreign world or
     // outside every jar; the isolation follow-ups leave them alone (empty list most of the time).
     let spectating = crate::spectator::recovery_ids();
@@ -428,6 +429,12 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                     if crate::combine::is_relocating_position(snap.pos) || spectating.contains(&snap.id) {
                         continue;
                     }
+                    // An occupant below the floor of their own jar fell through blocks their
+                    // client did not have: they are put back instead of losing their session.
+                    if let Some(target) = void_rescue_target(snap.id, snap.pos, now) {
+                        void_rescues.push((snap.id, target));
+                        continue;
+                    }
                     // Player is in the interior world outside every jar cell: keep no session.
                     stray_ids.push(snap.id);
                     let removed = state::with_sessions(|sessions| {
@@ -471,6 +478,17 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
 
     if !lore_dirty.is_empty() {
         crate::lore::request_refresh_many(&lore_dirty);
+    }
+
+    for (id, (pos, yaw, pitch)) in void_rescues {
+        let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(id)) else {
+            continue;
+        };
+        warn!("player {id} fell out of their jar at the bottom; putting them back at {pos:?}");
+        if policy::teleport(server, &player, &interior_world, pos, yaw, pitch) {
+            crate::interior::materialize::note_forced_arrival(id, pos);
+            player.set_velocity((0.0, 0.0, 0.0));
+        }
     }
 
     apply_isolation_followups(
@@ -1083,6 +1101,47 @@ pub fn jar_id_at_block(pos: [i32; 3]) -> Option<JarId> {
         geo.contains_block(pos[0], pos[1], pos[2]).then(|| rec.id())
     })
     .flatten()
+}
+
+/// `(position, yaw, pitch)`.
+type Placement = ([f64; 3], f32, f32);
+
+/// Ticks within which a second rescue of the same player uses the jar's entry location instead
+/// of their last position (which may be the hole they fell through).
+const VOID_RESCUE_REPEAT_TICKS: u64 = 200;
+
+/// Where the session owner `player`, found at `pos` in the interior world outside every jar, is
+/// put back: only when they are **below the floor** of the jar their session names (nothing in a
+/// jar leads there: the shell cannot be left downwards). `None` for everybody else.
+fn void_rescue_target(player: PlayerId, pos: [f64; 3], now: u64) -> Option<Placement> {
+    if !pos[1].is_finite() {
+        return None;
+    }
+    let session = state::with_sessions(|s| s.get(player).cloned()).flatten()?;
+    let layout = world::active_layout();
+    let (geo, door) = state::with_repo(|r| {
+        r.by_id(session.jar).map(|rec| {
+            (
+                CellGeo::from_record_with_layout(rec, layout.stride, layout.gap, layout.base_y),
+                wiaj_core::interior_geo::DoorInfo::from_record(rec),
+            )
+        })
+    })
+    .flatten()?;
+    if pos[1] >= f64::from(geo.min[1]) {
+        return None;
+    }
+    let repeated = state::with_isolation(|i| {
+        let last = i.void_rescues.insert(player, now);
+        last.is_some_and(|t| now.saturating_sub(t) <= VOID_RESCUE_REPEAT_TICKS)
+    })
+    .unwrap_or(false);
+    let inside = geo.contains(session.pos[0], session.pos[1], session.pos[2]);
+    if repeated || !inside {
+        let e = geo.entry_location(door, session.yaw, session.pitch);
+        return Some(([e[0], e[1], e[2]], e[3] as f32, e[4] as f32));
+    }
+    Some((session.pos, session.yaw, session.pitch))
 }
 
 fn resolve_jar_at_position(pos: [f64; 3]) -> Option<JarRecord> {

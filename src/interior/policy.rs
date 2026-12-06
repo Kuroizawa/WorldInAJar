@@ -40,7 +40,7 @@ pub fn teleport(
     // A player sent into the interior world is watched until the chunks around the arrival point
     // are materialized (frozen meanwhile, see `interior::materialize`).
     if world_name == crate::interior::world::world_name() {
-        crate::interior::materialize::note_arrival(player_id);
+        crate::interior::materialize::note_arrival(player_id, pos);
     }
 
     // Detached teleport — lock is NOT held across this host call.

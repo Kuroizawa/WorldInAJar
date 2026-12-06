@@ -1,0 +1,54 @@
+# The OCCUPANT (WiajBot2) of combine_occupied.scn. See there.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+console tellraw @a "SYNC_B_READY"
+anchor
+expect_chat "SYNC_A_PLACED" 60s
+move ~0.5 ~ ~0.5
+wait 10t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+cmd setblock ~ ~ ~-3 minecraft:gold_block
+wait 10t
+mark
+console tellraw @a "SYNC_B_INSIDE"
+
+# --- the jar grows around us
+expect_chat "SYNC_A_ATTACHED" 60s
+expect_log "frozen until the blocks around the destination were sent again" 30s
+expect_log "around them were sent again" 30s
+expect_no_world_change 1s
+wait 10t
+anchor
+# the floor under us and the block we built both came with the re-send
+expect_block ~0 ~-1 ~0 barrier
+expect_block ~0 ~0 ~-3 gold_block
+cmd jar admin info
+expect_chat "Size: 2x1x1"
+expect_chat "Occupants: {bot}"
+
+# --- below the floor: put back
+save_pos inside
+mark
+move ~0 ~-40 ~0
+expect_log "fell out of their jar at the bottom" 5s
+expect_near $inside 3 5s
+expect_log "around them were sent again" 30s
+cmd jar admin info
+expect_chat "Occupants: {bot}"
+mark
+console tellraw @a "SYNC_B_GROWN_OK"
+
+# --- the jar shrinks around us
+expect_chat "SYNC_A_DETACHED" 60s
+expect_log "around them were sent again" 30s
+wait 10t
+cmd jar admin info
+expect_chat "Size: 1x1x1"
+expect_chat "Occupants: {bot}"
+expect_no_log "fell out of their jar"
+console tellraw @a "SYNC_B_SHRUNK_OK"
+expect_connected 1s

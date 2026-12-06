@@ -592,6 +592,7 @@ impl EventHandler<PlayerLeaveEvent> for SessionHandler {
             i.respawning.remove(&pid);
             i.outside.remove(&pid);
             i.seen_inside.remove(&pid);
+            i.void_rescues.remove(&pid);
         });
         let previous = interior::session_jar(pid);
         hooks::spectator::on_quit(&server, pid);

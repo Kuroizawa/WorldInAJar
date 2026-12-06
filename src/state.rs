@@ -417,6 +417,8 @@ pub struct IsolationState {
     pub outside: HashMap<PlayerId, OutsideState>,
     /// Players seen inside a jar by the session sync in this run.
     pub seen_inside: HashSet<PlayerId>,
+    /// Occupants pulled back from under their jar: `player -> tick of the last rescue`.
+    pub void_rescues: HashMap<PlayerId, u64>,
 }
 
 /// Exterior-preview runtime state (Plan 09): the virtual display layer, the scenes, and the small

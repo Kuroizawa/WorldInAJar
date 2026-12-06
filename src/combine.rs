@@ -376,10 +376,15 @@ fn relocate_occupants(server: &Server, op: &PendingOp) {
                     },
                 );
             });
-            if let Some(p) = player.as_ref()
-                && !policy::teleport(server, p, &interior_world, new_pos, new_yaw, new_pitch)
-            {
-                warn!("relocation teleport of {player_id} to {new_pos:?} failed (world missing)");
+            if let Some(p) = player.as_ref() {
+                if policy::teleport(server, p, &interior_world, new_pos, new_yaw, new_pitch) {
+                    // The new cell was written while nobody was near it and its chunks reach the
+                    // client only now: the occupant stays frozen until the blocks around them
+                    // were sent again, so they cannot fall through a floor their client lacks.
+                    interior::materialize::note_forced_arrival(player_id, new_pos);
+                } else {
+                    warn!("relocation teleport of {player_id} to {new_pos:?} failed (world missing)");
+                }
             }
             debug!(
                 "occupant {player_id} relocated {:?} -> jar {new_jar} {new_pos:?} (online={online})",
@@ -424,7 +429,9 @@ pub fn end_relocation(server: &Server, cell: i32, op: u64) {
         match session {
             Some(sess) => {
                 warn!("player {} was still in abandoned cell {cell}; teleporting again", snap.id);
-                let _ = policy::teleport(server, &player, &interior_world, sess.pos, sess.yaw, sess.pitch);
+                if policy::teleport(server, &player, &interior_world, sess.pos, sess.yaw, sess.pitch) {
+                    interior::materialize::note_forced_arrival(snap.id, sess.pos);
+                }
             }
             None => {
                 if let Some((world, p, yaw, pitch)) = interior::service::default_world_spawn(server) {

@@ -21,6 +21,16 @@
   and placed again, after walking away and back, after joining) was never shown one. Each view
   has its own table now. Scenario `preview_replace_occupied`.
 
+- **Growing or shrinking a jar could drop the player inside into the void.** The occupant is
+  moved into a freshly written cell whose chunks reach their client only then; block changes that
+  arrive before the chunk are dropped by the client, so it could stand in a cell without a floor
+  and fall as soon as it was released (after three ticks). Occupants moved by a combine or a
+  detach are now frozen at once, sent every block of the cell around them again once the chunks
+  have arrived, and only then released. The same re-send runs after every arrival that needed a
+  freeze. As a second line of defence, an occupant found below the floor of their own jar is put
+  back inside (their last position, or the jar's entrance if it happens twice within 10 seconds)
+  instead of losing their place. Scenario `combine_occupied`.
+
 ### Changed
 
 - **New jars are 8 blocks wide inside instead of 32** (`jar.scale` default `8`, a 6 x 6 x 6 room

@@ -40,6 +40,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use pumpkin_plugin_api::java_packets::{CBlockUpdate, ClientboundPacket};
 use pumpkin_plugin_api::world::{BlockFlags, BlockPos, World};
 use pumpkin_plugin_api::{Block, Server};
 use tracing::{debug, error, info, warn};
@@ -75,6 +76,17 @@ const GUARD_ARRIVAL_WAIT_TICKS: u64 = 100;
 const GUARD_MAX_LOCK_TICKS: u64 = 400;
 /// Ticks without a needed chunk after which a guard ends.
 const GUARD_CALM_TICKS: u8 = 3;
+/// Ticks a frozen player waits after the last write before the blocks around them are sent again
+/// (their chunk packets are on the way meanwhile).
+const HEAL_SETTLE_TICKS: u64 = 10;
+/// Ticks between the end of the re-send and the release.
+const HEAL_RELEASE_TICKS: u64 = 3;
+/// Time slice of the re-send per tick (accounted like the priority slice).
+const HEAL_SLICE: Duration = Duration::from_micros(2_000);
+/// Block update packets of the re-send per tick.
+const HEAL_PACKETS_PER_TICK: u32 = 768;
+/// Horizontal distance from the announced destination within which the player counts as arrived.
+const HEAL_ARRIVAL_RADIUS: f64 = 24.0;
 /// A dirty map is written this many ticks after it first changed.
 const MAP_SAVE_DEBOUNCE_TICKS: u64 = 20;
 /// Cache time of the server view distance.
@@ -139,6 +151,38 @@ pub struct Guard {
     since: u64,
     locked_since: Option<u64>,
     calm: u8,
+    /// Where the plugin sent the player (the arrival is waited for before anything is healed).
+    target: Option<[f64; 3]>,
+    /// Freeze and re-send the blocks even when nothing around is unmaterialized (a structural
+    /// change moved the player, or they were pulled out of the void).
+    force: bool,
+    /// The running re-send of the blocks around the player.
+    heal: Option<Heal>,
+    healed: bool,
+}
+
+/// Re-send of the cell blocks around a frozen player (see [`heal_step`]).
+#[derive(Debug)]
+struct Heal {
+    /// Not before this tick.
+    at: u64,
+    /// `[x0, y0, z0, x1, y1, z1]` (inclusive) boxes still to read.
+    boxes: Vec<[i32; 6]>,
+    idx: usize,
+    cur: [i32; 3],
+    started: bool,
+    sent: u32,
+    done_at: Option<u64>,
+}
+
+/// `(player, since, locked, force, target)` of one guard.
+type GuardRow = (PlayerId, u64, bool, bool, Option<[f64; 3]>);
+
+enum HealState {
+    /// Keep the player frozen.
+    Busy,
+    /// Nothing (more) to do: the normal release rule applies.
+    Done,
 }
 
 /// Counters for the selftest and the report.
@@ -561,16 +605,37 @@ pub fn flush(force: bool) {
 
 /// A player was sent into the interior world: freeze them for the first ticks if chunks around
 /// the arrival point are unmaterialized (see [`tick`]).
-pub fn note_arrival(player: PlayerId) {
+pub fn note_arrival(player: PlayerId, target: [f64; 3]) {
+    arm_guard(player, target, false);
+}
+
+/// Like [`note_arrival`], for a move that must be safe whatever the client has loaded: the
+/// player is frozen at once, the cell blocks around the destination are sent to them again and
+/// only then are they released. Used for the occupants of a jar that grew or shrank (their new
+/// cell was written while its chunks were on the way to the client, so the client can hold the
+/// chunks as they were before the writes) and for a player pulled back out of the void.
+pub fn note_forced_arrival(player: PlayerId, target: [f64; 3]) {
+    arm_guard(player, target, true);
+}
+
+fn arm_guard(player: PlayerId, target: [f64; 3], force: bool) {
     let now = state::current_tick();
     state::with_materialize(|m| {
         let guard = m.guards.entry(player).or_insert(Guard {
             since: now,
             locked_since: None,
             calm: 0,
+            target: None,
+            force: false,
+            heal: None,
+            healed: false,
         });
         guard.since = now;
         guard.calm = 0;
+        guard.target = Some(target);
+        guard.force = guard.force || force;
+        guard.heal = None;
+        guard.healed = false;
     });
 }
 
@@ -657,10 +722,10 @@ fn push_priority(needs: &[Need]) {
 }
 
 fn tick_guards(server: &Server, world: &World, pitch: i32, now: u64) {
-    let ids: Vec<(PlayerId, u64, bool)> = state::with_materialize(|m| {
+    let ids: Vec<GuardRow> = state::with_materialize(|m| {
         m.guards
             .iter()
-            .map(|(&id, g)| (id, g.since, g.locked_since.is_some()))
+            .map(|(&id, g)| (id, g.since, g.locked_since.is_some(), g.force, g.target))
             .collect()
     })
     .unwrap_or_default();
@@ -668,7 +733,7 @@ fn tick_guards(server: &Server, world: &World, pitch: i32, now: u64) {
         return;
     }
     let interior_name = interior_world::world_name();
-    for (id, since, was_locked) in ids {
+    for (id, since, was_locked, force, target) in ids {
         let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(id)) else {
             state::with_materialize(|m| m.guards.remove(&id));
             continue;
@@ -689,8 +754,36 @@ fn tick_guards(server: &Server, world: &World, pitch: i32, now: u64) {
         let (Some(bx), Some(bz)) = (floor_i32(pos.0), floor_i32(pos.2)) else {
             continue;
         };
+        // A forced guard freezes at once: the player may be falling on their own screen already.
+        let mut was_locked = was_locked;
+        if force && !was_locked {
+            player.set_movement_locked(true);
+            state::with_materialize(|m| {
+                if let Some(g) = m.guards.get_mut(&id) {
+                    g.locked_since = Some(now);
+                }
+                m.stats.locks += 1;
+            });
+            was_locked = true;
+            debug!("player {id} frozen until the blocks around the destination were sent again");
+        }
+        // The teleport may not have been carried out yet: nothing is measured at the old place.
+        let arrived = target.is_none_or(|t| {
+            let (dx, dz) = (pos.0 - t[0], pos.2 - t[2]);
+            dx * dx + dz * dz <= HEAL_ARRIVAL_RADIUS * HEAL_ARRIVAL_RADIUS
+        });
+        if !arrived && now.saturating_sub(since) <= GUARD_ARRIVAL_WAIT_TICKS {
+            continue;
+        }
         let (needs, waiting) = arrival_needs(world, bx >> 4, bz >> 4, pitch);
         if !needs.is_empty() {
+            // Chunks are being written again: a re-send that was planned starts over afterwards.
+            state::with_materialize(|m| {
+                if let Some(g) = m.guards.get_mut(&id) {
+                    g.heal = None;
+                    g.healed = false;
+                }
+            });
             if !was_locked {
                 player.set_movement_locked(true);
                 state::with_materialize(|m| {
@@ -728,7 +821,29 @@ fn tick_guards(server: &Server, world: &World, pitch: i32, now: u64) {
             }
             continue;
         }
-        // Nothing to write around the player (right now).
+        // Nothing to write around the player (right now). A player who was frozen gets the cell
+        // blocks around them once more before the release: the writes above were broadcast while
+        // the chunk packets were still on their way, and a client drops block updates of chunks
+        // it does not have yet (it would then stand in the chunk as it was before the writes).
+        if was_locked {
+            let locked_for = state::with_materialize(|m| {
+                m.guards.get(&id).and_then(|g| g.locked_since).map(|t| now.saturating_sub(t))
+            })
+            .flatten()
+            .unwrap_or(0);
+            if locked_for > GUARD_MAX_LOCK_TICKS {
+                warn!("player {id} was frozen for {locked_for} ticks; releasing them");
+                player.set_movement_locked(false);
+                state::with_materialize(|m| m.guards.remove(&id));
+                continue;
+            }
+            if waiting {
+                continue; // chunks next to the player are still loading
+            }
+            if matches!(heal_step(world, &player, id, (bx >> 4, bz >> 4), pitch, now), HealState::Busy) {
+                continue;
+            }
+        }
         let calm = state::with_materialize(|m| {
             m.guards.get_mut(&id).map(|g| {
                 g.calm = g.calm.saturating_add(1);
@@ -738,7 +853,8 @@ fn tick_guards(server: &Server, world: &World, pitch: i32, now: u64) {
         .flatten()
         .unwrap_or(GUARD_CALM_TICKS);
         let settled = !waiting && calm >= GUARD_CALM_TICKS;
-        let gave_up = now.saturating_sub(since) > GUARD_ARRIVAL_WAIT_TICKS;
+        // A frozen player is only released by the rule above or by the lock cap.
+        let gave_up = !was_locked && now.saturating_sub(since) > GUARD_ARRIVAL_WAIT_TICKS;
         if settled || gave_up {
             if was_locked {
                 player.set_movement_locked(false);
@@ -747,6 +863,158 @@ fn tick_guards(server: &Server, world: &World, pitch: i32, now: u64) {
             state::with_materialize(|m| m.guards.remove(&id));
         }
     }
+}
+
+/// The cell blocks of every chunk within one chunk of `(pcx, pcz)`, as inclusive boxes.
+fn heal_boxes(pcx: i32, pcz: i32, pitch: i32) -> Vec<[i32; 6]> {
+    let mut boxes: Vec<[i32; 6]> = Vec::new();
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            let (cx, cz) = (pcx.saturating_add(dx), pcz.saturating_add(dz));
+            let (x0, z0) = (cx.saturating_mul(16), cz.saturating_mul(16));
+            let (x1, z1) = (x0.saturating_add(15), z0.saturating_add(15));
+            for cell in cells_of_chunk(cx, cz, pitch) {
+                let Some((_, geo)) = geo_for_cell(cell) else {
+                    continue;
+                };
+                let s = geo.scale;
+                if s <= 0 {
+                    continue;
+                }
+                for c in geo.assembly.cells() {
+                    let bx0 = geo.min[0].saturating_add(c.x.saturating_mul(s));
+                    let by0 = geo.min[1].saturating_add(c.y.saturating_mul(s));
+                    let bz0 = geo.min[2].saturating_add(c.z.saturating_mul(s));
+                    let (bx1, by1, bz1) = (
+                        bx0.saturating_add(s - 1),
+                        by0.saturating_add(s - 1),
+                        bz0.saturating_add(s - 1),
+                    );
+                    let (ax0, ax1) = (bx0.max(x0), bx1.min(x1));
+                    let (az0, az1) = (bz0.max(z0), bz1.min(z1));
+                    if ax0 <= ax1 && az0 <= az1 {
+                        boxes.push([ax0, by0, az0, ax1, by1, az1]);
+                    }
+                }
+            }
+        }
+    }
+    boxes
+}
+
+/// One tick of the re-send for the frozen player `id` standing in chunk `pchunk`: after
+/// [`HEAL_SETTLE_TICKS`] every non-air cell block of the 3x3 chunks is sent to that player as a
+/// block update (budgeted by time and packets), then [`HEAL_RELEASE_TICKS`] pass.
+fn heal_step(
+    world: &World,
+    player: &pumpkin_plugin_api::player::Player,
+    id: PlayerId,
+    pchunk: (i32, i32),
+    pitch: i32,
+    now: u64,
+) -> HealState {
+    let taken = state::with_materialize(|m| {
+        let g = m.guards.get_mut(&id)?;
+        if g.healed {
+            return None;
+        }
+        Some(g.heal.take())
+    })
+    .flatten();
+    let Some(taken) = taken else {
+        return HealState::Done; // healed already (or the guard is gone)
+    };
+    let mut heal = taken.unwrap_or_else(|| Heal {
+        at: now.saturating_add(HEAL_SETTLE_TICKS),
+        boxes: heal_boxes(pchunk.0, pchunk.1, pitch),
+        idx: 0,
+        cur: [0; 3],
+        started: false,
+        sent: 0,
+        done_at: None,
+    });
+    let put_back = |heal: Heal, healed: bool| {
+        state::with_materialize(|m| {
+            if let Some(g) = m.guards.get_mut(&id) {
+                if healed {
+                    g.healed = true;
+                    g.heal = None;
+                } else {
+                    g.heal = Some(heal);
+                }
+            }
+        });
+    };
+    if let Some(done) = heal.done_at {
+        if now.saturating_sub(done) >= HEAL_RELEASE_TICKS {
+            debug!("player {id}: {} block(s) around them were sent again", heal.sent);
+            put_back(heal, true);
+            return HealState::Done;
+        }
+        put_back(heal, false);
+        return HealState::Busy;
+    }
+    if now < heal.at {
+        put_back(heal, false);
+        return HealState::Busy;
+    }
+    // Bedrock clients are not sent raw Java packets: they only get the settle time.
+    let Some(java) = player.as_java() else {
+        heal.done_at = Some(now);
+        put_back(heal, false);
+        return HealState::Busy;
+    };
+    let start = Instant::now();
+    let deadline = start + HEAL_SLICE;
+    let mut packets: u32 = 0;
+    let mut reads: u32 = 0;
+    'outer: while let Some(b) = heal.boxes.get(heal.idx).copied() {
+        if !heal.started {
+            heal.cur = [b[0], b[1], b[2]];
+            heal.started = true;
+        }
+        // The chunk can unload under a frozen player only if they left: stop quietly.
+        if world.get_chunk(b[0] >> 4, b[2] >> 4).is_none() {
+            heal.idx += 1;
+            heal.started = false;
+            continue;
+        }
+        loop {
+            let [x, y, z] = heal.cur;
+            let state = world.get_block_state_id(BlockPos { x, y, z });
+            reads += 1;
+            if state != AIR_STATE {
+                java.send_packet(&ClientboundPacket::CBlockUpdate(CBlockUpdate {
+                    location: (x, y, z),
+                    state_id: i32::from(state),
+                }));
+                packets += 1;
+                heal.sent = heal.sent.saturating_add(1);
+            }
+            // Advance y, then z, then x.
+            if y < b[4] {
+                heal.cur[1] = y + 1;
+            } else if z < b[5] {
+                heal.cur = [x, b[1], z + 1];
+            } else if x < b[3] {
+                heal.cur = [x + 1, b[1], b[2]];
+            } else {
+                heal.idx += 1;
+                heal.started = false;
+                continue 'outer;
+            }
+            if packets >= HEAL_PACKETS_PER_TICK || (reads.is_multiple_of(256) && Instant::now() >= deadline) {
+                break 'outer;
+            }
+        }
+    }
+    let spent = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    state::with_tick(|t| t.exempt_ns = t.exempt_ns.saturating_add(spent));
+    if heal.idx >= heal.boxes.len() {
+        heal.done_at = Some(now);
+    }
+    put_back(heal, false);
+    HealState::Busy
 }
 
 fn floor_i32(v: f64) -> Option<i32> {
@@ -944,6 +1212,10 @@ fn observe_unguarded_players(server: &Server, world: &World, pitch: i32, now: u6
                         since: now,
                         locked_since: None,
                         calm: 0,
+                        target: None,
+                        force: false,
+                        heal: None,
+                        healed: false,
                     },
                 );
             });

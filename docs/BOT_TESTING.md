@@ -259,6 +259,7 @@ iteration of the plugin API, the scenario is **SKIPPED, loudly** (a `SKIP` line,
 | `place_refused` | a 2x1x1 jar placed where its second block is occupied: the refusal message twice, the item still held, then a normal placement once the obstacle is gone (the client-side re-sync of the hand needs a real client) |
 | `portal_touch_off` | default config (`transfer.players = false`): walking into the portal face and into the inner door wall moves nobody, the right-click still enters and leaves (`jar_portal` runs the touch behaviour with the key on) |
 | `preview_replace_occupied` | two bots: a jar is broken and placed again while the other bot is inside; the miniature (a gold block + the portal face) is drawn again for the bot outside, also after walking away and back |
+| `combine_occupied` | two bots: a jar is grown (attach) and shrunk (detach) while the other bot is inside; the occupant is frozen, gets the blocks around them again (floor + own build), stays an occupant; dropping below the floor puts them back |
 | `jar_scale8` | the lifecycle of `jar_lifecycle` with the real default `jar.scale = 8` (every other scenario runs on the harness base `jar.scale = 32`, which `scripts/bot-test.sh` writes unless the scenario names its own) |
 | `dh_disabled` | `distant-horizons.enabled=false`: no message at all |
 

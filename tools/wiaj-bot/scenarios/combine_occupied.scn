@@ -1,0 +1,52 @@
+# Owner report: "when a jar is made bigger while somebody is inside, the player inside sometimes
+# falls into the void". Two bots: this is the OUTSIDE player (WiajBot), the occupant (WiajBot2)
+# plays combine_occupied.bot2.
+#   A places a jar, B enters -> A attaches a second jar -> B is moved into the new cell, frozen,
+#   sent the blocks around them again and released; B is still an occupant
+#   B drops below the floor -> is put back
+#   A detaches the second part -> the same once more
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+expect_chat "SYNC_B_READY" 30s
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+cmd jar create
+expect_chat "Created a blank World Jar."
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+console tellraw @a "SYNC_A_PLACED"
+expect_chat "SYNC_B_INSIDE" 40s
+
+# --- grow it with the occupant inside
+hotbar 1
+expect_held "World in a Jar"
+move ~1.5 ~ ~-0.5
+wait 3t
+sneak on
+wait 2t
+use_on ~0 ~ ~-2 east
+expect_chat "Jar attached. Its interior is being prepared in the background."
+sneak off
+console tellraw @a "SYNC_A_ATTACHED"
+expect_chat "SYNC_B_GROWN_OK" 90s
+
+# --- shrink it with the occupant inside
+sneak on
+wait 2t
+break ~1 ~ ~-2 south 12
+expect_chat "Jar part detached. Its interior is being prepared in the background."
+sneak off
+console tellraw @a "SYNC_A_DETACHED"
+expect_chat "SYNC_B_SHRUNK_OK" 90s
+expect_no_log "ERROR"
