@@ -23,8 +23,7 @@ pub enum InteriorKey {
     Block([i32; 3]),
     /// The support block under assembly cell `cell`.
     Floor([i32; 3]),
-    /// A rectangle of the shell's inner surface on `side`, identified by the lowest cell it
-    /// touches; an odd `layer` is the portal of a sealed scene's door face (drawn in addition to
+    /// A rectangle of the shell's inner surface on `side` of assembly cell `cell`; an odd `layer` is the portal of a sealed scene's door face (drawn in addition to
     /// the black backing).
     Surface {
         /// Assembly cell.
@@ -288,8 +287,8 @@ mod tests {
     fn shared_faces_of_a_two_cell_assembly_are_skipped() {
         let a = JarAssembly::rectangle(2, 1).unwrap();
         let s = build_surfaces(&a, 4, [8, 4, 4], None, &states(), false);
-        // one room: 2 ends + 4 long faces (the faces of the two cells are merged)
-        assert_eq!(s.len(), 6);
+        // 2 ends + 4 walls per cell: every cell has its own glass per wall
+        assert_eq!(s.len(), 10);
         let keys: HashSet<InteriorKey> = s.iter().map(|i| i.key).collect();
         assert_eq!(keys.len(), s.len());
     }

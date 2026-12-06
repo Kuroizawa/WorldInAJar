@@ -280,13 +280,14 @@ pub struct InnerFace {
     pub b: [i32; 2],
     /// Part of the door face of the door cell.
     pub door: bool,
-    /// Lowest assembly cell the rectangle touches (identity).
+    /// The assembly cell the rectangle belongs to.
     pub cell: [i32; 3],
 }
 
 /// The inner surface of the barrier shell of `assembly` at scale `s`, as non-overlapping
-/// rectangles (merged as far as they form rectangles; the door face of the door cell is kept
-/// apart), sorted by wall, plane and position.
+/// rectangles, sorted by wall, plane and position. Rectangles are merged **within one cell
+/// only**: every jar of a combined jar keeps its own face per wall (one glass each, never one
+/// glass stretched over several jars).
 ///
 /// The shell is one block thick on every face of a cell that has no neighbouring cell. Each cell
 /// is cut into 3 x 3 x 3 boxes at `1` and `S - 1`; a box is barrier when it lies in such a face
@@ -382,14 +383,13 @@ pub fn inner_faces(assembly: &JarAssembly, s: i32, door: Option<([i32; 3], Side)
                 let (Some(p), Some(q)) = (out.get(i).copied(), out.get(j).copied()) else {
                     break;
                 };
-                let same = p.side == q.side && p.plane == q.plane && p.door == q.door && (!p.door || p.cell == q.cell);
+                let same = p.side == q.side && p.plane == q.plane && p.cell == q.cell;
                 let along_a = p.b == q.b && (p.a[1] == q.a[0] || q.a[1] == p.a[0]);
                 let along_b = p.a == q.a && (p.b[1] == q.b[0] || q.b[1] == p.b[0]);
                 if same && (along_a || along_b) {
                     if let Some(t) = out.get_mut(i) {
                         t.a = [p.a[0].min(q.a[0]), p.a[1].max(q.a[1])];
                         t.b = [p.b[0].min(q.b[0]), p.b[1].max(q.b[1])];
-                        t.cell = p.cell.min(q.cell);
                     }
                     out.swap_remove(j);
                     merged = true;
@@ -1279,16 +1279,16 @@ mod tests {
     }
 
     #[test]
-    fn walls_of_joined_cells_merge_and_the_total_area_is_the_room_surface() {
-        // 2 x 1 along x, S = 8: room 14 x 6 x 6 -> 2 ends + 4 long faces.
+    fn every_cell_of_a_combined_jar_keeps_its_own_face_per_wall() {
+        // 2 x 1 along x, S = 8: room 14 x 6 x 6 -> 2 ends + 4 walls of each of the two cells.
         let a = JarAssembly::rectangle(2, 1).unwrap();
-        let f = inner_faces(&a, 8, None);
-        assert_eq!(f.len(), 6, "{f:?}");
+        let f = inner_faces(&a, 8, Some(([0, 0, 0], Side::South)));
+        assert_eq!(f.len(), 10, "{f:?}");
         let area: i32 = f.iter().map(|x| (x.a[1] - x.a[0]) * (x.b[1] - x.b[0])).sum();
         assert_eq!(area, 2 * 36 + 4 * 14 * 6);
-        // The door face of the door cell stays its own rectangle.
-        let f = inner_faces(&a, 8, Some(([0, 0, 0], Side::South)));
-        assert_eq!(f.len(), 7);
+        // No face reaches into the other cell: the long walls end at the joint (x = 8).
+        let north: Vec<[i32; 2]> = f.iter().filter(|x| x.side == Side::North).map(|x| x.a).collect();
+        assert_eq!(north, vec![[1, 8], [8, 15]]);
         let door = f.iter().find(|x| x.door).unwrap();
         assert_eq!((door.side, door.plane, door.a, door.b), (Side::South, 7, [1, 8], [1, 7]));
     }

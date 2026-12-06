@@ -36,7 +36,8 @@
   corners, where they crossed each other; the floor glass stood 0.08 above the floor. Each wall,
   the floor and the ceiling is now one flat glass face covering only the inner faces of the
   barrier blocks (1 to S - 1), so the faces meet at their edges and nothing overlaps in a corner.
-  Joined cells share one face per wall; the joints of L-shaped jars are covered. The portal is a
+  Every jar of a combined jar keeps its own glass per wall (nothing is stretched over several
+  jars); the joints of L-shaped jars are covered. The portal is a
   flat face on the door wall.
 
 - **The jar no longer looks raised when looking out.** Outside blocks were drawn one interior
