@@ -15,7 +15,17 @@
   clogged. Without an online carrier the clogged answer stays. `/jar admin exit` is unchanged: it
   is the forced way out. Scenario `spectate_follow` round 3.
 
+- **The miniature inside a jar came back for nobody while somebody was inside any jar.** The
+  exterior and the interior view shared one "seen since" table and each pass erased the other's
+  entries: a player outside who was not already looking at a miniature (after the jar was broken
+  and placed again, after walking away and back, after joining) was never shown one. Each view
+  has its own table now. Scenario `preview_replace_occupied`.
+
 ### Changed
+
+- **New jars are 8 blocks wide inside instead of 32** (`jar.scale` default `8`, a 6 x 6 x 6 room
+  per glass block; minimum lowered from 16 to 8). Existing jars and existing `config.toml` files
+  keep their value: set `scale = 8` under `[jar]` to get the new default on an existing server.
 
 - **Walking into a portal no longer moves players by default.** New key `transfer.players`
   (default `false`, live with `/jar reload`): only a right-click on the portal enters or leaves a

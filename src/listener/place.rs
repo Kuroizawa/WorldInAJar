@@ -127,7 +127,7 @@ fn handle_glass(server: &Server, mut event: EventData<BlockPlaceEvent>) -> Event
         return event;
     };
 
-    // Step 4: item scale (clamped 16..=256).
+    // Step 4: item scale (clamped 8..=256).
     let mut scale = items::jar_scale(&stack);
 
     // Step 5: record bound to the item id, if the repository knows it.

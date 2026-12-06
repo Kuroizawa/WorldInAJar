@@ -110,7 +110,7 @@ pub const PORTAL_SIDE_MATERIAL: &str = "minecraft:purple_stained_glass_pane";
 /// Minimum clamped item scale (`16`).
 ///
 /// Java: `JarItems.scale` / `JarItems.create`.
-pub const MIN_ITEM_SCALE: i32 = 16;
+pub const MIN_ITEM_SCALE: i32 = 8;
 
 /// Maximum clamped item scale (`256`).
 ///
@@ -303,7 +303,7 @@ pub fn item_epoch_from_int(raw: Option<i32>) -> u32 {
     raw.and_then(|v| u32::try_from(v).ok()).unwrap_or(0)
 }
 
-/// Clamps an item scale to `16..=256`.
+/// Clamps an item scale to `8..=256` (Java: `16..=256`; the port allows smaller rooms).
 ///
 /// Java: `JarItems.scale` / `JarItems.create`.
 #[must_use]
@@ -401,8 +401,9 @@ mod tests {
     // Spec §17 #4 & #39: Records keep unclamped scale while item scale clamps to 16..=256
     #[test]
     fn quirk_record_scale_unclamped_vs_item_scale_clamped() {
-        assert_eq!(clamp_item_scale(-10), 16);
-        assert_eq!(clamp_item_scale(15), 16);
+        assert_eq!(clamp_item_scale(-10), 8);
+        assert_eq!(clamp_item_scale(7), 8);
+        assert_eq!(clamp_item_scale(8), 8);
         assert_eq!(clamp_item_scale(16), 16);
         assert_eq!(clamp_item_scale(32), 32);
         assert_eq!(clamp_item_scale(256), 256);

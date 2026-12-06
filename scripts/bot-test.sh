@@ -133,7 +133,11 @@ fi
 write_scenario_config() {
   local scn="$1" dir="$OUT/plugins/data/WorldInAJar" lines
   lines="$(grep -E '^#[[:space:]]*config:' "$scn" | sed -E 's/^#[[:space:]]*config:[[:space:]]*//' || true)"
-  [ -n "$lines" ] || return 0
+  # The scenarios' coordinates were written for jars of scale 32 (the default until 1.1.1): that
+  # stays the base of every run unless a scenario names its own jar.scale.
+  if ! printf '%s\n' "$lines" | grep -q '^jar\.scale='; then
+    lines="$(printf 'jar.scale=32\n%s' "$lines")"
+  fi
   mkdir -p "$dir"
   printf '%s\n' "$lines" | awk -F= '{
       key=$1; val=substr($0, length($1)+2); n=split(key, parts, ".");

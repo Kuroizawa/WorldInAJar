@@ -258,6 +258,8 @@ iteration of the plugin API, the scenario is **SKIPPED, loudly** (a `SKIP` line,
 | `dh_real` | the real support plugin: link ready, one renewed policy. Needs a build of the fork whose plugin API matches the server (the WIT pin of its branch `fix/pumpkin-0.2.2-pins` merged in), copied to `target/dh-plugin/`; a build the server refuses makes the scenario **SKIPPED**, loudly |
 | `place_refused` | a 2x1x1 jar placed where its second block is occupied: the refusal message twice, the item still held, then a normal placement once the obstacle is gone (the client-side re-sync of the hand needs a real client) |
 | `portal_touch_off` | default config (`transfer.players = false`): walking into the portal face and into the inner door wall moves nobody, the right-click still enters and leaves (`jar_portal` runs the touch behaviour with the key on) |
+| `preview_replace_occupied` | two bots: a jar is broken and placed again while the other bot is inside; the miniature (a gold block + the portal face) is drawn again for the bot outside, also after walking away and back |
+| `jar_scale8` | the lifecycle of `jar_lifecycle` with the real default `jar.scale = 8` (every other scenario runs on the harness base `jar.scale = 32`, which `scripts/bot-test.sh` writes unless the scenario names its own) |
 | `dh_disabled` | `distant-horizons.enabled=false`: no message at all |
 
 Selftest commands used: `jar selftest voice`, `jar selftest dh` (the `SELFTEST VOICE …` / `SELFTEST DH …` lines), `jar selftest containment_ring_safe`.

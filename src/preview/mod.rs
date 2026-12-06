@@ -85,6 +85,7 @@ pub fn forget_player(player: PlayerId, quit: bool) {
         exterior::detach_viewer(p, player);
         interior::detach_viewer(p, player);
         p.candidates.remove(&player);
+        p.interior_candidates.remove(&player);
         if quit {
             p.java.remove(&player);
             p.quiet_until.remove(&player);
@@ -110,6 +111,7 @@ pub fn prepare_player_transition(player: PlayerId) {
         exterior::detach_viewer(p, player);
         interior::detach_viewer(p, player);
         p.candidates.remove(&player);
+        p.interior_candidates.remove(&player);
         p.quiet_until
             .insert(player, now.saturating_add(exterior::TRANSITION_QUIET_TICKS));
     });
@@ -129,6 +131,7 @@ pub fn on_reload() {
         exterior::drop_all_scenes(p);
         interior::drop_all(p);
         p.candidates.clear();
+        p.interior_candidates.clear();
     });
     mirrors::on_reload();
     outside::on_reload();

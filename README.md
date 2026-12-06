@@ -132,7 +132,7 @@ afterwards, *restart* needs a server restart.
 | Key | Default | Applies | Meaning |
 |---|---|---|---|
 | `entity-preview` | `"manequeen"` | – | Accepted and ignored: there is one preview backend (`"mannequin"` and `"protocol"` are accepted with a warning). |
-| `jar.scale` | `32` | new | Edge length of a new jar's interior in blocks (the item clamps 16–256). Existing jars keep theirs. Previewed *entities* are limited by the game's scale attribute to 1/16–16. |
+| `jar.scale` | `8` | new | Edge length of a new jar's interior in blocks (the item clamps 8–256; the Paper plugin's default was 32). Existing jars keep theirs. Previewed *entities* are limited by the game's scale attribute to 1/16–16. |
 | `jar.max-combined-size` | `9` | live | Largest width/height/depth, in glass blocks, of a combined jar. |
 | `jar.last-holder-minutes` | `5` | live | Minutes a player must continuously hold a jar to become its recall holder (`/jar back`). |
 | `isolation.teleports` | `true` | live | Block teleports that cross the jar boundary (commands, pearls, other plugins); outside→inside is redirected to the real jar, inside→outside is cancelled. |

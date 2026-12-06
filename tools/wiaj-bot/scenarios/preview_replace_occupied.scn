@@ -1,0 +1,55 @@
+# Owner report: "after breaking the jar and putting it back the miniature inside it was gone, also
+# after walking away and coming back". Two bots: this is the OUTSIDE player (WiajBot), the occupant
+# (WiajBot2) plays preview_replace_occupied.bot2.
+#   A places a jar, B enters and builds a gold block -> A sees gold + the portal face
+#   A breaks the jar with B inside, picks it up -> nothing is drawn
+#   A places it again -> gold + portal face are drawn again
+#   A walks away and comes back -> drawn again
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+expect_chat "SYNC_B_READY" 30s
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+console tellraw @a "SYNC_A_PLACED"
+expect_chat "SYNC_B_BUILT" 40s
+expect_display_block gold_block == 1 8s
+expect_entities block_display == 2
+
+# --- break it with the occupant inside
+mark
+break ~0 ~ ~-2 south 12
+expect_entities block_display == 0 5s
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+hotbar_find "World in a Jar"
+wait 2s
+
+# --- put it back
+move ~0.5 ~ ~0.5
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+expect_display_block gold_block == 1 8s
+expect_entities block_display == 2
+
+# --- away and back
+walk $outside:0,0,12 0.5
+expect_entities block_display == 0 5s
+walk $outside:0,0,0 0.5
+expect_display_block gold_block == 1 8s
+expect_entities block_display == 2
+console tellraw @a "SYNC_A_DONE"
+expect_no_log "ERROR"

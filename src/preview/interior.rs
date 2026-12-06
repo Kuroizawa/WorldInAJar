@@ -597,7 +597,7 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64) {
     // 2. Who may be shown now (Java known, not in a transition, seen as a candidate before).
     let mut to_check: Vec<PlayerId> = Vec::new();
     let eligible: Vec<(PlayerId, JarId, [f64; 3])> = state::with_preview(|p| {
-        p.candidates.retain(|pid, _| occupants.iter().any(|o| o.0 == *pid) || p.layer.viewer_world(*pid).is_some());
+        p.interior_candidates.retain(|pid, _| occupants.iter().any(|o| o.0 == *pid));
         let mut out = Vec::new();
         for &(pid, jid, pos) in &occupants {
             let already = p.interior.scenes.get(&jid).is_some_and(|s| s.viewers.contains(&pid));
@@ -608,7 +608,7 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64) {
             if p.quiet_until.get(&pid).is_some_and(|until| *until > now) {
                 continue;
             }
-            let first = *p.candidates.entry(pid).or_insert(now);
+            let first = *p.interior_candidates.entry(pid).or_insert(now);
             if first == now {
                 continue;
             }

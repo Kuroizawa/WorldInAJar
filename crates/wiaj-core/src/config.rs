@@ -47,12 +47,13 @@ enabled = true
 # Render distance in chunks for the interior world; 0 = no LODs there.
 interior-render-distance = 0
 
-# Interior edge length in blocks. Existing jars retain the scale they were created with.
+# Interior edge length in blocks (8..256). Existing jars retain the scale they were created with.
+# The default 8 gives a 6 x 6 x 6 room behind each glass block; the Paper plugin used 32.
 # Note: previewed players/entities are resized with Minecraft's scale attribute, which the
 # game clamps to 1/16..16 on every client. With scale above 16, blocks still scale fully
 # but previewed entities cap at 16x (and miniatures at 1/16th).
 [jar]
-scale = 32
+scale = 8
 # Maximum exterior width, height, or depth, in glass blocks, for attached jar assemblies.
 # Horizontal size is also constrained by interior.allocation-stride; height is constrained
 # by the interior world's build limit.
@@ -278,7 +279,7 @@ impl Default for DistantHorizonsConfig {
 /// Java: `config.yml` `jar.*`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JarConfig {
-    /// Interior edge length in blocks (`jar.scale`, default `32`, clamped `16..=256`).
+    /// Interior edge length in blocks (`jar.scale`, default `8`, clamped `8..=256`).
     pub scale: i32,
     /// Maximum exterior dimension in glass blocks (`jar.max-combined-size`, default `9`, `>= 1`).
     pub max_combined_size: i32,
@@ -293,7 +294,7 @@ pub struct JarConfig {
 impl Default for JarConfig {
     fn default() -> Self {
         Self {
-            scale: 32,
+            scale: 8,
             max_combined_size: 9,
             last_holder_minutes: 5.0,
         }
@@ -663,7 +664,7 @@ impl Config {
         if diff < 1 { 1 } else { diff }
     }
 
-    /// Configured jar scale clamped to `16..=256`.
+    /// Configured jar scale clamped to `8..=256`.
     ///
     /// Java: `JarItems.create` / `JarItems.scale`.
     #[must_use]
@@ -789,7 +790,7 @@ fn parse_jar(tbl: &Table, out: &mut JarConfig, warnings: &mut Vec<String>) {
     for (k, v) in tbl {
         match k.as_str() {
             "scale" => {
-                out.scale = parse_i32(v, "jar.scale", def.scale, warnings).clamp(16, 256);
+                out.scale = parse_i32(v, "jar.scale", def.scale, warnings).clamp(crate::item_codec::MIN_ITEM_SCALE, 256);
             }
             "max-combined-size" => {
                 out.max_combined_size =

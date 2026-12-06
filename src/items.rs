@@ -198,7 +198,7 @@ pub fn jar_id(stack: &ItemStack) -> Option<JarId> {
     classify(stack).fresh_id()
 }
 
-/// Returns the clamped scale (`16..=256`) stored on a jar item, falling back to config `jar.scale`.
+/// Returns the clamped scale (`8..=256`) stored on a jar item, falling back to config `jar.scale`.
 #[must_use]
 pub fn jar_scale(stack: &ItemStack) -> i32 {
     let fallback = item_codec::clamp_item_scale(state::config().jar.scale);

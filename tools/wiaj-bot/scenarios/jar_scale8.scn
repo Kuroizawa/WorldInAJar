@@ -1,0 +1,78 @@
+# The default jar scale since 1.1.1: an 8-block room (6 x 6 x 6 open). The whole lifecycle of
+# jar_lifecycle.scn with the real default instead of the harness base of 32.
+# config: jar.scale=8
+
+wait 1s                                   # let the spawn chunks arrive
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+# A flat, clear 11x11 work area so the test does not depend on terrain.
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t                                   # commands of one player may run out of order
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]                  # drops of the destroyed vegetation (seeds ...) must not be auto-collected into the hotbar
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+
+# --- create
+cmd jar create
+expect_chat "Created a blank World Jar."
+expect_held "World in a Jar"
+
+# --- place: right-click the top of the stone 2 blocks north
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed. Right-click the side facing you to enter."
+expect_held_empty
+soft expect_block ~0 ~ ~-2 glass
+
+# --- enter: right-click the portal face (the south face, facing the bot)
+mark
+use_on ~0 ~ ~-2 south
+expect_world_change
+expect_far $outside 64
+wait 10t
+print_state
+cmd jar admin info
+expect_chat "State: placed at"
+expect_chat "scale: 8"
+expect_chat "Respawn point: not set"
+expect_chat "Occupants: {bot}"
+
+# --- leave with /jar exit
+cmd jar exit
+expect_world_change
+expect_near ~0.5 ~ ~-0.5 2.5
+wait 10t
+print_state
+
+# --- break the jar (survival, bare hand) and pick the item up again
+mark
+break ~0 ~ ~-2 south 12
+soft expect_block ~0 ~ ~-2 air
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_inv "World in a Jar"
+print_state
+
+# --- inventory handling of the jar item: move it with two clicks, drop it (Q), pick it up
+click 0 36 0 0                            # pick up the stack from hotbar slot 0 (window slot 36)
+click 0 9 0 0                             # put it into the first main-inventory slot
+expect_slot 9 "World in a Jar"
+expect_slot 36 empty
+click 0 9 0 0
+click 0 36 0 0
+expect_held "World in a Jar"
+mark
+drop
+expect_item_entity ~0.5 ~1 ~-1 4
+expect_held_empty
+cmd clear {bot} minecraft:glass 0         # count only: the server agrees the jar is gone
+expect_chat "No items were found"
+pickup 6 6s                               # thrown items can be picked up after 2 s
+expect_held "World in a Jar"
+cmd clear {bot} minecraft:glass 0
+expect_chat "Found 1 matching item(s)"
+expect_connected 1s

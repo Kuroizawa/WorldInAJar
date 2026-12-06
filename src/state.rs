@@ -431,6 +431,11 @@ pub struct PreviewState {
     /// scene one viewer-tick after it became a candidate, so a joining client is never sent
     /// entities before it finished loading).
     pub candidates: HashMap<PlayerId, u64>,
+    /// The same for the interior view (first tick an occupant was seen). Separate from
+    /// `candidates`: each viewer pass prunes its own map to its own candidates, and a shared map
+    /// made the two passes erase each other's entries, so with somebody inside any jar a player
+    /// outside was never shown a miniature again (and the other way round).
+    pub interior_candidates: HashMap<PlayerId, u64>,
     /// Players that must not be shown anything before this tick (respawn / world change).
     pub quiet_until: HashMap<PlayerId, u64>,
     /// Java check memo: `true` = Java player, `false` = Bedrock (never a viewer).
@@ -456,6 +461,7 @@ impl PreviewState {
             && self.interior.is_idle()
             && self.layer.is_idle()
             && self.candidates.is_empty()
+            && self.interior_candidates.is_empty()
             && self.quiet_until.is_empty()
     }
 }

@@ -1,0 +1,18 @@
+# The OCCUPANT (WiajBot2) of preview_replace_occupied.scn. See there.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+console tellraw @a "SYNC_B_READY"
+anchor
+expect_chat "SYNC_A_PLACED" 60s
+move ~0.5 ~ ~0.5
+wait 10t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+cmd setblock ~-4 ~ ~ minecraft:gold_block
+wait 30t
+console tellraw @a "SYNC_B_BUILT"
+expect_chat "SYNC_A_DONE" 90s
+expect_connected 1s
