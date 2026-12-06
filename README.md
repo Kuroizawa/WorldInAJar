@@ -137,6 +137,7 @@ afterwards, *restart* needs a server restart.
 | `jar.last-holder-minutes` | `5` | live | Minutes a player must continuously hold a jar to become its recall holder (`/jar back`). |
 | `isolation.teleports` | `true` | live | Block teleports that cross the jar boundary (commands, pearls, other plugins); outside→inside is redirected to the real jar, inside→outside is cancelled. |
 | `isolation.respawns` | `true` | live | Deaths inside a jar respawn inside it; a bed inside sets a per-jar respawn point. |
+| `transfer.players` | `false` | live | Players enter and leave a jar by walking into its portal. Off: only a right-click on the portal does. Inside a carried jar, walking into the portal watches the outside through the carrier; nobody is thrown out. |
 | `transfer.mobs` | `true` | live | Mobs that walk through a portal are re-created on the other side. |
 | `transfer.mob-blacklist` | villager, wandering trader, ender dragon, wither | live | Mob types that never go through. |
 | `interior.world` | `"world_in_a_jar"` | restart | Name of the shared interior world. |

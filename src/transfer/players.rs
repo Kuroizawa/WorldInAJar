@@ -21,10 +21,9 @@ use tracing::{debug, warn};
 use wiaj_core::face::Face;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::layout::CellLayout;
-use wiaj_core::record::JarRecord;
 use wiaj_core::sessions::Session;
 use wiaj_core::transfer::{
-    APPROACH_EPSILON, CARRIED_EXIT_LIFT, InteriorDoor, PLAYER_HEIGHT, PLAYER_WIDTH, box_contains,
+    APPROACH_EPSILON, InteriorDoor, PLAYER_HEIGHT, PLAYER_WIDTH, box_contains,
     exterior_scan_box, inside_destination, outside_destination, outward_progress, outward_velocity,
     synthetic_previous, within_exterior_window, within_interior_window,
 };
@@ -32,7 +31,7 @@ use wiaj_core::transfer::{
 use crate::interior::{self, policy, world};
 use crate::state::{self, PlayerSnapshot};
 use crate::tick::{self, Budget};
-use crate::{carrier, hooks};
+use crate::hooks;
 
 /// Ticks after a cross-world transfer when the preserved velocity is re-applied (the detached
 /// teleport has completed by then).
@@ -70,6 +69,21 @@ struct InteriorInfo {
 // UPSTREAM V9: no cheap player move event: per-tick position polling (missing)
 /// Tick phase: polls walk-through candidates every tick.
 pub fn tick_walkthrough(server: &Server, _budget: &mut Budget) {
+    // `transfer.players` (default off, live): without it nobody is moved by touching a portal.
+    // Velocities of transfers made before a reload are still handed back.
+    if !state::config().transfer.players {
+        let has_state = state::with_transfer(|t| !t.pending_velocity.is_empty() || !t.prev.is_empty())
+            .unwrap_or(false);
+        if has_state {
+            let mut stats = PhaseStats::default();
+            apply_pending_velocity(server, state::current_tick(), &mut stats);
+            state::with_transfer(|t| {
+                t.prev.clear();
+                t.cooldowns.purge(u64::MAX);
+            });
+        }
+        return;
+    }
     let has_sessions = state::with_sessions(|s| !s.is_empty()).unwrap_or(false);
     let has_portals = state::with_repo(|r| r.has_placed_portals()).unwrap_or(false);
     let has_pending = state::with_transfer(|t| !t.pending_velocity.is_empty()).unwrap_or(false);
@@ -405,8 +419,22 @@ fn transfer_outside(
         }
         (rec.world().to_owned(), dest, snap.yaw, snap.pitch)
     } else {
-        transfer_from_carried_jar_destination(server, &rec, stats)
-            .unwrap_or_else(|| (String::new(), [0.0; 3], 0.0, 0.0))
+        // A carried jar has no door to walk out of. Java threw the player out next to the carrier
+        // (spec03 §B.8); the owner decided that an occupant stays locked inside and watches the
+        // outside instead: the same follow mode as a right-click on the exit wall. Without an
+        // online carrier nothing happens. The cooldown keeps a player who keeps pushing against
+        // the wall from asking again every tick.
+        state::with_transfer(|t| t.cooldowns.mark(snap.id, now));
+        stats.host_calls = stats.host_calls.saturating_add(TELEPORT_CALLS);
+        match crate::hooks::spectator::try_start(server, &player, &rec) {
+            crate::spectator::SpectatorStart::Started => {
+                debug!("walk-through: {} watches the carrier of jar {jar_id}", snap.name);
+            }
+            // Silent: a player leaning on the wall (or flying through it in spectator mode) must
+            // not be told so every cooldown.
+            crate::spectator::SpectatorStart::Unavailable | crate::spectator::SpectatorStart::NoCarrier => {}
+        }
+        return;
     };
     if world_name.is_empty() {
         return;
@@ -421,25 +449,6 @@ fn transfer_outside(
     interior::service::maybe_finalize_if_empty(server, jar_id, rec.cell());
     tick::run_later(2, crate::tick::Job::AfterTransition { player: snap.id, jars: vec![jar_id] });
     debug!("walk-through: {} left jar {jar_id} to {world_name} {dest:?}", snap.name);
-}
-
-/// `transferFromCarriedJar` destination (spec03 §B.8): the carrier location (or the fallback)
-/// lifted by 0.2, facing like the carrier.
-fn transfer_from_carried_jar_destination(
-    server: &Server,
-    rec: &JarRecord,
-    stats: &mut PhaseStats,
-) -> Option<(String, [f64; 3], f32, f32)> {
-    stats.host_calls = stats.host_calls.saturating_add(3);
-    let anchor = carrier::find_exit_carrier(server, rec.id())
-        .map(|c| c.location)
-        .or_else(|| carrier::ring_safe_fallback(server, rec))?;
-    Some((
-        anchor.world,
-        [anchor.pos[0], anchor.pos[1] + CARRIED_EXIT_LIFT, anchor.pos[2]],
-        anchor.yaw,
-        anchor.pitch,
-    ))
 }
 
 fn read_velocity_of(player: &pumpkin_plugin_api::Player, stats: &mut PhaseStats) -> Option<[f64; 3]> {

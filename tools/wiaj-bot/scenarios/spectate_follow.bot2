@@ -97,10 +97,12 @@ expect_chat "You returned inside the jar."
 expect_gamemode survival
 console tellraw @a "SYNC_B_RETURNED3"
 
-# --- round 4: the carrier places the jar
+# --- round 4: walking into the exit wall of a carried jar (transfer.players on) follows the
+#     carrier too, it never throws the occupant out; then the carrier places the jar
 wait 10t
 mark
-use_on $inside:0,1,1.5 north
+walk $inside:0,0,3 0.1
+expect_chat "You are now inside the player carrying this jar. Sneak to return."
 expect_gamemode spectator
 expect_world_change
 wait 10t

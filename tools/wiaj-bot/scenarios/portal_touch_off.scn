@@ -1,0 +1,55 @@
+# Default configuration (transfer.players = false): touching a portal moves nobody.
+#   walk into the portal face of a placed jar -> still outside
+#   right-click the portal -> inside; walk into the inner door wall -> still inside
+#   right-click the inner door wall -> outside again
+#   /jar reload with transfer.players = true is covered by jar_portal.scn (the key is live)
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]                  # drops of the destroyed vegetation (seeds ...) must not be auto-collected into the hotbar
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+
+# --- walking into the portal face does nothing
+move ~0.5 ~ ~1.5
+wait 5t
+mark
+walk ~0.5 ~ ~-1.9 0.2
+expect_no_world_change 2s
+expect_near $outside 3
+
+# --- the right-click still enters
+move ~0.5 ~ ~0.5
+wait 3t
+use_on ~0 ~ ~-2 south
+expect_world_change
+expect_far $outside 64
+wait 10t
+save_pos inside
+
+# --- walking into the inner door wall does nothing
+mark
+walk $inside:0,0,1.2 0.1                # 0.3 before the inner door wall, where a real client collides
+expect_no_world_change 2s
+move $inside                              # the bot has no collision: it walked through the wall
+wait 10t
+cmd jar admin info
+expect_chat "State: placed at"
+
+# --- the right-click on the inner door wall still leaves
+use_on $inside:0,1,1.5 north
+expect_world_change
+expect_near $outside 3
+expect_no_log "ERROR"

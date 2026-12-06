@@ -6,6 +6,7 @@
 #
 # The bot has no physics/collision: walks must stop where a real client would collide
 # (0.3 blocks before a wall). Interior offsets below are relative to the saved arrival point.
+# config: transfer.players=true
 
 wait 1s
 console op {bot}

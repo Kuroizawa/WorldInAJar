@@ -11,6 +11,7 @@
 #   round 5: A picks the jar up again and quits while carrying -> B is returned
 # The bot looks north (-Z); the jar stands 2 blocks north of the anchor.
 
+# config: transfer.players=true
 wait 1s
 console op {bot}
 expect_chat "Made {bot} a server operator"

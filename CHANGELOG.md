@@ -15,6 +15,16 @@
   clogged. Without an online carrier the clogged answer stays. `/jar admin exit` is unchanged: it
   is the forced way out. Scenario `spectate_follow` round 3.
 
+### Changed
+
+- **Walking into a portal no longer moves players by default.** New key `transfer.players`
+  (default `false`, live with `/jar reload`): only a right-click on the portal enters or leaves a
+  jar. Set it to `true` for the old touch behaviour. Mobs and items are not affected.
+- **Nobody is thrown out of a carried jar by touch.** With `transfer.players = true`, walking
+  into the portal of a jar that someone carries starts watching the outside through the carrier
+  (the follow mode of the right-click); without an online carrier nothing happens. The Paper
+  plugin put the occupant next to the carrier here.
+
 ### Verified
 
 - The real `DistantHorizonsSupportPumpkin` plugin (fork build with the plugin API pinned to the

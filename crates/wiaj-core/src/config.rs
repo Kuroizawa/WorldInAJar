@@ -73,8 +73,13 @@ teleports = true
 # rules apply everywhere.
 respawns = true
 
-# Entities walking or flying through a jar's portal (players always go through).
+# Entities walking or flying through a jar's portal.
 [transfer]
+# Players enter and leave a jar by walking into its portal (touch). Off by default: a jar is
+# entered and left with a right-click on the portal, and nobody is moved by accident. Inside a
+# carried jar, walking into the portal starts watching the outside through the carrier (as the
+# right-click does); nobody is thrown out of a carried jar.
+players = false
 # Re-create non-player mobs on the other side of a portal. The host cannot move a mob between
 # worlds, so the mob is copied (name, health, equipment, age, colour, owner, ...) and the
 # original removed. Lost on the way: villager trades, wolf/cat variants, potion effects, UUID.
@@ -318,6 +323,8 @@ impl Default for IsolationConfig {
 /// `[transfer]` configuration section (Plan 08 B2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferConfig {
+    /// Players go through a portal by walking into it (`transfer.players`, default `false`).
+    pub players: bool,
     /// Re-create non-player mobs through portals (`transfer.mobs`, default `true`).
     pub mobs: bool,
     /// Entity types that never transfer (`transfer.mob-blacklist`).
@@ -327,6 +334,7 @@ pub struct TransferConfig {
 impl Default for TransferConfig {
     fn default() -> Self {
         Self {
+            players: false,
             mobs: true,
             mob_blacklist: vec![
                 "minecraft:villager".to_owned(),
@@ -1063,6 +1071,7 @@ fn parse_transfer(tbl: &Table, out: &mut TransferConfig, warnings: &mut Vec<Stri
     let def = TransferConfig::default();
     for (k, v) in tbl {
         match k.as_str() {
+            "players" => out.players = parse_bool(v, "transfer.players", def.players, warnings),
             "mobs" => out.mobs = parse_bool(v, "transfer.mobs", def.mobs, warnings),
             "mob-blacklist" => match v.as_array() {
                 Some(items) => {
@@ -1319,6 +1328,11 @@ heads = "yes"
     fn transfer_section_defaults_and_overrides() {
         let cfg = Config::default();
         assert!(cfg.transfer.mobs);
+        assert!(!cfg.transfer.players, "walking through a portal is opt-in");
+        let (on, w) = Config::from_toml("[transfer]\nplayers = true\n").unwrap();
+        assert!(on.transfer.players && w.is_empty());
+        let (bad, w) = Config::from_toml("[transfer]\nplayers = 3\n").unwrap();
+        assert!(!bad.transfer.players && w.len() == 1);
         assert_eq!(
             cfg.transfer.mob_blacklist,
             vec![

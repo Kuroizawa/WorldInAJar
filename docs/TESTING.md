@@ -1810,3 +1810,14 @@ applying to relayed voice, and that a Distant Horizons client stops drawing LODs
    1.1.1 it vanished from the hotbar until the slot was clicked).
 2. Repeat the click five times quickly. Expected: still exactly one jar in the hand.
 3. Remove the obstacle and place it. Expected: `Jar placed.` and the hand is empty.
+
+## 1.1.1 — touch transfer is optional (manual, real client)
+
+1. Default config. Walk into the portal of a placed jar. Expected: you bump into the glass, nothing
+   happens. Right-click it: you are inside. Walk into the inner door wall: nothing. Right-click it:
+   you are outside.
+2. `transfer.players = true` in `config.toml`, `/jar reload`. Expected: walking into the portal
+   enters, walking into the inner door wall leaves.
+3. Still on: a friend picks the jar up while you are inside; walk into the inner door wall.
+   Expected: `You are now inside the player carrying this jar. Sneak to return.` and you see through
+   your friend; you are **not** thrown out next to them. Sneak: back inside.
