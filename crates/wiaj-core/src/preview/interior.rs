@@ -25,7 +25,8 @@ pub const MIN_RENDER_SCALE: f64 = 0.0625;
 pub const MAX_RENDER_SCALE: f64 = 16.0;
 /// Thickness of a wall / ceiling slab (`PS:1090`, `T = 0.99`).
 pub const SURFACE_THICKNESS: f32 = 0.99;
-/// The floor display sits this far below "one block above the cell floor plane" (`PS:43`).
+/// The floor display sits this far below "one block above the cell floor plane" (`PS:43`): its
+/// top lies inside the floor glass slab, just under the walking surface.
 pub const FLOOR_BLOCK_DROP: f32 = 0.02;
 /// Y scale of the floor glass slab (`PS:44`).
 pub const FLOOR_GLASS_HEIGHT: f32 = 0.1;
@@ -144,9 +145,18 @@ pub fn interior_center(cell_min: [i32; 3], size: [i32; 3]) -> [f64; 3] {
     ]
 }
 
-/// `(translation, scale)` of an outside block at offset `d` (spec04 §11.3):
-/// `translation = (dx*S - halfX, dy*S - halfY, dz*S - halfZ)`, `scale = (S, S, S)`; the drawn box
-/// then starts at `cell_min + d * S` and has edge `S`.
+/// The walking surface lies this far above the cell's floor plane (the barrier floor layer).
+/// Everything of the outside world is drawn raised by it, so that the ground next to the jar is
+/// level with the floor the occupant stands on (like the markers of §11.7).
+pub const FLOOR_LAYER: i32 = 1;
+
+/// `(translation, scale)` of an outside block at offset `d` (spec04 §11.3, with the floor layer):
+/// `translation = (dx*S - halfX, dy*S + 1 - halfY, dz*S - halfZ)`, `scale = (S, S, S)`; the drawn
+/// box then starts at `cell_min + d * S + (0, 1, 0)` and has edge `S`.
+///
+/// Java drew the blocks without the `+1`: the outside ground then lay one interior block below
+/// the floor (and below the feet of the outside players' markers), which made the jar look
+/// raised; hardly visible at scale 32, obvious at scale 8.
 #[must_use]
 pub fn interior_block_transform(d: [i32; 3], s: i32, size: [i32; 3]) -> ([f32; 3], [f32; 3]) {
     let h = half_size(size);
@@ -155,7 +165,7 @@ pub fn interior_block_transform(d: [i32; 3], s: i32, size: [i32; 3]) -> ([f32; 3
         di.saturating_mul(s) as f32 - hi
     };
     let sc = s as f32;
-    ([t(0), t(1), t(2)], [sc, sc, sc])
+    ([t(0), t(1) + FLOOR_LAYER as f32, t(2)], [sc, sc, sc])
 }
 
 /// `(translation, scale)` of the floor display under assembly cell `cell` (spec04 §11.4):
@@ -237,11 +247,49 @@ impl Side {
     }
 }
 
+/// What a wall slab is drawn with: the part of the unit block its model fills along the wall's
+/// normal decides where the display must sit for its **inner face** to lie on the inner face of
+/// the barrier shell.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SlabModel {
+    /// A full cube (glass, black concrete): `0 ..= 1`.
+    Full,
+    /// A straight glass pane: `7/16 ..= 9/16`.
+    Pane,
+    /// A nether portal: `6/16 ..= 10/16`.
+    Portal,
+}
+
+impl SlabModel {
+    /// `(low, high)` of the model along the wall's normal, in block units.
+    #[must_use]
+    pub const fn extent(self) -> (f32, f32) {
+        match self {
+            Self::Full => (0.0, 1.0),
+            Self::Pane => (7.0 / 16.0, 9.0 / 16.0),
+            Self::Portal => (6.0 / 16.0, 10.0 / 16.0),
+        }
+    }
+}
+
 /// `(translation, scale)` of the slab on `side` of assembly cell `cell` (spec04 §11.5 table),
 /// with `T = 0.99`, `ext = 1 - T`, `h = ext / 2`, `E = S + ext` and the outward push `o` (only the
 /// door face of a sealed scene has one).
+///
+/// The shell is one barrier block thick: its inner faces are the planes `1` and `S - 1` of the
+/// cell. Every slab is placed so that the face of its model that looks into the room lies exactly
+/// on that plane (for a full cube this is the Java table; Java placed panes and portals the same
+/// way as cubes, which left them in the middle of the barrier block, 0.43 behind its face). The
+/// floor slab ends at the walking surface instead of standing 0.08 above it.
 #[must_use]
-pub fn surface_transform(side: Side, cell: [i32; 3], s: i32, size: [i32; 3], outward: f32) -> ([f32; 3], [f32; 3]) {
+pub fn surface_transform(
+    side: Side,
+    model: SlabModel,
+    cell: [i32; 3],
+    s: i32,
+    size: [i32; 3],
+    outward: f32,
+) -> ([f32; 3], [f32; 3]) {
     let half = half_size(size);
     let (x, y, z) = (
         cell[0].saturating_mul(s) as f32 - half[0],
@@ -254,13 +302,17 @@ pub fn surface_transform(side: Side, cell: [i32; 3], s: i32, size: [i32; 3], out
     let h = ext / 2.0;
     let e = sc + ext;
     let o = outward;
+    let (lo, hi) = model.extent();
+    // Low walls: the model's high face on plane 1. High walls: its low face on plane S - 1.
+    let low = 1.0 - t * hi - o;
+    let high = sc - 1.0 - t * lo + o;
     match side {
-        Side::West => ([x + ext - o, y - h, z - h], [t, e, e]),
-        Side::East => ([x + sc - 1.0 + o, y - h, z - h], [t, e, e]),
-        Side::North => ([x - h, y - h, z + ext - o], [e, e, t]),
-        Side::South => ([x - h, y - h, z + sc - 1.0 + o], [e, e, t]),
-        Side::Up => ([x - h, y + sc - 1.0 + o, z - h], [e, t, e]),
-        Side::Down => ([x, y - o + 1.0 - FLOOR_BLOCK_DROP, z], [sc, FLOOR_GLASS_HEIGHT, sc]),
+        Side::West => ([x + low, y - h, z - h], [t, e, e]),
+        Side::East => ([x + high, y - h, z - h], [t, e, e]),
+        Side::North => ([x - h, y - h, z + low], [e, e, t]),
+        Side::South => ([x - h, y - h, z + high], [e, e, t]),
+        Side::Up => ([x - h, y + high, z - h], [e, t, e]),
+        Side::Down => ([x, y - o + 1.0 - FLOOR_GLASS_HEIGHT, z], [sc, FLOOR_GLASS_HEIGHT, sc]),
     }
 }
 
@@ -1046,12 +1098,22 @@ mod tests {
                 assert_eq!(sc, [s as f32; 3]);
                 for i in 0..3 {
                     let min = c[i] + f64::from(t[i]);
-                    assert!((min - f64::from(cell_min[i] + d[i] * s)).abs() < 1e-4, "s={s} d={d:?} axis {i}: {min}");
+                    // y: raised by the floor layer, so outside ground is level with the floor.
+                    let lift = if i == 1 { FLOOR_LAYER } else { 0 };
+                    let want = f64::from(cell_min[i] + d[i] * s + lift);
+                    assert!((min - want).abs() < 1e-4, "s={s} d={d:?} axis {i}: {min}");
                 }
             }
         }
-        // Hand-computed: S=4, size 4, d=(2,0,-1) -> (2*4-2, 0-2, -4-2).
-        assert_eq!(interior_block_transform([2, 0, -1], 4, [4, 4, 4]).0, [6.0, -2.0, -6.0]);
+        // Hand-computed: S=4, size 4, d=(2,0,-1) -> (2*4-2, 0+1-2, -4-2).
+        assert_eq!(interior_block_transform([2, 0, -1], 4, [4, 4, 4]).0, [6.0, -1.0, -6.0]);
+        // The top of the ground next to the jar (dy = -1) is the walking surface (cell y + 1),
+        // exactly where the feet of an outside player standing on it are drawn.
+        let (t, sc) = interior_block_transform([3, -1, 0], 8, [8, 8, 8]);
+        let top = interior_center([0, 40, 0], [8, 8, 8])[1] + f64::from(t[1]) + f64::from(sc[1]);
+        assert!((top - 41.0).abs() < 1e-6);
+        let feet = outside_marker_pos([13.5, 64.0, 20.5], [10, 64, 20], [0, 40, 0], 8);
+        assert!((feet[1] - top).abs() < 1e-9);
     }
 
     #[test]
@@ -1071,22 +1133,52 @@ mod tests {
         let ext = 1.0_f32 - 0.99;
         let h = ext / 2.0;
         let e = 4.0 + ext;
+        let full = SlabModel::Full;
         let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
-        let (t, s) = surface_transform(Side::West, [0, 0, 0], 4, size, 0.0);
+        let (t, s) = surface_transform(Side::West, full, [0, 0, 0], 4, size, 0.0);
         assert!(close(t, [-2.0 + ext, -2.0 - h, -2.0 - h]) && close(s, [0.99, e, e]), "{t:?} {s:?}");
-        let (t, s) = surface_transform(Side::East, [0, 0, 0], 4, size, 0.0);
+        let (t, s) = surface_transform(Side::East, full, [0, 0, 0], 4, size, 0.0);
         assert!(close(t, [-2.0 + 3.0, -2.0 - h, -2.0 - h]) && close(s, [0.99, e, e]));
-        let (t, s) = surface_transform(Side::North, [0, 0, 0], 4, size, 0.55);
+        let (t, s) = surface_transform(Side::North, full, [0, 0, 0], 4, size, 0.55);
         assert!(close(t, [-2.0 - h, -2.0 - h, -2.0 + ext - 0.55]) && close(s, [e, e, 0.99]));
-        let (t, s) = surface_transform(Side::South, [0, 0, 0], 4, size, 0.55);
+        let (t, s) = surface_transform(Side::South, full, [0, 0, 0], 4, size, 0.55);
         assert!(close(t, [-2.0 - h, -2.0 - h, -2.0 + 3.0 + 0.55]) && close(s, [e, e, 0.99]));
-        let (t, s) = surface_transform(Side::Up, [0, 0, 0], 4, size, 0.0);
+        let (t, s) = surface_transform(Side::Up, full, [0, 0, 0], 4, size, 0.0);
         assert!(close(t, [-2.0 - h, -2.0 + 3.0, -2.0 - h]) && close(s, [e, 0.99, e]));
-        let (t, s) = surface_transform(Side::Down, [0, 0, 0], 4, size, 0.0);
-        assert!(close(t, [-2.0, -2.0 + 1.0 - 0.02, -2.0]) && close(s, [4.0, 0.1, 4.0]));
+        // The floor slab ends at the walking surface (one block above the cell floor plane).
+        let (t, s) = surface_transform(Side::Down, full, [0, 0, 0], 4, size, 0.0);
+        assert!(close(t, [-2.0, -2.0 + 1.0 - 0.1, -2.0]) && close(s, [4.0, 0.1, 4.0]));
         // A cell with an offset moves by cell * S.
-        let (t, _) = surface_transform(Side::Down, [1, 2, 3], 4, size, 0.0);
-        assert!(close(t, [-2.0 + 4.0, -2.0 + 8.0 + 1.0 - 0.02, -2.0 + 12.0]));
+        let (t, _) = surface_transform(Side::Down, full, [1, 2, 3], 4, size, 0.0);
+        assert!(close(t, [-2.0 + 4.0, -2.0 + 8.0 + 1.0 - 0.1, -2.0 + 12.0]));
+    }
+
+    #[test]
+    fn every_slab_shows_its_inner_face_on_the_inner_face_of_the_shell() {
+        // Cell-local planes of the shell's inner faces: 1 and S - 1.
+        for s in [8, 32] {
+            let size = [s, s, s];
+            let half = s as f32 / 2.0;
+            for model in [SlabModel::Full, SlabModel::Pane, SlabModel::Portal] {
+                let (lo, hi) = model.extent();
+                for (side, axis, low_wall) in [
+                    (Side::West, 0, true),
+                    (Side::East, 0, false),
+                    (Side::North, 2, true),
+                    (Side::South, 2, false),
+                    (Side::Up, 1, false),
+                ] {
+                    let (t, sc) = surface_transform(side, model, [0, 0, 0], s, size, 0.0);
+                    // Local coordinate of the model face that looks into the room.
+                    let inner = t[axis] + half + sc[axis] * if low_wall { hi } else { lo };
+                    let want = if low_wall { 1.0 } else { s as f32 - 1.0 };
+                    assert!((inner - want).abs() < 1e-4, "s={s} {model:?} {side:?}: {inner} != {want}");
+                }
+            }
+            // Floor: the top of the slab is the walking surface.
+            let (t, sc) = surface_transform(Side::Down, SlabModel::Full, [0, 0, 0], s, size, 0.0);
+            assert!((t[1] + half + sc[1] - 1.0).abs() < 1e-4);
+        }
     }
 
     #[test]

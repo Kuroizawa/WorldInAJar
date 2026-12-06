@@ -69,8 +69,8 @@ expect_display_block glass_pane == 3
 expect_display_block nether_portal == 1
 expect_display_block stone >= 20
 expect_display_scale ≈ 32 tol=0.001
-# the same translation as a live sample: min corner = cell + offset * 32
-expect_display_offset nether_portal gold_block -63.995 0.005 -31 tol=0.01
+# the same translation as a live sample: min corner = cell + offset * 32, one block up (floor layer)
+expect_display_offset nether_portal gold_block -63.995 1.005 -30.629 tol=0.01
 expect_display_offset gold_block emerald_block 64 0 -128 tol=0.01
 expect_display_offset emerald_block iron_block 64 0 192 tol=0.01
 cmd jar admin info

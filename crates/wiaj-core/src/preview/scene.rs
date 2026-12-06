@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use crate::assembly::JarAssembly;
 use crate::face::Face;
 use crate::preview::interior::{
-    FloorSample, OutsideSample, SEALED_BACKING_OUTWARD, Side, floor_transform, interior_block_transform,
+    FloorSample, OutsideSample, SEALED_BACKING_OUTWARD, Side, SlabModel, floor_transform, interior_block_transform,
     surface_transform,
 };
 use crate::snapshot::StateFacts;
@@ -111,6 +111,7 @@ pub fn build_surfaces(
             }
             let is_door = door.is_some_and(|d| d.cell == cell && d.face == side.face());
             let state;
+            let mut model = SlabModel::Full;
             let mut outward = 0.0_f32;
             if sealed {
                 state = states.black;
@@ -119,14 +120,17 @@ pub fn build_surfaces(
                 }
             } else if is_door && let Some(portal) = door.and_then(|d| states.portal_for(d.face)) {
                 state = portal;
+                model = SlabModel::Portal;
             } else if matches!(side, Side::West | Side::East) {
                 state = states.pane_z;
+                model = SlabModel::Pane;
             } else if matches!(side, Side::North | Side::South) {
                 state = states.pane_x;
+                model = SlabModel::Pane;
             } else {
                 state = states.glass;
             }
-            let (translation, sc) = surface_transform(side, cell, scale, size, outward);
+            let (translation, sc) = surface_transform(side, model, cell, scale, size, outward);
             out.push(InteriorItem {
                 key: InteriorKey::Surface { cell, side, layer: 0 },
                 state,
@@ -137,7 +141,7 @@ pub fn build_surfaces(
                 && is_door
                 && let Some(portal) = door.and_then(|d| states.portal_for(d.face))
             {
-                let (translation, sc) = surface_transform(side, cell, scale, size, 0.0);
+                let (translation, sc) = surface_transform(side, SlabModel::Portal, cell, scale, size, 0.0);
                 out.push(InteriorItem {
                     key: InteriorKey::Surface { cell, side, layer: 1 },
                     state: portal,
@@ -329,8 +333,10 @@ mod tests {
             .find(|i| matches!(i.key, InteriorKey::Surface { side: Side::South, layer: 1, .. }))
             .unwrap();
         assert_eq!(slab.state, 20);
-        // The backing is pushed outward by 0.55 along +z relative to the unpushed slab.
-        assert!((backing.translation[2] - (slab.translation[2] + 0.55)).abs() < 1e-5, "{backing:?} {slab:?}");
+        // The portal's inner face lies on the shell's inner face (z = S - 1 = 3, local 3 - 2);
+        // the backing cube starts 0.55 behind that plane.
+        assert!((slab.translation[2] + 0.99 * 6.0 / 16.0 - 1.0).abs() < 1e-5, "{slab:?}");
+        assert!((backing.translation[2] - 1.55).abs() < 1e-5, "{backing:?}");
         // No door -> no slab.
         let nodoor = build_surfaces(&a, 4, [4, 4, 4], None, &states(), true);
         assert_eq!(nodoor.len(), 6);

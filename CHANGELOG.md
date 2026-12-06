@@ -31,6 +31,17 @@
   back inside (their last position, or the jar's entrance if it happens twice within 10 seconds)
   instead of losing their place. Scenario `combine_occupied`.
 
+- **The glass seen from inside a jar now lies on the inner face of the barrier shell.** Wall
+  panes and the portal were drawn in the middle of the barrier block (0.43 blocks behind the face
+  the player touches) and the floor glass stood 0.08 above the floor. Every slab is now placed so
+  that the face looking into the room is exactly the shell's inner face; the floor slab ends at
+  the walking surface.
+
+- **The jar no longer looks raised when looking out.** Outside blocks were drawn one interior
+  block lower than the floor the occupant stands on (and lower than the feet of the outside
+  players' markers): an eighth of a block at scale 8. The outside world is drawn one block
+  higher, so the ground next to the jar is level with the jar's floor.
+
 ### Changed
 
 - **New jars are 8 blocks wide inside instead of 32** (`jar.scale` default `8`, a 6 x 6 x 6 room
