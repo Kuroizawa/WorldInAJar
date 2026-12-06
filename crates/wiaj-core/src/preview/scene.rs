@@ -155,7 +155,6 @@ impl InteriorScene {
     #[must_use]
     pub fn items(
         &self,
-        assembly: &JarAssembly,
         scale: i32,
         size: [i32; 3],
         surfaces: &[InteriorItem],
@@ -166,7 +165,7 @@ impl InteriorScene {
             if !facts.is_renderable_interior(f.state) {
                 continue;
             }
-            let (translation, sc) = floor_transform(assembly, f.cell, scale, size);
+            let (translation, sc) = floor_transform(f.cell, scale, size);
             out.push(InteriorItem {
                 key: InteriorKey::Floor(f.cell),
                 state: f.state,
@@ -363,8 +362,7 @@ mod tests {
             ],
         };
         let surfaces = vec![item(InteriorKey::Surface { cell: [0, 0, 0], side: Side::Up, layer: 0 }, 10, 0.0)];
-        let a = JarAssembly::rectangle(2, 1).unwrap();
-        let items = scene.items(&a, 2, [4, 2, 2], &surfaces, &facts);
+        let items = scene.items(2, [4, 2, 2], &surfaces, &facts);
         let keys: Vec<InteriorKey> = items.iter().map(|i| i.key).collect();
         assert_eq!(
             keys,

@@ -165,27 +165,23 @@ pub fn interior_block_transform(d: [i32; 3], s: i32, size: [i32; 3]) -> ([f32; 3
     ([t(0), t(1) + FLOOR_LAYER as f32, t(2)], [sc, sc, sc])
 }
 
-/// `(translation, scale)` of the floor display under assembly cell `cell` (spec04 §11.4): the
-/// support block, drawn `S` high with its top 0.02 under the walking surface.
-///
-/// Horizontally it covers only the **room**: on every side where the cell has a wall (no
-/// neighbouring cell) it stops at the inner face of the shell (`1` / `S - 1`) instead of
-/// reaching through the wall to the cell boundary (Java drew the full `S x S`, which stuck out
-/// of the room on all four sides).
+/// `(translation, scale)` of the floor display under assembly cell `cell` (spec04 §11.4):
+/// `translation = (cellX*S - halfX, (cellY - 1)*S + 1 - 0.02 - halfY, cellZ*S - halfZ)`,
+/// `scale = (S, S, S)`. It covers the whole cell, walls included, so that it joins the outside
+/// ground drawn around the jar without a gap.
 #[must_use]
-pub fn floor_transform(assembly: &JarAssembly, cell: [i32; 3], s: i32, size: [i32; 3]) -> ([f32; 3], [f32; 3]) {
+pub fn floor_transform(cell: [i32; 3], s: i32, size: [i32; 3]) -> ([f32; 3], [f32; 3]) {
     let h = half_size(size);
     let sc = s as f32;
     let y_cells = cell[1].saturating_sub(1).saturating_mul(s).saturating_add(1);
-    let wall = |dx: i32, dz: i32| !assembly.contains(cell[0].saturating_add(dx), cell[1], cell[2].saturating_add(dz));
-    let span = |c: i32, neg: bool, pos: bool| -> (f32, f32) {
-        let lo = c.saturating_mul(s).saturating_add(i32::from(neg));
-        let hi = c.saturating_mul(s).saturating_add(s).saturating_sub(i32::from(pos));
-        (lo as f32, hi.saturating_sub(lo).max(0) as f32)
-    };
-    let (x0, xs) = span(cell[0], wall(-1, 0), wall(1, 0));
-    let (z0, zs) = span(cell[2], wall(0, -1), wall(0, 1));
-    ([x0 - h[0], y_cells as f32 - FLOOR_BLOCK_DROP - h[1], z0 - h[2]], [xs, sc, zs])
+    (
+        [
+            cell[0].saturating_mul(s) as f32 - h[0],
+            y_cells as f32 - FLOOR_BLOCK_DROP - h[1],
+            cell[2].saturating_mul(s) as f32 - h[2],
+        ],
+        [sc, sc, sc],
+    )
 }
 
 /// One wall of a cell, in the order surfaces are created (`WEST, EAST, DOWN, UP, NORTH, SOUTH`).
@@ -1248,17 +1244,11 @@ mod tests {
     }
 
     #[test]
-    fn floor_sits_just_below_the_walking_surface_and_inside_the_room() {
-        // Two cells along x, S = 4: the floor under cell (1,0,0) has walls east, north and south.
-        let a = JarAssembly::rectangle(2, 1).unwrap();
-        let (t, sc) = floor_transform(&a, [1, 0, 0], 4, [8, 4, 4]);
-        // x: 4 .. 7 (open towards cell 0, wall at 7); z: 1 .. 3; y = (0-1)*4 + 1 - 0.02 - 2.
-        assert!((t[0] - 0.0).abs() < 1e-6 && (t[1] + 5.02).abs() < 1e-5 && (t[2] + 1.0).abs() < 1e-6, "{t:?}");
-        assert_eq!(sc, [3.0, 4.0, 2.0]);
-        // A single cell: the room is (S - 2) x (S - 2).
-        let (t, sc) = floor_transform(&JarAssembly::single(), [0, 0, 0], 8, [8, 8, 8]);
-        assert_eq!((t[0], t[2]), (-3.0, -3.0));
-        assert_eq!(sc, [6.0, 8.0, 6.0]);
+    fn floor_sits_just_below_the_walking_surface_and_covers_the_whole_cell() {
+        let (t, sc) = floor_transform([1, 0, 0], 4, [8, 4, 4]);
+        assert_eq!(sc, [4.0; 3]);
+        // x = 1*4 - 4 = 0; y = (0-1)*4 + 1 - 0.02 - 2 = -5.02; z = 0 - 2
+        assert!((t[0] - 0.0).abs() < 1e-6 && (t[1] + 5.02).abs() < 1e-5 && (t[2] + 2.0).abs() < 1e-6, "{t:?}");
     }
 
     #[test]

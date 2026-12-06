@@ -1166,7 +1166,7 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                     blocks: out.blocks,
                     floor: out.floor,
                 };
-                state::with_palette(|pl| Some(sampled.items(&ctx.assembly, ctx.scale, ctx.size, &ctx.surfaces, &pl.facts))).flatten()
+                state::with_palette(|pl| Some(sampled.items(ctx.scale, ctx.size, &ctx.surfaces, &pl.facts))).flatten()
             };
             let truncated = out.truncated;
             let states = out.states;
