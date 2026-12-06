@@ -115,10 +115,9 @@ pub fn attach(
     // 9 + 10: limits (live config / active layout) and the pure planner.
     let layout = interior::active_layout();
     let maximum = state::config().maximum_combined_size();
-    let maximum_interior_size = layout.stride.max(1);
-    let maximum_interior_height = world_max_y(&interior::world_name())
-        .saturating_sub(layout.base_y)
-        .max(1);
+    let maximum_interior_size = layout.maximum_interior_size();
+    let maximum_interior_height =
+        layout.maximum_interior_height(world_max_y(&interior::world_name()));
     let candidates: Vec<AttachmentCandidate> = match source_assembly.normalized() {
         Ok(normalized) => CombinationPlanner::attachment_candidates(
             target,

@@ -13,7 +13,6 @@
 use pumpkin_plugin_api::{ChunkBuffer, Server};
 use tracing::{debug, error, warn};
 use wiaj_core::assembly::Cell;
-use wiaj_core::boundary::InteriorBoundary;
 use wiaj_core::deferred::Action;
 use wiaj_core::ids::JarId;
 use wiaj_core::interior_geo::CellGeo;
@@ -416,7 +415,7 @@ fn save_snapshot_to_disk(cell: i32, snap: &Snapshot, durable: bool) -> bool {
 /// snapshot after the barrier shell has been written (Plan 04 C3).
 ///
 /// - For an empty (all-air) or missing snapshot, performs **zero** buffer writes (Plan 04 G).
-/// - Never writes to any block where [`InteriorBoundary::is_barrier`] is `true`.
+/// - Writes into the full assembly cell boxes (the margin barrier shell lies outside them).
 /// - Runs re-entrantly inside host chunk generation: briefly locks `snapshots` to clone only the
 ///   sections overlapping this chunk column, releases the lock, then writes to `buffer`.
 pub fn generate(
@@ -557,10 +556,9 @@ pub fn generate(
                 if st == AIR_STATE {
                     continue;
                 }
-                // Fill clipped to each overlapping assembly cell's non-barrier interior box.
+                // Fill clipped to each overlapping assembly cell's full room box (margin shell is outside).
                 for &ac in geo.assembly.cells() {
-                    let Some((bx0, by0, bz0, bx1, by1, bz1)) = cell_non_barrier_world_box(geo, ac)
-                    else {
+                    let Some((bx0, by0, bz0, bx1, by1, bz1)) = cell_world_box(geo, ac) else {
                         continue;
                     };
                     let fx0 = ix0.max(bx0);
@@ -592,7 +590,6 @@ pub fn generate(
                         continue;
                     }
                     let ac_y = rel_y / s;
-                    let in_y = rel_y % s;
                     for wz in iz0..=iz1 {
                         let sz_off = (wz - sec_wz0) as usize;
                         let rel_z = wz - geo.min[2];
@@ -600,7 +597,6 @@ pub fn generate(
                             continue;
                         }
                         let ac_z = rel_z / s;
-                        let in_z = rel_z % s;
                         let Ok(chunk_lz) = u8::try_from(wz - chunk_min_z) else {
                             continue;
                         };
@@ -621,12 +617,7 @@ pub fn generate(
                                 continue;
                             }
                             let ac_x = rel_x / s;
-                            let in_x = rel_x % s;
                             if !geo.assembly.contains(ac_x, ac_y, ac_z) {
-                                continue;
-                            }
-                            let ac = Cell::new(ac_x, ac_y, ac_z);
-                            if InteriorBoundary::is_barrier(&geo.assembly, ac, s, in_x, in_y, in_z) {
                                 continue;
                             }
                             if let Ok(chunk_lx) = u8::try_from(wx - chunk_min_x)
@@ -642,36 +633,18 @@ pub fn generate(
     }
 }
 
-fn cell_non_barrier_world_box(geo: &CellGeo, c: Cell) -> Option<(i32, i32, i32, i32, i32, i32)> {
+fn cell_world_box(geo: &CellGeo, c: Cell) -> Option<(i32, i32, i32, i32, i32, i32)> {
     let s = geo.scale;
-    let neg_x = !geo.assembly.contains(c.x.wrapping_sub(1), c.y, c.z);
-    let pos_x = !geo.assembly.contains(c.x.wrapping_add(1), c.y, c.z);
-    let neg_y = !geo.assembly.contains(c.x, c.y.wrapping_sub(1), c.z);
-    let pos_y = !geo.assembly.contains(c.x, c.y.wrapping_add(1), c.z);
-    let neg_z = !geo.assembly.contains(c.x, c.y, c.z.wrapping_sub(1));
-    let pos_z = !geo.assembly.contains(c.x, c.y, c.z.wrapping_add(1));
-
-    let x0 = geo.min[0].checked_add(c.x.checked_mul(s)?)?.checked_add(i32::from(neg_x))?;
-    let x1 = geo
-        .min[0]
-        .checked_add(c.x.checked_mul(s)?)?
-        .checked_add(s - 1 - i32::from(pos_x))?;
-    let y0 = geo.min[1].checked_add(c.y.checked_mul(s)?)?.checked_add(i32::from(neg_y))?;
-    let y1 = geo
-        .min[1]
-        .checked_add(c.y.checked_mul(s)?)?
-        .checked_add(s - 1 - i32::from(pos_y))?;
-    let z0 = geo.min[2].checked_add(c.z.checked_mul(s)?)?.checked_add(i32::from(neg_z))?;
-    let z1 = geo
-        .min[2]
-        .checked_add(c.z.checked_mul(s)?)?
-        .checked_add(s - 1 - i32::from(pos_z))?;
-
-    if x0 > x1 || y0 > y1 || z0 > z1 {
-        None
-    } else {
-        Some((x0, y0, z0, x1, y1, z1))
+    if s <= 0 {
+        return None;
     }
+    let x0 = geo.min[0].checked_add(c.x.checked_mul(s)?)?;
+    let x1 = x0.checked_add(s - 1)?;
+    let y0 = geo.min[1].checked_add(c.y.checked_mul(s)?)?;
+    let y1 = y0.checked_add(s - 1)?;
+    let z0 = geo.min[2].checked_add(c.z.checked_mul(s)?)?;
+    let z1 = z0.checked_add(s - 1)?;
+    Some((x0, y0, z0, x1, y1, z1))
 }
 
 /// Source description passed to [`compose_into`] (Plan 04 E6).

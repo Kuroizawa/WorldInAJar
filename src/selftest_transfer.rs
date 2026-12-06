@@ -336,9 +336,9 @@ pub fn check_walkthrough_idle(server: &Server) -> Result<(), String> {
         if idle.host_calls != 0 || idle.candidates != 0 {
             return Err(format!("idle occupant: {idle:?}"));
         }
-        // Next to the north wall (z = min + 1 + 0.5), moving toward it: the position delta decides,
+        // Next to the north wall (z = min + 0.5), moving toward it: the position delta decides,
         // so the only host call is the player lookup of the transfer itself (offline test player).
-        let door = [f64::from(min[0]) + s / 2.0, f64::from(min[1]) + 2.0, f64::from(min[2]) + 1.5];
+        let door = [f64::from(min[0]) + s / 2.0, f64::from(min[1]) + 2.0, f64::from(min[2]) + 0.5];
         let at_door = players::run_phase(server, &[snapshot(walker, &interior_world, door)], now);
         // First sighting at the door (no previous position): the velocity is needed first.
         players::forget_player(walker);

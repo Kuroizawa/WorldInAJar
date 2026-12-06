@@ -3,7 +3,6 @@
 //! Java: `PortalAttachmentGeometry`.
 
 use crate::assembly::{Cell, JarAssembly};
-use crate::boundary::InteriorBoundary;
 use crate::error::CoreError;
 use crate::face::Face;
 
@@ -36,12 +35,12 @@ impl BlockPosition {
 pub struct PortalAttachmentGeometry;
 
 impl PortalAttachmentGeometry {
-    /// Lists every playable interior-world block directly behind the portal wall plane.
+    /// Lists every playable interior-world block directly behind the margin portal wall plane
+    /// (local layer `0` for North/West, `scale - 1` for South/East, full `S × S` face per exposed
+    /// cell in the door wall plane).
     ///
-    /// Validates `portal_face` is horizontal before checking `scale <= 2`. Ignores `door_cell.y`
+    /// Validates `portal_face` is horizontal before checking `scale < 1`. Ignores `door_cell.y`
     /// and includes every outer-wall cell in the same wall plane across the assembly.
-    ///
-    /// Java: `PortalAttachmentGeometry.touchingInteriorFace`.
     pub fn touching_interior_face(
         assembly: &JarAssembly,
         door_cell: Cell,
@@ -56,16 +55,16 @@ impl PortalAttachmentGeometry {
                 "Portal face must be horizontal: {portal_face}"
             )));
         }
-        if scale <= 2 {
+        if scale < 1 {
             return Ok(Vec::new());
         }
         let normal_x = portal_face.mod_x();
         let normal_z = portal_face.mod_z();
         let along_x = normal_z != 0;
         let depth_local = if normal_x < 0 || normal_z < 0 {
-            1
+            0
         } else {
-            scale.wrapping_sub(2)
+            scale.wrapping_sub(1)
         };
         let mut positions = Vec::new();
         for &cell in assembly.cells() {
@@ -91,11 +90,6 @@ impl PortalAttachmentGeometry {
                 for lateral in 0..scale {
                     let local_x = if along_x { lateral } else { depth_local };
                     let local_z = if along_x { depth_local } else { lateral };
-                    if InteriorBoundary::is_barrier(
-                        assembly, cell, scale, local_x, vertical, local_z,
-                    ) {
-                        continue;
-                    }
                     positions.push(BlockPosition::new(
                         base_x.wrapping_add(local_x),
                         base_y.wrapping_add(vertical),
@@ -124,7 +118,18 @@ mod tests {
         v.into_iter().collect()
     }
 
-    // Ported from PortalAttachmentGeometryTest.java:15-33
+    fn rect_z(x0: i32, y0: i32, z: i32, s: i32) -> HashSet<BlockPosition> {
+        (0..s)
+            .flat_map(|dx| (0..s).map(move |dy| pos(x0 + dx, y0 + dy, z)))
+            .collect()
+    }
+
+    fn rect_x(x: i32, y0: i32, z0: i32, s: i32) -> HashSet<BlockPosition> {
+        (0..s)
+            .flat_map(|dz| (0..s).map(move |dy| pos(x, y0 + dy, z0 + dz)))
+            .collect()
+    }
+
     #[test]
     fn finds_every_block_touching_the_open_interior_face() {
         let single = JarAssembly::single();
@@ -141,12 +146,7 @@ mod tests {
                 )
                 .unwrap()
             ),
-            HashSet::from([
-                pos(11, 21, 31),
-                pos(12, 21, 31),
-                pos(11, 22, 31),
-                pos(12, 22, 31)
-            ])
+            rect_z(10, 20, 30, 4)
         );
         assert_eq!(
             as_set(
@@ -161,12 +161,7 @@ mod tests {
                 )
                 .unwrap()
             ),
-            HashSet::from([
-                pos(11, 21, 32),
-                pos(12, 21, 32),
-                pos(11, 22, 32),
-                pos(12, 22, 32)
-            ])
+            rect_z(10, 20, 33, 4)
         );
         assert_eq!(
             as_set(
@@ -181,12 +176,7 @@ mod tests {
                 )
                 .unwrap()
             ),
-            HashSet::from([
-                pos(11, 21, 31),
-                pos(11, 21, 32),
-                pos(11, 22, 31),
-                pos(11, 22, 32)
-            ])
+            rect_x(10, 20, 30, 4)
         );
         assert_eq!(
             as_set(
@@ -201,18 +191,27 @@ mod tests {
                 )
                 .unwrap()
             ),
-            HashSet::from([
-                pos(12, 21, 31),
-                pos(12, 21, 32),
-                pos(12, 22, 31),
-                pos(12, 22, 32)
-            ])
+            rect_x(13, 20, 30, 4)
         );
     }
 
-    // Ported from PortalAttachmentGeometryTest.java:35-39
     #[test]
-    fn faces_without_an_interior_opening_have_no_attachment_blocks() {
+    fn non_positive_scale_has_no_attachment_blocks_and_scale_1_and_2_work() {
+        assert_eq!(
+            as_set(
+                PortalAttachmentGeometry::touching_interior_face(
+                    &JarAssembly::single(),
+                    ORIGIN_CELL,
+                    10,
+                    20,
+                    30,
+                    0,
+                    Face::North
+                )
+                .unwrap()
+            ),
+            HashSet::new()
+        );
         assert_eq!(
             as_set(
                 PortalAttachmentGeometry::touching_interior_face(
@@ -226,11 +225,10 @@ mod tests {
                 )
                 .unwrap()
             ),
-            HashSet::new()
+            rect_z(10, 20, 30, 2)
         );
     }
 
-    // Ported from PortalAttachmentGeometryTest.java:41-46
     #[test]
     fn rejects_vertical_portal_faces() {
         let err = PortalAttachmentGeometry::touching_interior_face(
@@ -249,7 +247,6 @@ mod tests {
         );
     }
 
-    // Ported from PortalAttachmentGeometryTest.java:48-57
     #[test]
     fn includes_corners_of_the_room_against_the_side_walls() {
         let positions = as_set(
@@ -264,11 +261,11 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(positions.contains(&pos(1, 1, 1)));
-        assert!(positions.contains(&pos(3, 3, 1)));
+        assert_eq!(positions.len(), 25);
+        assert!(positions.contains(&pos(0, 0, 0)));
+        assert!(positions.contains(&pos(4, 4, 0)));
     }
 
-    // Ported from PortalAttachmentGeometryTest.java:59-73
     #[test]
     fn includes_hoppers_across_adjoining_cells_of_a_combined_wall() {
         let assembly = JarAssembly::rectangle(2, 1).unwrap();
@@ -285,21 +282,22 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(positions.contains(&pos(scale, 1, 1)));
-        assert!(positions.contains(&pos(2 * scale - 2, 3, 1)));
+        assert_eq!(positions.len(), 50);
+        assert!(positions.contains(&pos(0, 0, 0)));
+        assert!(positions.contains(&pos(scale, 0, 0)));
+        assert!(positions.contains(&pos(2 * scale - 1, scale - 1, 0)));
     }
 
-    // Spec §17 #32: Face validated before scale <= 2 check; doorCell.y ignored
     #[test]
     fn quirk_touching_interior_face_validates_before_scale_and_ignores_door_y() {
-        // Vertical face rejected even when scale <= 2
+        // Vertical face rejected even when scale < 1
         let err = PortalAttachmentGeometry::touching_interior_face(
             &JarAssembly::single(),
             ORIGIN_CELL,
             0,
             0,
             0,
-            1,
+            0,
             Face::Down,
         )
         .unwrap_err();
@@ -326,7 +324,8 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(positions.contains(&pos(1, 1, 1)));
-        assert!(positions.contains(&pos(1, 6, 1)));
+        assert_eq!(positions.len(), 32);
+        assert!(positions.contains(&pos(0, 0, 0)));
+        assert!(positions.contains(&pos(3, 7, 0)));
     }
 }

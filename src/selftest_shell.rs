@@ -46,7 +46,7 @@ pub fn run_shell(server: &Server, player: &pumpkin_plugin_api::Player) {
     let geo = geo_of(&jar);
     let min_y = world.get_min_y();
     let max_y = min_y.saturating_add(383);
-    let (bmin, bmax) = geo.block_bounds();
+    let (bmin, bmax) = geo.shell_bounds();
     let y0 = bmin[1].max(min_y);
     let y1 = bmax[1].min(max_y);
 
@@ -143,7 +143,7 @@ pub fn run_content(server: &Server, player: &pumpkin_plugin_api::Player) {
     let mut checked = 0u32;
     let mut first_missing: Option<String> = None;
     let mut missing = 0u64;
-    for (cx, cz) in materialize::touching_chunks(&geo) {
+    for (cx, cz) in materialize::content_chunks(&geo) {
         if world.get_chunk(cx, cz).is_none() {
             continue;
         }

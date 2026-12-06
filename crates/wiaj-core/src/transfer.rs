@@ -33,10 +33,12 @@ pub const INTERIOR_DOOR_THICKNESS: f64 = 0.01;
 pub const INSIDE_ARRIVAL_WIDTH_MARGIN: f64 = 0.25;
 /// Inside arrival depth when there is no entity.
 pub const INSIDE_ARRIVAL_NO_ENTITY_OFFSET: f64 = 0.35;
-/// Inside arrival height above the door tile floor for living entities.
-pub const INSIDE_ARRIVAL_HEIGHT_LIVING: f64 = 1.05;
-/// Inside arrival height above the door tile floor for non-living entities or no entity.
-pub const INSIDE_ARRIVAL_HEIGHT_OTHER: f64 = 1.4;
+/// Local Y of the walking floor surface inside a jar cell (margin shell sits at local `-1`).
+pub const FLOOR_SURFACE: f64 = 0.0;
+/// Inside arrival height above [`FLOOR_SURFACE`] for living entities.
+pub const INSIDE_ARRIVAL_HEIGHT_LIVING: f64 = 0.05;
+/// Inside arrival height above [`FLOOR_SURFACE`] for non-living entities or no entity.
+pub const INSIDE_ARRIVAL_HEIGHT_OTHER: f64 = 0.4;
 /// Base of the outside arrival distance from the door block centre.
 pub const OUTSIDE_ARRIVAL_BASE: f64 = 0.5;
 /// Margin added to `width / 2` in the outside arrival distance.
@@ -200,7 +202,7 @@ impl InteriorDoor {
     }
 }
 
-/// `overlapsInteriorOpening` (spec03 §B.6): lateral overlap with `[min + 1, min + scale - 1]`
+/// `overlapsInteriorOpening` (spec03 §B.6, margin model): lateral overlap with `[min, min + scale]`
 /// along the door plane and vertical overlap with the same range on Y.
 #[must_use]
 pub fn overlaps_interior_opening(d: &InteriorDoor, to: [f64; 3], width: f64, height: f64) -> bool {
@@ -208,11 +210,11 @@ pub fn overlaps_interior_opening(d: &InteriorDoor, to: [f64; 3], width: f64, hei
     let s = f64::from(d.scale);
     let hw = width / 2.0;
     let lateral = match d.door {
-        Face::North | Face::South => overlaps(to[0] - hw, to[0] + hw, min[0] + 1.0, min[0] + s - 1.0),
-        Face::East | Face::West => overlaps(to[2] - hw, to[2] + hw, min[2] + 1.0, min[2] + s - 1.0),
+        Face::North | Face::South => overlaps(to[0] - hw, to[0] + hw, min[0], min[0] + s),
+        Face::East | Face::West => overlaps(to[2] - hw, to[2] + hw, min[2], min[2] + s),
         Face::Up | Face::Down => return false,
     };
-    lateral && overlaps(to[1], to[1] + height, min[1] + 1.0, min[1] + s - 1.0)
+    lateral && overlaps(to[1], to[1] + height, min[1], min[1] + s)
 }
 
 /// Position-only half of `approachesInteriorDoor` (steps 2-6): the entity overlaps the inner
@@ -225,13 +227,13 @@ pub fn within_interior_window(d: &InteriorDoor, to: [f64; 3], width: f64, height
     let min = d.tile_min();
     let s = f64::from(d.scale);
     let plane_x = match d.door {
-        Face::West => min[0] + 1.0,
-        Face::East => min[0] + s - 1.0,
+        Face::West => min[0],
+        Face::East => min[0] + s,
         _ => to[0],
     };
     let plane_z = match d.door {
-        Face::North => min[2] + 1.0,
-        Face::South => min[2] + s - 1.0,
+        Face::North => min[2],
+        Face::South => min[2] + s,
         _ => to[2],
     };
     let distance = -outward_distance(to[0], to[2], plane_x, plane_z, d.door);
@@ -255,10 +257,10 @@ pub fn approaches_interior_door(
             || outward_velocity(velocity, d.door) > APPROACH_EPSILON)
 }
 
-/// `insideDestination(jar, entity)` (spec03 §B.7) as `[x, y, z]` in the interior world.
+/// `insideDestination(jar, entity)` (spec03 §B.7, margin model) as `[x, y, z]` in the interior world.
 ///
-/// `width = None` means "no entity" (offset 0.35, height 1.4). Returns `None` for a
-/// non-horizontal door (Java throws `IllegalStateException`).
+/// `width = None` means "no entity" (offset 0.35, height 0.4 above floor surface). Returns `None`
+/// for a non-horizontal door (Java throws `IllegalStateException`).
 #[must_use]
 pub fn inside_destination(d: &InteriorDoor, width: Option<f64>, living: bool) -> Option<[f64; 3]> {
     let s = f64::from(d.scale);
@@ -267,10 +269,10 @@ pub fn inside_destination(d: &InteriorDoor, width: Option<f64>, living: bool) ->
     let mut x = tile[0] + s / 2.0;
     let mut z = tile[2] + s / 2.0;
     match d.door {
-        Face::North => z = tile[2] + 1.0 + offset,
-        Face::South => z = tile[2] + s - 1.0 - offset,
-        Face::West => x = tile[0] + 1.0 + offset,
-        Face::East => x = tile[0] + s - 1.0 - offset,
+        Face::North => z = tile[2] + offset,
+        Face::South => z = tile[2] + s - offset,
+        Face::West => x = tile[0] + offset,
+        Face::East => x = tile[0] + s - offset,
         Face::Up | Face::Down => return None,
     }
     let height = if width.is_some() && living {
@@ -278,7 +280,7 @@ pub fn inside_destination(d: &InteriorDoor, width: Option<f64>, living: bool) ->
     } else {
         INSIDE_ARRIVAL_HEIGHT_OTHER
     };
-    Some([x, tile[1] + height, z])
+    Some([x, tile[1] + FLOOR_SURFACE + height, z])
 }
 
 /// `outsideDestination(jar, entity)` (spec03 §B.8) as `[x, y, z]` in the jar's outside world.
@@ -302,32 +304,18 @@ pub fn outside_destination(door: Face, door_block: [i32; 3], width: f64, living:
     ])
 }
 
-/// `interiorDoorBounds(jar)` (spec03 §B.5): the thin door box as `[minX, minY, minZ, maxX, maxY,
-/// maxZ]`. Returns `None` for a non-horizontal door.
+/// `interiorDoorBounds(jar)` (spec03 §B.5, margin model): the thin door box as `[minX, minY, minZ,
+/// maxX, maxY, maxZ]`. Returns `None` for a non-horizontal door.
 #[must_use]
 pub fn interior_door_bounds(d: &InteriorDoor) -> Option<[f64; 6]> {
     let m = d.tile_min();
     let s = f64::from(d.scale);
     let t = INTERIOR_DOOR_THICKNESS;
     match d.door {
-        Face::North => Some([m[0] + 1.0, m[1] + 1.0, m[2] + 1.0, m[0] + s - 1.0, m[1] + s - 1.0, m[2] + 1.0 + t]),
-        Face::South => Some([
-            m[0] + 1.0,
-            m[1] + 1.0,
-            m[2] + s - 1.0,
-            m[0] + s - 1.0,
-            m[1] + s - 1.0,
-            m[2] + s - 1.0 + t,
-        ]),
-        Face::West => Some([m[0] + 1.0, m[1] + 1.0, m[2] + 1.0, m[0] + 1.0 + t, m[1] + s - 1.0, m[2] + s - 1.0]),
-        Face::East => Some([
-            m[0] + s - 1.0,
-            m[1] + 1.0,
-            m[2] + 1.0,
-            m[0] + s - 1.0 + t,
-            m[1] + s - 1.0,
-            m[2] + s - 1.0,
-        ]),
+        Face::North => Some([m[0], m[1], m[2], m[0] + s, m[1] + s, m[2] + t]),
+        Face::South => Some([m[0], m[1], m[2] + s, m[0] + s, m[1] + s, m[2] + s + t]),
+        Face::West => Some([m[0], m[1], m[2], m[0] + t, m[1] + s, m[2] + s]),
+        Face::East => Some([m[0] + s, m[1], m[2], m[0] + s + t, m[1] + s, m[2] + s]),
         Face::Up | Face::Down => None,
     }
 }
@@ -789,17 +777,17 @@ mod tests {
         }
     }
 
-    /// A position `dist` blocks inside the wall's inner face (plane), laterally centred, at
-    /// floor + 1.
+    /// A position `dist` blocks inside the wall's inner face (plane), laterally centred, on the
+    /// room floor (`m[1]`).
     fn inner_point(d: &InteriorDoor, dist: f64) -> [f64; 3] {
         let m = d.tile_min();
         let s = f64::from(d.scale);
-        let mut p = [m[0] + s / 2.0, m[1] + 1.0, m[2] + s / 2.0];
+        let mut p = [m[0] + s / 2.0, m[1], m[2] + s / 2.0];
         match d.door {
-            Face::North => p[2] = m[2] + 1.0 + dist,
-            Face::South => p[2] = m[2] + s - 1.0 - dist,
-            Face::West => p[0] = m[0] + 1.0 + dist,
-            Face::East => p[0] = m[0] + s - 1.0 - dist,
+            Face::North => p[2] = m[2] + dist,
+            Face::South => p[2] = m[2] + s - dist,
+            Face::West => p[0] = m[0] + dist,
+            Face::East => p[0] = m[0] + s - dist,
             _ => {}
         }
         p
@@ -868,13 +856,13 @@ mod tests {
         for face in Face::HORIZONTAL {
             let d = idoor(face);
             let mut p = inner_point(&d, 0.5);
-            // Shift along the wall beyond the opening [min + 1, min + scale - 1].
+            // Shift along the wall beyond the opening [min, min + scale].
             if face.mod_x() == 0 {
-                p[0] = d.tile_min()[0] + 0.5;
+                p[0] = d.tile_min()[0] - 0.5;
             } else {
-                p[2] = d.tile_min()[2] + 0.5;
+                p[2] = d.tile_min()[2] - 0.5;
             }
-            // AABB [p - 0.3, p + 0.3] = [0.2, 0.8] vs opening starting at +1.0: no overlap.
+            // AABB [p - 0.3, p + 0.3] = [-0.8, -0.2] vs opening starting at 0.0: no overlap.
             assert!(!within_interior_window(&d, p, PLAYER_WIDTH, PLAYER_HEIGHT), "{face:?}");
         }
     }
@@ -884,10 +872,10 @@ mod tests {
         for face in Face::HORIZONTAL {
             let d = idoor(face);
             let mut above = inner_point(&d, 0.5);
-            above[1] = d.tile_min()[1] + 15.0; // opening is [65, 79]: feet at the roof, touching
+            above[1] = d.tile_min()[1] + 16.0; // opening is [64, 80]: feet at the ceiling, touching
             assert!(!within_interior_window(&d, above, PLAYER_WIDTH, PLAYER_HEIGHT), "{face:?} above");
             let mut below = inner_point(&d, 0.5);
-            below[1] = d.tile_min()[1] + 1.0 - PLAYER_HEIGHT;
+            below[1] = d.tile_min()[1] - PLAYER_HEIGHT;
             assert!(!within_interior_window(&d, below, PLAYER_WIDTH, PLAYER_HEIGHT), "{face:?} below");
         }
     }
@@ -898,22 +886,22 @@ mod tests {
     fn inside_destination_per_face_living_player() {
         // tile min (1016, 64, 2032), scale 16, width 0.6 -> offset 0.55.
         let w = Some(0.6);
-        assert_eq!(inside_destination(&idoor(Face::North), w, true), Some([1024.0, 65.05, 2032.0 + 1.0 + 0.55]));
-        assert_eq!(inside_destination(&idoor(Face::South), w, true), Some([1024.0, 65.05, 2048.0 - 1.0 - 0.55]));
-        assert_eq!(inside_destination(&idoor(Face::West), w, true), Some([1016.0 + 1.0 + 0.55, 65.05, 2040.0]));
-        assert_eq!(inside_destination(&idoor(Face::East), w, true), Some([1032.0 - 1.0 - 0.55, 65.05, 2040.0]));
+        assert_eq!(inside_destination(&idoor(Face::North), w, true), Some([1024.0, 64.05, 2032.0 + 0.55]));
+        assert_eq!(inside_destination(&idoor(Face::South), w, true), Some([1024.0, 64.05, 2048.0 - 0.55]));
+        assert_eq!(inside_destination(&idoor(Face::West), w, true), Some([1016.0 + 0.55, 64.05, 2040.0]));
+        assert_eq!(inside_destination(&idoor(Face::East), w, true), Some([1032.0 - 0.55, 64.05, 2040.0]));
     }
 
     #[test]
     fn inside_destination_item_and_no_entity() {
-        // item: width 0.25 -> offset 0.375; non-living height 1.4.
+        // item: width 0.25 -> offset 0.375; non-living height 0.4 above floor.
         let p = inside_destination(&idoor(Face::North), Some(0.25), false).expect("north");
-        assert!(near(p[2], 2032.0 + 1.0 + 0.375));
-        assert!(near(p[1], 64.0 + 1.4));
-        // no entity: offset 0.35, height 1.4 (even though `living` is true).
+        assert!(near(p[2], 2032.0 + 0.375));
+        assert!(near(p[1], 64.0 + 0.4));
+        // no entity: offset 0.35, height 0.4 (even though `living` is true).
         let p = inside_destination(&idoor(Face::East), None, true).expect("east");
-        assert!(near(p[0], 1032.0 - 1.0 - 0.35));
-        assert!(near(p[1], 65.4));
+        assert!(near(p[0], 1032.0 - 0.35));
+        assert!(near(p[1], 64.4));
     }
 
     #[test]
@@ -922,7 +910,7 @@ mod tests {
         d.door_cell = [0, 2, 0];
         d.cell_min = [0, 0, 0];
         let p = inside_destination(&d, Some(0.6), true).expect("north");
-        assert!(near(p[1], 2.0 * 16.0 + 1.05));
+        assert!(near(p[1], 2.0 * 16.0 + 0.05));
     }
 
     #[test]
@@ -972,19 +960,19 @@ mod tests {
         // tile min (1016, 64, 2032), scale 16.
         assert_eq!(
             interior_door_bounds(&idoor(Face::North)),
-            Some([1017.0, 65.0, 2033.0, 1031.0, 79.0, 2033.01])
+            Some([1016.0, 64.0, 2032.0, 1032.0, 80.0, 2032.01])
         );
         assert_eq!(
             interior_door_bounds(&idoor(Face::South)),
-            Some([1017.0, 65.0, 2047.0, 1031.0, 79.0, 2047.01])
+            Some([1016.0, 64.0, 2048.0, 1032.0, 80.0, 2048.01])
         );
         assert_eq!(
             interior_door_bounds(&idoor(Face::West)),
-            Some([1017.0, 65.0, 2033.0, 1017.01, 79.0, 2047.0])
+            Some([1016.0, 64.0, 2032.0, 1016.01, 80.0, 2048.0])
         );
         assert_eq!(
             interior_door_bounds(&idoor(Face::East)),
-            Some([1031.0, 65.0, 2033.0, 1031.01, 79.0, 2047.0])
+            Some([1032.0, 64.0, 2032.0, 1032.01, 80.0, 2048.0])
         );
         assert_eq!(interior_door_bounds(&idoor(Face::Up)), None);
     }

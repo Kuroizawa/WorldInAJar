@@ -170,42 +170,17 @@ impl ChunkGenerator for InteriorGenerator {
             return;
         }
 
-        // Compute the <= 4 layout cell indices covered by this chunk's four corner columns.
+        // Compute all layout cell indices whose room or margin shell (`-1` slabs in the previous
+        // pitch square) can overlap chunk (cx, cz).
         let Some(chunk_min_x) = cx.checked_mul(16) else {
-            return;
-        };
-        let Some(chunk_max_x) = chunk_min_x.checked_add(15) else {
             return;
         };
         let Some(chunk_min_z) = cz.checked_mul(16) else {
             return;
         };
-        let Some(chunk_max_z) = chunk_min_z.checked_add(15) else {
-            return;
-        };
 
-        let corners = [
-            (chunk_min_x, chunk_min_z),
-            (chunk_max_x, chunk_min_z),
-            (chunk_min_x, chunk_max_z),
-            (chunk_max_x, chunk_max_z),
-        ];
-
-        let mut cell_indices = [0i32; 4];
-        let mut cell_count: usize = 0;
-        for (bx, bz) in corners {
-            if let Some(idx) = layout::index_at(bx, bz, pitch)
-                && !cell_indices
-                    .get(..cell_count)
-                    .is_some_and(|slice| slice.contains(&idx))
-                && let Some(slot) = cell_indices.get_mut(cell_count)
-            {
-                *slot = idx;
-                cell_count += 1;
-            }
-        }
-
-        if cell_count == 0 {
+        let cell_indices = layout::cells_for_chunk(cx, cz, pitch);
+        if cell_indices.is_empty() {
             return;
         }
 
@@ -213,13 +188,10 @@ impl ChunkGenerator for InteriorGenerator {
         // The lock is dropped before touching `buffer`.
         let matching_geos: Vec<(JarId, CellGeo, i32)> = state::with_repo(|repo| {
             let mut found = Vec::new();
-            if let Some(indices) = cell_indices.get(..cell_count) {
-                for &cell_idx in indices {
-                    if let Some(record) = repo.by_cell(cell_idx) {
-                        let geo =
-                            CellGeo::from_record_with_layout(record, stride, gap, base_y);
-                        found.push((record.id(), geo, cell_idx));
-                    }
+            for &cell_idx in &cell_indices {
+                if let Some(record) = repo.by_cell(cell_idx) {
+                    let geo = CellGeo::from_record_with_layout(record, stride, gap, base_y);
+                    found.push((record.id(), geo, cell_idx));
                 }
             }
             found

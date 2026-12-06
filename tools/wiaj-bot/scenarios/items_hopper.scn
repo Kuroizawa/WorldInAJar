@@ -25,7 +25,7 @@ cmd give {bot} minecraft:hopper
 wait 10t
 hotbar 0
 expect_held "hopper"
-# the layer touching the south (door) wall is local z = 30; place the hopper on the floor at x+1
+# the layer touching the south (door) wall is local z = 31; place the hopper on the floor at x+1
 use_on $in:1,-1,0.5 up
 wait 10t
 mark

@@ -642,25 +642,31 @@ impl Config {
             .wrapping_add(self.interior.cell_gap)
     }
 
-    /// Maximum combined interior size along X and Z (`max(1, allocation-stride)`).
+    /// Maximum combined interior size along X and Z, leaving at least two blocks of margin
+    /// between adjacent cells' shells (`stride` when `cell-gap >= 2`, else `stride - (2 - gap)`).
     ///
     /// Java: `InteriorService.maximumInteriorSize`.
     #[must_use]
     pub const fn maximum_interior_size(&self) -> i32 {
-        if self.interior.allocation_stride < 1 {
-            1
+        let shortfall = if self.interior.cell_gap < 2 {
+            2_i32.saturating_sub(self.interior.cell_gap)
         } else {
-            self.interior.allocation_stride
-        }
+            0
+        };
+        let eff = self.interior.allocation_stride.saturating_sub(shortfall);
+        if eff < 1 { 1 } else { eff }
     }
 
-    /// Maximum combined interior height given the interior world's max build height
-    /// (`max(1, world_max_height - base-y)`).
+    /// Maximum combined interior height given the interior world's max build height, leaving one
+    /// block above the top cell for the margin ceiling shell
+    /// (`max(1, world_max_height - base-y - 1)`).
     ///
     /// Java: `InteriorService.maximumInteriorHeight`.
     #[must_use]
     pub const fn maximum_interior_height(&self, world_max_height: i32) -> i32 {
-        let diff = world_max_height.saturating_sub(self.interior.base_y);
+        let diff = world_max_height
+            .saturating_sub(self.interior.base_y)
+            .saturating_sub(1);
         if diff < 1 { 1 } else { diff }
     }
 
@@ -820,6 +826,14 @@ fn parse_isolation(tbl: &Table, out: &mut IsolationConfig, warnings: &mut Vec<St
     }
 }
 
+/// Minimum `interior.base-y` that leaves one block below for the margin floor shell in an
+/// overworld whose minimum build height is `-64` (Plan 15 Z4).
+pub const MIN_INTERIOR_BASE_Y: i32 = -63;
+
+/// Minimum `interior.cell-gap` required so adjacent pitch squares' margin shells (`-1` and `S`)
+/// never overlap and `CellLayout::cells_near` stays unambiguous (Plan 15 Z4).
+pub const MIN_INTERIOR_CELL_GAP: i32 = 2;
+
 fn parse_interior(tbl: &Table, out: &mut InteriorConfig, warnings: &mut Vec<String>) {
     let def = InteriorConfig::default();
     for (k, v) in tbl {
@@ -828,10 +842,26 @@ fn parse_interior(tbl: &Table, out: &mut InteriorConfig, warnings: &mut Vec<Stri
                 out.world = parse_string(v, "interior.world", &def.world, warnings);
             }
             "base-y" => {
-                out.base_y = parse_i32(v, "interior.base-y", def.base_y, warnings);
+                let raw = parse_i32(v, "interior.base-y", def.base_y, warnings);
+                if raw < MIN_INTERIOR_BASE_Y {
+                    warnings.push(format!(
+                        "Config key 'interior.base-y' ({raw}) must be >= {MIN_INTERIOR_BASE_Y} to leave room for the floor shell; clamping to {MIN_INTERIOR_BASE_Y}."
+                    ));
+                    out.base_y = MIN_INTERIOR_BASE_Y;
+                } else {
+                    out.base_y = raw;
+                }
             }
             "cell-gap" => {
-                out.cell_gap = parse_i32(v, "interior.cell-gap", def.cell_gap, warnings);
+                let raw = parse_i32(v, "interior.cell-gap", def.cell_gap, warnings);
+                if raw < MIN_INTERIOR_CELL_GAP {
+                    warnings.push(format!(
+                        "Config key 'interior.cell-gap' ({raw}) must be >= {MIN_INTERIOR_CELL_GAP} so adjacent shells stay disjoint; clamping to {MIN_INTERIOR_CELL_GAP}."
+                    ));
+                    out.cell_gap = MIN_INTERIOR_CELL_GAP;
+                } else {
+                    out.cell_gap = raw;
+                }
             }
             "allocation-stride" => {
                 out.allocation_stride =
@@ -1249,8 +1279,47 @@ mod tests {
         assert_eq!(cfg.preview.interior.outside_radius, 12);
         assert_eq!(cfg.cell_pitch(), 848);
         assert_eq!(cfg.maximum_interior_size(), 320);
-        assert_eq!(cfg.maximum_interior_height(320), 256);
+        assert_eq!(cfg.maximum_interior_height(320), 255);
         assert_eq!(cfg.maximum_interior_height(50), 1);
+    }
+
+    #[test]
+    fn interior_layout_validates_base_y_and_cell_gap_for_margin_shell() {
+        let (cfg, warnings) = Config::from_toml(
+            r#"
+[interior]
+base-y = -64
+cell-gap = 1
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.interior.base_y, MIN_INTERIOR_BASE_Y);
+        assert_eq!(cfg.interior.cell_gap, MIN_INTERIOR_CELL_GAP);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+
+        // Boundary values (-63 and 2) pass with zero warnings.
+        let (ok, warnings) = Config::from_toml(
+            r#"
+[interior]
+base-y = -63
+cell-gap = 2
+"#,
+        )
+        .unwrap();
+        assert_eq!(ok.interior.base_y, -63);
+        assert_eq!(ok.interior.cell_gap, 2);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // If a layout struct has gap < 2 (e.g. a stored legacy layout), maximum_interior_size
+        // compensates so adjacent margin shells do not overlap.
+        let mut tiny = Config::default();
+        tiny.interior.allocation_stride = 100;
+        tiny.interior.cell_gap = 1;
+        assert_eq!(tiny.maximum_interior_size(), 99);
+        tiny.interior.cell_gap = 0;
+        assert_eq!(tiny.maximum_interior_size(), 98);
+        tiny.interior.cell_gap = 2;
+        assert_eq!(tiny.maximum_interior_size(), 100);
     }
 
     #[test]

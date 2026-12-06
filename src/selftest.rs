@@ -1030,6 +1030,23 @@ fn check_index_at_matches_layout() -> Result<(), String> {
                 ));
             }
         }
+        // West and north margin slabs sit at min-1 (in the previous pitch square or negative coords).
+        for (x, z) in [(cell.min_x - 1, cell.min_z), (cell.min_x, cell.min_z - 1)] {
+            let near = layout::cells_near(x, z, pitch);
+            if !near.contains(&Some(idx)) {
+                return Err(format!(
+                    "layout::cells_near({x}, {z}, {pitch}) = {near:?}, expected to contain Some({idx})"
+                ));
+            }
+            let chunk_cells = layout::cells_for_chunk(x >> 4, z >> 4, pitch);
+            if !chunk_cells.contains(&idx) {
+                return Err(format!(
+                    "layout::cells_for_chunk({}, {}, {pitch}) = {chunk_cells:?}, expected to contain {idx}",
+                    x >> 4,
+                    z >> 4
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1052,7 +1069,12 @@ fn check_shell_plan_single_cell(server: &Server) -> Result<(), String> {
         scale: 32,
         assembly: JarAssembly::single(),
     };
-    let (cx0, cz0, cx1, cz1) = geo.chunk_range();
+    let (cx0, cz0, cx1, cz1) = geo.shell_chunk_range();
+    if cx0 != -1 || cz0 != -1 {
+        return Err(format!(
+            "cell 0 margin shell chunk range expected to start at (-1, -1), got ({cx0}, {cz0})"
+        ));
+    }
     let mut total_fills: usize = 0;
 
     for cx in cx0..=cx1 {
@@ -1074,6 +1096,14 @@ fn check_shell_plan_single_cell(server: &Server) -> Result<(), String> {
         }
     }
 
+    if shell::shell_fills(&geo, -1, 0, min_y, max_y).is_empty()
+        || shell::shell_fills(&geo, 0, -1, min_y, max_y).is_empty()
+    {
+        return Err("west/north margin chunks (-1, 0) and (0, -1) produced 0 shell fills".to_owned());
+    }
+    if !shell::shell_fills(&geo, -1, -1, min_y, max_y).is_empty() {
+        return Err("corner chunk (-1, -1) should have 0 margin shell fills".to_owned());
+    }
     if total_fills == 0 {
         return Err("shell_fills produced 0 fills for scale-32 jar at cell 0".to_owned());
     }
@@ -1647,12 +1677,18 @@ fn expect_blocks(cell: i32, present: &[([i32; 3], u16)], air: &[[i32; 3]]) -> Re
 fn verify_combine_result() -> Result<(), String> {
     let stone = combo_state("minecraft:stone")?;
     let dirt = combo_state("minecraft:dirt")?;
-    // Blocks of both sources at the planned offsets (source B shifted by one cell = 16 blocks);
-    // the joined face (x = 15 | x = 16) carries no barrier remnant.
+    let barrier = combo_state("minecraft:barrier")?;
+    // Margin model: the shell lies outside the cell boxes, so blocks on the joined faces
+    // (x = 15 of target, x = 0 -> 16 of source) are ordinary content and copied intact.
     expect_blocks(
         TEST_COMBO_OUT_CELL,
-        &[([2, 2, 2], stone), ([COMBO_SCALE + 3, 4, 5], dirt)],
-        &[[15, 5, 5], [16, 5, 5]],
+        &[
+            ([2, 2, 2], stone),
+            ([COMBO_SCALE + 3, 4, 5], dirt),
+            ([15, 5, 5], barrier),
+            ([COMBO_SCALE, 5, 5], barrier),
+        ],
+        &[[7, 7, 7]],
     )
 }
 

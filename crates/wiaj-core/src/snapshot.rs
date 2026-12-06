@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
 
 use crate::assembly::Cell;
-use crate::boundary::InteriorBoundary;
 use crate::error::CoreError;
 use crate::interior_geo::CellGeo;
 
@@ -1010,9 +1009,9 @@ pub struct OwnedComposePart {
 #[derive(Clone, Debug)]
 struct CellCopyPlan {
     part_idx: usize,
-    /// Inclusive source-local min block of the non-barrier interior box.
+    /// Inclusive source-local min block of the cell box.
     src_lo: [i32; 3],
-    /// Inclusive source-local max block of the non-barrier interior box.
+    /// Inclusive source-local max block of the cell box.
     src_hi: [i32; 3],
     /// Block translation `offset_cells * scale`.
     delta: [i32; 3],
@@ -1028,6 +1027,9 @@ fn build_cell_copy_plan(
     target: &CellGeo,
 ) -> Option<CellCopyPlan> {
     let s = target.scale;
+    if s <= 0 {
+        return None;
+    }
     if !source_geo.assembly.contains(src_cell.x, src_cell.y, src_cell.z) {
         return None;
     }
@@ -1040,57 +1042,8 @@ fn build_cell_copy_plan(
         return None;
     }
 
-    // Because InteriorBoundary::is_barrier evaluates all 6 faces independently,
-    // a block (bx, by, bz) is a barrier in EITHER source OR target iff its coordinate
-    // lies on a face that is exposed in source OR exposed in target.
-    let neg_x = !source_geo
-        .assembly
-        .contains(src_cell.x.wrapping_sub(1), src_cell.y, src_cell.z)
-        || !target
-            .assembly
-            .contains(dst_cell.x.wrapping_sub(1), dst_cell.y, dst_cell.z);
-    let pos_x = !source_geo
-        .assembly
-        .contains(src_cell.x.wrapping_add(1), src_cell.y, src_cell.z)
-        || !target
-            .assembly
-            .contains(dst_cell.x.wrapping_add(1), dst_cell.y, dst_cell.z);
-    let neg_y = !source_geo
-        .assembly
-        .contains(src_cell.x, src_cell.y.wrapping_sub(1), src_cell.z)
-        || !target
-            .assembly
-            .contains(dst_cell.x, dst_cell.y.wrapping_sub(1), dst_cell.z);
-    let pos_y = !source_geo
-        .assembly
-        .contains(src_cell.x, src_cell.y.wrapping_add(1), src_cell.z)
-        || !target
-            .assembly
-            .contains(dst_cell.x, dst_cell.y.wrapping_add(1), dst_cell.z);
-    let neg_z = !source_geo
-        .assembly
-        .contains(src_cell.x, src_cell.y, src_cell.z.wrapping_sub(1))
-        || !target
-            .assembly
-            .contains(dst_cell.x, dst_cell.y, dst_cell.z.wrapping_sub(1));
-    let pos_z = !source_geo
-        .assembly
-        .contains(src_cell.x, src_cell.y, src_cell.z.wrapping_add(1))
-        || !target
-            .assembly
-            .contains(dst_cell.x, dst_cell.y, dst_cell.z.wrapping_add(1));
-
-    let bx_lo = if neg_x { 1 } else { 0 };
-    let bx_hi = if pos_x { s - 2 } else { s - 1 };
-    let by_lo = if neg_y { 1 } else { 0 };
-    let by_hi = if pos_y { s - 2 } else { s - 1 };
-    let bz_lo = if neg_z { 1 } else { 0 };
-    let bz_hi = if pos_z { s - 2 } else { s - 1 };
-
-    if bx_lo > bx_hi || by_lo > by_hi || bz_lo > bz_hi {
-        return None;
-    }
-
+    // Under the margin model the shell lies strictly outside every cell box, so the entire
+    // [0, S)^3 box of every copied cell is playable room content.
     let src_origin = [
         src_cell.x.checked_mul(s)?,
         src_cell.y.checked_mul(s)?,
@@ -1102,34 +1055,13 @@ fn build_cell_copy_plan(
         offset_cells[2].checked_mul(s)?,
     ];
 
-    let src_lo = [
-        src_origin[0].checked_add(bx_lo)?,
-        src_origin[1].checked_add(by_lo)?,
-        src_origin[2].checked_add(bz_lo)?,
-    ];
+    let hi_offset = s.checked_sub(1)?;
+    let src_lo = src_origin;
     let src_hi = [
-        src_origin[0].checked_add(bx_hi)?,
-        src_origin[1].checked_add(by_hi)?,
-        src_origin[2].checked_add(bz_hi)?,
+        src_origin[0].checked_add(hi_offset)?,
+        src_origin[1].checked_add(hi_offset)?,
+        src_origin[2].checked_add(hi_offset)?,
     ];
-
-    // Verify barrier-free invariants match InteriorBoundary::is_barrier.
-    debug_assert!(!InteriorBoundary::is_barrier(
-        &source_geo.assembly,
-        src_cell,
-        s,
-        bx_lo,
-        by_lo,
-        bz_lo
-    ));
-    debug_assert!(!InteriorBoundary::is_barrier(
-        &target.assembly,
-        dst_cell,
-        s,
-        bx_lo,
-        by_lo,
-        bz_lo
-    ));
 
     let sections = Snapshot::section_keys_in_bounds((src_lo, src_hi));
     Some(CellCopyPlan {
@@ -1189,7 +1121,7 @@ fn copy_one_section(
         return;
     }
 
-    // Block-wise fallback clipped to the non-barrier interior box.
+    // Block-wise fallback clipped to the full cell box.
     let x0 = sx0.max(plan.src_lo[0]);
     let x1 = sx1.min(plan.src_hi[0]);
     let y0 = sy0.max(plan.src_lo[1]);
@@ -1273,9 +1205,9 @@ fn copy_plan_block_entities(source: &Snapshot, plan: &CellCopyPlan, out: &mut Sn
 
 /// Composes one or more source snapshots into a fresh target [`Snapshot`].
 ///
-/// For each source cell, copies every block to `target_local = source_local + offset_cells * scale`,
-/// excluding blocks on either the source's barrier shell or the target's barrier shell.
-/// Also copies and translates block entities within the non-barrier volume.
+/// For each source cell, copies the full `[0, scale)^3` cell box to
+/// `target_local = source_local + offset_cells * scale`, together with all block entities inside
+/// that cell box.
 ///
 /// Fails with [`CoreError::InvalidArgument`] if `target.scale <= 0` or any part's scale differs
 /// from `target.scale`.
@@ -1477,26 +1409,6 @@ mod tests {
                 for by in 0..s {
                     for bz in 0..s {
                         for bx in 0..s {
-                            if InteriorBoundary::is_barrier(
-                                &part.source_geo.assembly,
-                                src_cell,
-                                s,
-                                bx,
-                                by,
-                                bz,
-                            ) {
-                                continue;
-                            }
-                            if InteriorBoundary::is_barrier(
-                                &target.assembly,
-                                dst_cell,
-                                s,
-                                bx,
-                                by,
-                                bz,
-                            ) {
-                                continue;
-                            }
                             let src_l = [
                                 src_cell.x * s + bx,
                                 src_cell.y * s + by,
@@ -1649,16 +1561,16 @@ mod tests {
     }
 
     #[test]
-    fn compose_single_cell_strips_barriers_and_preserves_interior() {
+    fn compose_single_cell_copies_full_room_box_including_edge_layers() {
         let geo = single_geo(32);
         let mut src = Snapshot::new(32);
-        // Put barrier marker (99) on shell faces and stone (1) inside.
+        // Blocks at local 0 and 31 are playable room blocks under the margin model and must be copied.
         for x in 0..32 {
             for y in 0..32 {
                 for z in 0..32 {
-                    let is_shell =
+                    let is_edge =
                         x == 0 || x == 31 || y == 0 || y == 31 || z == 0 || z == 31;
-                    if is_shell {
+                    if is_edge {
                         src.set([x, y, z], 99);
                     } else if (x + y + z) % 7 == 0 {
                         src.set([x, y, z], 1);
@@ -1667,7 +1579,7 @@ mod tests {
             }
         }
         src.set_block_entity([5, 5, 5], vec![10, 0]);
-        src.set_block_entity([0, 5, 5], vec![10, 0]); // on shell -> must be dropped
+        src.set_block_entity([0, 5, 5], vec![10, 0]); // on local x=0 -> preserved!
 
         let cells = [Cell::new(0, 0, 0)];
         let parts = [ComposePart {
@@ -1679,14 +1591,15 @@ mod tests {
         let composed = compose(&geo, &parts).unwrap();
         let expected = brute_force_compose(&geo, &parts);
         assert_snapshots_equal(&composed, &expected, ([0, 0, 0], [31, 31, 31]));
-        assert_eq!(composed.get([0, 5, 5]), 0);
+        assert_eq!(composed.get([0, 5, 5]), 99);
+        assert_eq!(composed.get([31, 31, 31]), 99);
         assert_eq!(composed.get([1, 2, 4]), 1);
         assert!(composed.block_entities.contains_key(&[5, 5, 5]));
-        assert!(!composed.block_entities.contains_key(&[0, 5, 5]));
+        assert!(composed.block_entities.contains_key(&[0, 5, 5]));
     }
 
     #[test]
-    fn compose_two_attached_along_x_no_barrier_remnants() {
+    fn compose_two_attached_along_x_preserves_blocks_on_joined_seam() {
         let src_geo = single_geo(32);
         let target_geo = CellGeo {
             min: [0, 64, 0],
@@ -1696,16 +1609,17 @@ mod tests {
 
         let mut left = Snapshot::new(32);
         let mut right = Snapshot::new(32);
-        // Simulate real scanned snapshots that include barrier (999) on their outer shell.
+        // Under the margin model, blocks placed at local x=31 of left and x=0 of right are room
+        // content (not shell) and must survive combining into the 2x1x1 assembly.
         for y in 0..32 {
             for z in 0..32 {
-                left.set([31, y, z], 999);
-                right.set([0, y, z], 999);
+                left.set([31, y, z], 77);
+                right.set([0, y, z], 88);
             }
         }
         left.set([30, 10, 10], 11);
         right.set([1, 10, 10], 22);
-        right.set_block_entity([4, 4, 4], vec![0x0A, 0x00]);
+        right.set_block_entity([0, 4, 4], vec![0x0A, 0x00]);
 
         let c0 = [Cell::new(0, 0, 0)];
         let parts = [
@@ -1727,17 +1641,17 @@ mod tests {
         let expected = brute_force_compose(&target_geo, &parts);
         assert_snapshots_equal(&composed, &expected, ([0, 0, 0], [63, 31, 31]));
 
-        // Joined seam at x=31 and x=32 has NO barrier remnants from either source.
-        for y in 1..31 {
-            for z in 1..31 {
-                assert_eq!(composed.get([31, y, z]), 0);
-                assert_eq!(composed.get([32, y, z]), 0);
+        // Joined seam at x=31 and x=32 preserves both cells' room blocks.
+        for y in 0..32 {
+            for z in 0..32 {
+                assert_eq!(composed.get([31, y, z]), 77);
+                assert_eq!(composed.get([32, y, z]), 88);
             }
         }
         assert_eq!(composed.get([30, 10, 10]), 11);
         assert_eq!(composed.get([33, 10, 10]), 22);
         assert_eq!(
-            composed.block_entities.get(&[36, 4, 4]),
+            composed.block_entities.get(&[32, 4, 4]),
             Some(&vec![0x0A, 0x00])
         );
     }

@@ -476,10 +476,41 @@ mod tests {
             &JarAssembly::single(),
             9,
             32,
-            256,
+            255,
         );
 
         assert!(candidates.is_empty());
+
+        // Margin ceiling leaves 255 blocks of height above base-y=64 in a 320-high overworld:
+        // stacking a 7-tall scale-32 jar to 8 cells (256 blocks) must be rejected.
+        let tall = jar(vec![JarPart::new(0, 0, 0, 1, 7, 1).unwrap()]);
+        let too_tall = CombinationPlanner::attachment_candidates(
+            &tall,
+            10,
+            64 + 6,
+            10,
+            Face::Up,
+            &JarAssembly::single(),
+            9,
+            320,
+            255,
+        );
+        assert!(too_tall.is_empty());
+
+        // 6 -> 7 cells (224 <= 255) still fits.
+        let fits = jar(vec![JarPart::new(0, 0, 0, 1, 6, 1).unwrap()]);
+        let ok = CombinationPlanner::attachment_candidates(
+            &fits,
+            10,
+            64 + 5,
+            10,
+            Face::Up,
+            &JarAssembly::single(),
+            9,
+            320,
+            255,
+        );
+        assert_eq!(ok.len(), 1);
     }
 
     // Ported from CombinationPlannerTest.java:39-55

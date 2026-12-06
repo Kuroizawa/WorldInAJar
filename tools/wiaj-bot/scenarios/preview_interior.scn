@@ -57,8 +57,8 @@ expect_display_block stone >= 40
 # giant blocks: edge = the jar scale
 expect_display_scale ≈ 32 tol=0.001
 # positions: min corner = cell + offset * 32. The portal slab (south wall) starts at
-# (cx - 0.005, cy - 0.005, cz + 31): gold is (-2, 0, 0) blocks from the jar origin.
-expect_display_offset nether_portal gold_block -65 0 -30.985 tol=0.01
+# (cx - 0.005, cy - 0.005, cz + 32): gold is (-2, 0, 0) blocks from the jar origin.
+expect_display_offset nether_portal gold_block -64 0 -31.985 tol=0.01
 expect_display_offset gold_block emerald_block 64 0 -128 tol=0.01
 expect_display_offset emerald_block iron_block 64 0 192 tol=0.01
 

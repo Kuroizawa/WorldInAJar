@@ -324,10 +324,10 @@ mod tests {
             .find(|i| matches!(i.key, InteriorKey::Surface { side: Side::South, layer: 1, .. }))
             .unwrap();
         assert_eq!(slab.state, 20);
-        // The portal's front lies on the shell's inner face (z = S - 1 = 3, local 3 - 2); the
+        // The portal's front lies on the shell's inner face (z = S = 4, local 4 - 2 = 2); the
         // black backing starts just behind the plane.
-        assert!((slab.translation[2] + 6.0 / 16.0 * 0.04 - 1.0).abs() < 1e-5, "{slab:?}");
-        assert!((backing.translation[2] - 1.012).abs() < 1e-5, "{backing:?}");
+        assert!((slab.translation[2] + 6.0 / 16.0 * 0.04 - 2.0).abs() < 1e-5, "{slab:?}");
+        assert!((backing.translation[2] - 2.012).abs() < 1e-5, "{backing:?}");
         // No door -> no slab.
         let nodoor = build_surfaces(&a, 4, [4, 4, 4], None, &states(), true);
         assert_eq!(nodoor.len(), 6);

@@ -1,4 +1,4 @@
-# The default jar scale since 1.1.1: an 8-block room (6 x 6 x 6 open). The whole lifecycle of
+# The default jar scale since 1.1.1: an 8-block room (8 x 8 x 8 open). The whole lifecycle of
 # jar_lifecycle.scn with the real default instead of the harness base of 32.
 # config: jar.scale=8
 
@@ -40,6 +40,25 @@ expect_chat "State: placed at"
 expect_chat "scale: 8"
 expect_chat "Respawn point: not set"
 expect_chat "Occupants: {bot}"
+
+# --- 8x8x8 open room: local 0 and local 7 were inside the old padding walls; placing blocks there
+# works now (cell 0 min = 0/64/0, floor barrier at y = 63)
+cmd give {bot} minecraft:cobblestone 2
+wait 10t
+hotbar_find "cobblestone"
+move 1.5 64 1.5
+wait 3t
+use_on 0 63 0 up
+expect_block 0 64 0 cobblestone
+cmd jar selftest marker 0 64 0 cobblestone
+expect_log "SELFTEST OK marker (0,64,0)" 5s
+move 6.5 64 6.5
+wait 3t
+use_on 7 63 7 up
+expect_block 7 64 7 cobblestone
+cmd jar selftest marker 7 64 7 cobblestone
+expect_log "SELFTEST OK marker (7,64,7)" 5s
+expect_held_empty
 
 # --- leave with /jar exit
 cmd jar exit

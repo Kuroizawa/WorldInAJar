@@ -29,19 +29,18 @@ struct Range {
 }
 
 impl Range {
-    /// spec04 §8.6: `x in [max(1, ax*S), min(sizeX-1, (ax+1)*S))`, `y in [max(0, ay*S),
-    /// min(sizeY-1, (ay+1)*S))`, `z` like `x`. This skips the boundary walls and the top layer of
-    /// the **whole** interior box; interfaces between adjacent cells are not skipped.
-    fn of(cell: Cell, scale: i32, size: [i32; 3]) -> Self {
+    /// Margin model: every block inside `[c*S, (c+1)*S)` on all three axes is room content;
+    /// the barrier shell lies outside the cell box so no boundary layer is skipped.
+    fn of(cell: Cell, scale: i32) -> Self {
         let lo = |c: i32| c.saturating_mul(scale);
         let hi = |c: i32| c.saturating_add(1).saturating_mul(scale);
         Self {
-            x0: lo(cell.x).max(1),
-            x1: hi(cell.x).min(size[0].saturating_sub(1)),
-            y0: lo(cell.y).max(0),
-            y1: hi(cell.y).min(size[1].saturating_sub(1)),
-            z0: lo(cell.z).max(1),
-            z1: hi(cell.z).min(size[2].saturating_sub(1)),
+            x0: lo(cell.x),
+            x1: hi(cell.x),
+            y0: lo(cell.y),
+            y1: hi(cell.y),
+            z0: lo(cell.z),
+            z1: hi(cell.z),
         }
     }
 
@@ -59,7 +58,6 @@ impl Range {
 pub struct SampleJob {
     cells: Vec<Cell>,
     scale: i32,
-    size: [i32; 3],
     maximum: usize,
     cell_idx: usize,
     range: Option<Range>,
@@ -80,15 +78,9 @@ impl SampleJob {
     pub fn new(assembly: &JarAssembly, scale: i32, maximum: usize, snapshot_version: u64) -> Self {
         let mut cells: Vec<Cell> = assembly.cells().to_vec();
         cells.sort_by_key(|c| (c.y, c.x, c.z));
-        let size = [
-            assembly.width().saturating_mul(scale),
-            assembly.height().saturating_mul(scale),
-            assembly.depth().saturating_mul(scale),
-        ];
         Self {
             cells,
             scale,
-            size,
             maximum,
             cell_idx: 0,
             range: None,
@@ -150,7 +142,7 @@ impl SampleJob {
                 match self.cells.get(self.cell_idx).copied() {
                     None => self.done = true,
                     Some(cell) => {
-                        let r = Range::of(cell, self.scale, self.size);
+                        let r = Range::of(cell, self.scale);
                         work = work.saturating_add(1);
                         if r.is_empty() {
                             self.cell_idx = self.cell_idx.saturating_add(1);
@@ -346,33 +338,43 @@ mod tests {
     }
 
     #[test]
-    fn order_is_y_then_x_then_z_and_boundary_layers_are_skipped() {
-        // 1x1x1 jar at scale 4: size 4, x in [1,3), y in [0,3), z in [1,3).
+    fn order_is_y_then_x_then_z_and_covers_the_full_cell_box() {
+        // 1x1x1 jar at scale 4: margin shell is outside, so x, y, z all span [0, 4).
         let a = JarAssembly::single();
         let snap = snap_with(
             4,
             &[
                 ([2, 1, 1], STONE),
                 ([1, 1, 2], STONE),
-                ([1, 0, 1], STONE), // y = 0 is drawn
+                ([1, 0, 1], STONE),
                 ([1, 1, 1], STONE),
-                ([0, 1, 1], STONE), // x = 0 wall: skipped
-                ([3, 1, 1], STONE), // x = size-1 wall: skipped
-                ([1, 3, 1], STONE), // top layer: skipped
-                ([1, 1, 0], STONE), // z = 0 wall: skipped
-                ([1, 1, 3], STONE), // z = size-1 wall: skipped
+                ([0, 1, 1], STONE), // x = 0: drawn
+                ([3, 1, 1], STONE), // x = size-1: drawn
+                ([1, 3, 1], STONE), // top layer y = size-1: drawn
+                ([1, 1, 0], STONE), // z = 0: drawn
+                ([1, 1, 3], STONE), // z = size-1: drawn
             ],
         );
         let got = sample_interior(&snap, &a, 4, &facts(), 100);
         assert_eq!(
             locals(&got),
-            vec![[1, 0, 1], [1, 1, 1], [1, 1, 2], [2, 1, 1]]
+            vec![
+                [1, 0, 1],
+                [0, 1, 1],
+                [1, 1, 0],
+                [1, 1, 1],
+                [1, 1, 2],
+                [1, 1, 3],
+                [2, 1, 1],
+                [3, 1, 1],
+                [1, 3, 1],
+            ]
         );
     }
 
     #[test]
     fn enclosed_block_is_not_emitted_but_its_shell_is() {
-        // scale 8: x,z in [1,7), y in [0,7). A 3x3x3 stone cube at 2..=4.
+        // scale 8: x,y,z in [0,8). A 3x3x3 stone cube at 2..=4.
         let a = JarAssembly::cuboid(1, 1, 1).unwrap();
         let mut blocks = Vec::new();
         for x in 2..=4 {
@@ -425,20 +427,20 @@ mod tests {
     }
 
     #[test]
-    fn two_cell_assembly_emits_the_interface_blocks_in_cell_order() {
-        // 2x1x1 jar at scale 4: size [8,4,4]; cell 0 covers x in [1,4), cell 1 x in [4,7).
+    fn two_cell_assembly_emits_the_interface_and_outer_blocks_in_cell_order() {
+        // 2x1x1 jar at scale 4: cell 0 covers x in [0,4), cell 1 covers x in [4,8).
         let a = JarAssembly::cuboid(2, 1, 1).unwrap();
         let snap = snap_with(
             4,
             &[
                 ([4, 1, 1], STONE), // first block of cell 1
                 ([3, 1, 1], STONE), // last block of cell 0 (the interface is not skipped)
-                ([1, 1, 1], STONE),
-                ([7, 1, 1], STONE), // outer wall x = sizeX-1: skipped
+                ([0, 1, 1], STONE), // outer face x = 0: drawn
+                ([7, 1, 1], STONE), // outer face x = sizeX-1: drawn
             ],
         );
         let got = sample_interior(&snap, &a, 4, &facts(), 100);
-        assert_eq!(locals(&got), vec![[1, 1, 1], [3, 1, 1], [4, 1, 1]]);
+        assert_eq!(locals(&got), vec![[0, 1, 1], [3, 1, 1], [4, 1, 1], [7, 1, 1]]);
     }
 
     #[test]

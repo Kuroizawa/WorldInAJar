@@ -42,6 +42,7 @@ pub mod item_codec;
 pub mod item_track;
 pub mod layout;
 pub mod legacy;
+pub mod legacy_shell;
 pub mod list_format;
 pub mod lore;
 pub mod materialize;

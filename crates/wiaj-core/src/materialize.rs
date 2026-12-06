@@ -16,8 +16,7 @@
 //! afterwards from the shell plan and the snapshot ([`ChunkJob`]). Everything here is pure; the
 //! plugin performs the host calls.
 
-use crate::assembly::Cell;
-use crate::boundary::InteriorBoundary;
+use crate::boundary::is_margin_shell;
 use crate::error::CoreError;
 use crate::interior_geo::CellGeo;
 use crate::shell::{self, Fill};
@@ -65,47 +64,18 @@ pub fn view_reach_warning(
     ))
 }
 
-/// Whether the world block `(x, y, z)` is part of `geo`'s barrier shell (pure, O(1)).
+/// Whether the world block `(x, y, z)` is part of `geo`'s margin barrier shell (pure, O(1)).
 #[must_use]
 pub fn is_shell_block(geo: &CellGeo, x: i32, y: i32, z: i32) -> bool {
-    if geo.scale <= 0 {
-        return false;
-    }
-    let rel = [
-        i64::from(x) - i64::from(geo.min[0]),
-        i64::from(y) - i64::from(geo.min[1]),
-        i64::from(z) - i64::from(geo.min[2]),
-    ];
-    if rel.iter().any(|&v| v < 0) {
-        return false;
-    }
-    let s = i64::from(geo.scale);
-    let (Ok(cx), Ok(cy), Ok(cz)) = (
-        i32::try_from(rel[0] / s),
-        i32::try_from(rel[1] / s),
-        i32::try_from(rel[2] / s),
-    ) else {
-        return false;
-    };
-    if !geo.assembly.contains(cx, cy, cz) {
-        return false;
-    }
-    let (Ok(lx), Ok(ly), Ok(lz)) = (
-        i32::try_from(rel[0] % s),
-        i32::try_from(rel[1] % s),
-        i32::try_from(rel[2] % s),
-    ) else {
-        return false;
-    };
-    InteriorBoundary::is_barrier(&geo.assembly, Cell::new(cx, cy, cz), geo.scale, lx, ly, lz)
+    is_margin_shell(geo, x, y, z)
 }
 
-/// Whether any assembly cell of `geo` has blocks in chunk column `(cx, cz)`.
+/// Whether any assembly cell box (room/content) of `geo` overlaps chunk column `(cx, cz)`.
 ///
-/// The bounding chunk range of an L-shaped assembly can contain columns without a single jar
-/// block; those never need materializing.
+/// Excludes pure-shell margin columns (those that hold only a side barrier slab at `-1` / `S`
+/// and no room block).
 #[must_use]
-pub fn chunk_touches(geo: &CellGeo, cx: i32, cz: i32) -> bool {
+pub fn chunk_touches_content(geo: &CellGeo, cx: i32, cz: i32) -> bool {
     if geo.scale <= 0 {
         return false;
     }
@@ -120,10 +90,74 @@ pub fn chunk_touches(geo: &CellGeo, cx: i32, cz: i32) -> bool {
     })
 }
 
-/// Every chunk column `(cx, cz)` that holds blocks of `geo`'s assembly, in `(cz, cx)` order.
+/// Every chunk column `(cx, cz)` that holds room/content blocks of `geo`'s assembly, in
+/// `(cz, cx)` order.
+#[must_use]
+pub fn content_chunks(geo: &CellGeo) -> Vec<(i32, i32)> {
+    let (cx0, cz0, cx1, cz1) = geo.chunk_range();
+    let mut out = Vec::new();
+    for cz in cz0..=cz1 {
+        for cx in cx0..=cx1 {
+            if chunk_touches_content(geo, cx, cz) {
+                out.push((cx, cz));
+            }
+        }
+    }
+    out
+}
+
+/// Whether chunk column `(cx, cz)` holds any room block or margin shell slab of `geo`.
+///
+/// Corner chunks outside in both X and Z (and empty holes of concave assemblies) hold neither room
+/// nor face-adjacent shell slabs and return `false`.
+#[must_use]
+pub fn chunk_touches(geo: &CellGeo, cx: i32, cz: i32) -> bool {
+    if geo.scale <= 0 {
+        return false;
+    }
+    let s = i64::from(geo.scale);
+    let x0 = i64::from(cx) << 4;
+    let z0 = i64::from(cz) << 4;
+    let (x1, z1) = (x0 + 15, z0 + 15);
+    geo.assembly.cells().iter().any(|c| {
+        let cx0 = i64::from(geo.min[0]) + i64::from(c.x) * s;
+        let cx1 = cx0 + s - 1;
+        let cz0 = i64::from(geo.min[2]) + i64::from(c.z) * s;
+        let cz1 = cz0 + s - 1;
+        let in_x = cx0 <= x1 && cx1 >= x0;
+        let in_z = cz0 <= z1 && cz1 >= z0;
+        if in_x && in_z {
+            return true;
+        }
+        // West (-X) or East (+X) margin wall slab spans [cz0..=cz1].
+        if in_z {
+            let neg_x = (x0..=x1).contains(&(cx0 - 1))
+                && !geo.assembly.contains(c.x.wrapping_sub(1), c.y, c.z);
+            let pos_x = (x0..=x1).contains(&(cx1 + 1))
+                && !geo.assembly.contains(c.x.wrapping_add(1), c.y, c.z);
+            if neg_x || pos_x {
+                return true;
+            }
+        }
+        // North (-Z) or South (+Z) margin wall slab spans [cx0..=cx1].
+        if in_x {
+            let neg_z = (z0..=z1).contains(&(cz0 - 1))
+                && !geo.assembly.contains(c.x, c.y, c.z.wrapping_sub(1));
+            let pos_z = (z0..=z1).contains(&(cz1 + 1))
+                && !geo.assembly.contains(c.x, c.y, c.z.wrapping_add(1));
+            if neg_z || pos_z {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// Every chunk column `(cx, cz)` that holds any room or margin-shell block of `geo`'s assembly,
+/// in `(cz, cx)` order.
 #[must_use]
 pub fn touching_chunks(geo: &CellGeo) -> Vec<(i32, i32)> {
-    let (cx0, cz0, cx1, cz1) = geo.chunk_range();
+    let (cx0, cz0, cx1, cz1) = geo.shell_chunk_range();
     let mut out = Vec::new();
     for cz in cz0..=cz1 {
         for cx in cx0..=cx1 {
@@ -135,7 +169,7 @@ pub fn touching_chunks(geo: &CellGeo) -> Vec<(i32, i32)> {
     out
 }
 
-/// Which chunk columns of one cell are materialized, as a bitmap over the cell's chunk range.
+/// Which chunk columns of one cell are materialized, as a bitmap over the cell's shell chunk range.
 ///
 /// A cell file stores the range it was created for; [`MaterialMap::fits`] rejects a file whose
 /// range no longer matches the jar (it is then treated as "nothing materialized").
@@ -150,10 +184,10 @@ pub struct MaterialMap {
 }
 
 impl MaterialMap {
-    /// An empty map (nothing materialized) covering `geo`'s bounding chunk range.
+    /// An empty map (nothing materialized) covering `geo`'s bounding shell chunk range.
     #[must_use]
     pub fn for_geo(geo: &CellGeo) -> Self {
-        let (cx0, cz0, cx1, cz1) = geo.chunk_range();
+        let (cx0, cz0, cx1, cz1) = geo.shell_chunk_range();
         let width = u32::try_from(i64::from(cx1) - i64::from(cx0) + 1).unwrap_or(0);
         let height = u32::try_from(i64::from(cz1) - i64::from(cz0) + 1).unwrap_or(0);
         let width = width.min(MAX_MAP_SIDE);
@@ -170,7 +204,7 @@ impl MaterialMap {
         }
     }
 
-    /// Whether this map was built for exactly `geo`'s chunk range.
+    /// Whether this map was built for exactly `geo`'s shell chunk range.
     #[must_use]
     pub fn fits(&self, geo: &CellGeo) -> bool {
         let fresh = Self::for_geo(geo);
@@ -320,13 +354,19 @@ pub fn shell_sample(
         return Vec::new();
     }
     let fills = shell::shell_fills(geo, cx, cz, min_y, max_y);
-    if fills.is_empty() {
+    sample_fills(&fills, max)
+}
+
+/// Picks up to `max` deterministic world positions spread across `fills`.
+#[must_use]
+pub(crate) fn sample_fills(fills: &[Fill], max: usize) -> Vec<[i32; 3]> {
+    if max == 0 || fills.is_empty() {
         return Vec::new();
     }
     let total: u64 = fills.iter().map(fill_volume).sum();
     let mut out = Vec::new();
     let mut quota_left = max;
-    for fill in &fills {
+    for fill in fills {
         if quota_left == 0 {
             break;
         }
@@ -392,8 +432,9 @@ pub enum Write {
     Content([i32; 3], u16),
 }
 
-/// The writes that materialize one chunk column of one cell: the shell first, then the snapshot
-/// content (never on a shell position), iterated lazily so the plugin can spread them over ticks.
+/// The writes that materialize one chunk column of one cell: the margin shell first, then the
+/// snapshot content (inside the cell boxes), iterated lazily so the plugin can spread them over
+/// ticks.
 #[derive(Clone, Debug)]
 pub struct ChunkJob {
     fills: Vec<Fill>,
@@ -437,7 +478,7 @@ impl ChunkJob {
         self.shell_total
     }
 
-    /// Non-air snapshot blocks of this chunk (outside the shell).
+    /// Non-air snapshot blocks of this chunk (inside the cell boxes).
     #[must_use]
     pub fn content_total(&self) -> usize {
         self.content.len()
@@ -483,8 +524,8 @@ impl ChunkJob {
     }
 }
 
-/// Every non-air snapshot block of chunk column `(cx, cz)` inside the assembly and off the shell
-/// (the blocks [`ChunkJob`] writes after the shell), sorted bottom-up by section.
+/// Every non-air snapshot block of chunk column `(cx, cz)` inside the assembly room (the full cell
+/// boxes; the margin shell lies strictly outside), sorted bottom-up by section.
 #[must_use]
 pub fn content_blocks(
     geo: &CellGeo,
@@ -545,7 +586,7 @@ pub fn content_blocks(
             else {
                 continue;
             };
-            if !geo.contains_block(wx, wy, wz) || is_shell_block(geo, wx, wy, wz) {
+            if !geo.contains_block(wx, wy, wz) {
                 continue;
             }
             out.push(([wx, wy, wz], state));
@@ -681,7 +722,7 @@ mod tests {
     fn map_marks_and_reports_chunks() {
         let geo = geo_of(JarAssembly::single(), 32, [848, 64, 0]);
         let mut map = MaterialMap::for_geo(&geo);
-        let (cx0, cz0, cx1, cz1) = geo.chunk_range();
+        let (cx0, cz0, cx1, cz1) = geo.shell_chunk_range();
         assert!(!map.is_dirty());
         assert!(!map.is_done(cx0, cz0));
         assert!(map.mark(cx0, cz0));
@@ -745,24 +786,45 @@ mod tests {
     }
 
     #[test]
-    fn touching_chunks_skip_holes_of_an_l_shape() {
-        // An L: cells (0,0,0) and (1,0,0) and (0,0,1) at scale 32: the chunk columns of cell
-        // (1,0,1) (x 32..63, z 32..63) hold no jar block.
+    fn touching_chunks_include_shell_columns_and_skip_corners_and_holes() {
+        // Single cell at [0, 64, 0] scale 32: 4 content chunks + 8 pure-shell wall chunks = 12;
+        // 4 corner chunks (-1,-1), (-1,2), (2,-1), (2,2) hold zero shell blocks.
+        let single = geo_of(JarAssembly::single(), 32, [0, 64, 0]);
+        assert_eq!(content_chunks(&single).len(), 4);
+        let single_touching = touching_chunks(&single);
+        assert_eq!(single_touching.len(), 12);
+        assert!(single_touching.contains(&(-1, 0)));
+        assert!(single_touching.contains(&(0, -1)));
+        assert!(single_touching.contains(&(2, 0)));
+        assert!(single_touching.contains(&(0, 2)));
+        assert!(!single_touching.contains(&(-1, -1)));
+        assert!(!single_touching.contains(&(2, 2)));
+
+        // An L: cells (0,0,0), (1,0,0), (0,0,1) at scale 32.
+        // Content chunks skip the entire missing cell (1,0,1) = chunks (2..=3, 2..=3): 12 chunks.
+        // Shell chunks include (2,2), (3,2) (south slab of (1,0,0)) and (2,3) (east slab of (0,0,1)),
+        // plus outer wall chunks, but skip corner chunks and deep hole chunk (3,3).
         let assembly = JarAssembly::new(vec![
             JarPart::new(0, 0, 0, 2, 1, 1).unwrap(),
             JarPart::new(0, 0, 1, 1, 1, 1).unwrap(),
         ])
         .unwrap();
         let geo = geo_of(assembly, 32, [0, 64, 0]);
+        let content = content_chunks(&geo);
+        assert_eq!(content.len(), 12);
+        assert!(!content.contains(&(2, 2)));
+        assert!(!content.contains(&(3, 3)));
+        assert!(!content.contains(&(-1, 0)));
+
         let touching = touching_chunks(&geo);
-        let (cx0, cz0, cx1, cz1) = geo.chunk_range();
-        let bbox = usize::try_from((cx1 - cx0 + 1) * (cz1 - cz0 + 1)).unwrap();
-        assert_eq!(bbox, 16);
-        assert_eq!(touching.len(), 12);
-        assert!(!touching.contains(&(2, 2)));
-        assert!(touching.contains(&(0, 0)));
-        assert!(!chunk_touches(&geo, 2, 2));
-        assert!(!chunk_touches(&geo, -1, 0));
+        assert!(touching.contains(&(-1, 0)));
+        assert!(touching.contains(&(2, 2)));
+        assert!(touching.contains(&(3, 2)));
+        assert!(touching.contains(&(2, 3)));
+        assert!(!touching.contains(&(3, 3)));
+        assert!(!touching.contains(&(-1, -1)));
+        assert!(!chunk_touches(&geo, 3, 3));
+        assert!(!chunk_touches(&geo, -1, -1));
     }
 
     #[test]
@@ -771,11 +833,11 @@ mod tests {
         for _ in 0..40 {
             let assembly = random_assembly(&mut seed);
             let geo = geo_of(assembly, 5, [100, 64, 200]);
-            let (min_b, max_b) = geo.block_bounds();
+            let (min_b, max_b) = geo.shell_bounds();
             for x in min_b[0] - 1..=max_b[0] + 1 {
                 for y in min_b[1] - 1..=max_b[1] + 1 {
                     for z in min_b[2] - 1..=max_b[2] + 1 {
-                        let expected = geo.contains_block(x, y, z) && geo.is_boundary_block(x, y, z);
+                        let expected = geo.is_boundary_block(x, y, z);
                         assert_eq!(is_shell_block(&geo, x, y, z), expected, "({x},{y},{z})");
                     }
                 }
@@ -786,22 +848,21 @@ mod tests {
     #[test]
     fn shell_sample_is_bounded_deterministic_and_on_the_shell() {
         let geo = geo_of(JarAssembly::single(), 32, [0, 64, 0]);
-        for cx in 0..=1 {
-            for cz in 0..=1 {
-                let a = shell_sample(&geo, cx, cz, -64, 319, 64);
-                let b = shell_sample(&geo, cx, cz, -64, 319, 64);
-                assert_eq!(a, b);
-                assert!(!a.is_empty() && a.len() <= 64, "len {}", a.len());
-                for p in &a {
-                    assert!(is_shell_block(&geo, p[0], p[1], p[2]), "{p:?}");
-                    assert_eq!(p[0] >> 4, cx);
-                    assert_eq!(p[2] >> 4, cz);
-                }
-                // The sample is spread: more than one y-level and more than one x column.
-                let ys: HashSet<i32> = a.iter().map(|p| p[1]).collect();
-                assert!(ys.len() > 1);
+        for &(cx, cz) in &touching_chunks(&geo) {
+            let a = shell_sample(&geo, cx, cz, -64, 319, 64);
+            let b = shell_sample(&geo, cx, cz, -64, 319, 64);
+            assert_eq!(a, b);
+            assert!(!a.is_empty() && a.len() <= 64, "chunk ({cx},{cz}) len {}", a.len());
+            for p in &a {
+                assert!(is_shell_block(&geo, p[0], p[1], p[2]), "{p:?}");
+                assert_eq!(p[0] >> 4, cx);
+                assert_eq!(p[2] >> 4, cz);
             }
+            // The sample is spread: more than one y-level (floor + ceiling, or full wall height).
+            let ys: HashSet<i32> = a.iter().map(|p| p[1]).collect();
+            assert!(ys.len() > 1, "chunk ({cx},{cz}) ys={ys:?}");
         }
+        assert!(shell_sample(&geo, -1, -1, -64, 319, 64).is_empty(), "corner chunk without shell");
         assert!(shell_sample(&geo, 5, 5, -64, 319, 64).is_empty(), "chunk without shell");
         assert!(shell_sample(&geo, 0, 0, -64, 319, 0).is_empty());
         // A tiny budget still returns something from the first fills.
@@ -811,12 +872,15 @@ mod tests {
     #[test]
     fn a_void_chunk_has_no_barrier_at_any_sample_and_a_shelled_one_has_all() {
         let geo = geo_of(JarAssembly::single(), 32, [0, 64, 0]);
-        let sample = shell_sample(&geo, 0, 0, -64, 319, 64);
-        let mut world: HashMap<[i32; 3], u16> = HashMap::new();
-        let fully = |w: &HashMap<[i32; 3], u16>| sample.iter().all(|p| w.get(p) == Some(&BARRIER));
-        assert!(!fully(&world));
-        apply_job(&mut world, ChunkJob::new(&geo, None, 0, 0, -64, 319));
-        assert!(fully(&world));
+        for (cx, cz) in [(0, 0), (-1, 0), (2, 0)] {
+            let sample = shell_sample(&geo, cx, cz, -64, 319, 64);
+            let mut world: HashMap<[i32; 3], u16> = HashMap::new();
+            let fully =
+                |w: &HashMap<[i32; 3], u16>| sample.iter().all(|p| w.get(p) == Some(&BARRIER));
+            assert!(!fully(&world));
+            apply_job(&mut world, ChunkJob::new(&geo, None, cx, cz, -64, 319));
+            assert!(fully(&world));
+        }
     }
 
     #[test]
@@ -825,23 +889,25 @@ mod tests {
         let mut snap = Snapshot::new(32);
         snap.set([3, 5, 3], 7);
         snap.set([20, 5, 3], 8); // other chunk
-        snap.set([0, 5, 3], 9); // shell (west wall)
+        snap.set([0, 5, 3], 9); // local x=0 is now room content (not shell!)
         let mut job = ChunkJob::new(&geo, Some(&snap), 0, 0, -64, 319);
-        assert_eq!(job.content_total(), 1, "only the block of this chunk and off the shell");
+        assert_eq!(job.content_total(), 2, "both room blocks in chunk (0,0), including local x=0");
         let total = job.remaining();
-        assert_eq!(total, job.shell_total() + 1);
+        assert_eq!(total, job.shell_total() + 2);
         let mut seen = 0u64;
         let mut last_shell = true;
+        let mut written_content = Vec::new();
         while let Some(w) = job.next_write() {
             seen += 1;
             match w {
                 Write::Shell(_) => assert!(last_shell, "shell before content"),
                 Write::Content(pos, state) => {
                     last_shell = false;
-                    assert_eq!((pos, state), ([3, 69, 3], 7));
+                    written_content.push((pos, state));
                 }
             }
         }
+        assert_eq!(written_content, vec![([0, 69, 3], 9), ([3, 69, 3], 7)]);
         assert_eq!(seen, total);
         assert!(job.is_finished());
         assert_eq!(job.remaining(), 0);
@@ -852,13 +918,23 @@ mod tests {
     fn content_never_overwrites_a_player_block_and_shell_always_wins() {
         let geo = geo_of(JarAssembly::single(), 16, [0, 64, 0]);
         let mut snap = Snapshot::new(16);
+        snap.set([0, 0, 0], 9); // room corner block at local (0,0,0)
         snap.set([5, 5, 5], 7);
         let mut world: HashMap<[i32; 3], u16> = HashMap::new();
         world.insert([5, 69, 5], 42); // something is already there
-        world.insert([0, 64, 0], 42); // a shell position holding a foreign block
+        world.insert([0, 63, 0], 42); // margin floor shell position holding a foreign block
         apply_job(&mut world, ChunkJob::new(&geo, Some(&snap), 0, 0, -64, 319));
-        assert_eq!(world.get(&[5, 69, 5]), Some(&42), "content is skipped where the live block is not air");
-        assert_eq!(world.get(&[0, 64, 0]), Some(&BARRIER), "the shell overwrites");
+        assert_eq!(
+            world.get(&[5, 69, 5]),
+            Some(&42),
+            "content is skipped where the live block is not air"
+        );
+        assert_eq!(
+            world.get(&[0, 64, 0]),
+            Some(&9),
+            "local (0,0,0) is room content under margin model"
+        );
+        assert_eq!(world.get(&[0, 63, 0]), Some(&BARRIER), "the margin shell overwrites");
     }
 
     #[test]
@@ -874,8 +950,9 @@ mod tests {
             ];
             let geo = geo_of(assembly, scale, min);
             let (bmin, bmax) = geo.block_bounds();
+            let (smin, smax) = geo.shell_bounds();
 
-            // Random snapshot content, including positions on the shell and outside the assembly.
+            // Random snapshot content, including positions at local 0 / S-1 and outside the assembly.
             let mut snap = Snapshot::new(scale);
             let mut want: HashMap<[i32; 3], u16> = HashMap::new();
             for _ in 0..200 {
@@ -890,7 +967,7 @@ mod tests {
                 }
                 snap.set(l, state);
                 let w = [min[0] + l[0], min[1] + l[1], min[2] + l[2]];
-                if geo.contains_block(w[0], w[1], w[2]) && !is_shell_block(&geo, w[0], w[1], w[2]) {
+                if geo.contains_block(w[0], w[1], w[2]) {
                     want.insert(w, state);
                 }
             }
@@ -905,24 +982,12 @@ mod tests {
                 apply_job(&mut world, job);
             }
 
-            // Shell: exactly InteriorBoundary::is_barrier over the bounding box.
+            // Shell: exactly is_margin_shell over shell_bounds.
             let mut brute: HashSet<[i32; 3]> = HashSet::new();
-            for x in bmin[0]..=bmax[0] {
-                for y in bmin[1]..=bmax[1] {
-                    for z in bmin[2]..=bmax[2] {
-                        if !geo.contains_block(x, y, z) {
-                            continue;
-                        }
-                        let rel = [x - min[0], y - min[1], z - min[2]];
-                        let cell = Cell::new(rel[0] / scale, rel[1] / scale, rel[2] / scale);
-                        if InteriorBoundary::is_barrier(
-                            &geo.assembly,
-                            cell,
-                            scale,
-                            rel[0] % scale,
-                            rel[1] % scale,
-                            rel[2] % scale,
-                        ) {
+            for x in smin[0]..=smax[0] {
+                for y in smin[1]..=smax[1] {
+                    for z in smin[2]..=smax[2] {
+                        if is_margin_shell(&geo, x, y, z) {
                             brute.insert([x, y, z]);
                         }
                     }
@@ -933,9 +998,9 @@ mod tests {
                 .filter(|&(_, &s)| s == BARRIER)
                 .map(|(p, _)| *p)
                 .collect();
-            assert_eq!(barriers, brute, "case {case} (scale {scale}): shell differs from is_barrier");
+            assert_eq!(barriers, brute, "case {case} (scale {scale}): shell differs from is_margin_shell");
 
-            // Content: exactly the snapshot's non-shell, in-assembly blocks.
+            // Content: exactly the snapshot's in-assembly blocks (full room boxes).
             let content: HashMap<[i32; 3], u16> = world
                 .iter()
                 .filter(|&(_, &s)| s != BARRIER)
@@ -967,10 +1032,13 @@ mod tests {
     #[test]
     fn scale_32_chunk_job_is_cheap_to_plan() {
         let geo = geo_of(JarAssembly::single(), 32, [0, 64, 0]);
-        let job = ChunkJob::new(&geo, None, 0, 0, -64, 319);
-        // floor + ceiling (2 * 256) + west wall (16 * 30) + north wall (15 * 30, the shared edge
-        // column belongs to the west wall): nothing is written twice.
-        assert_eq!(job.shell_total(), 512 + 16 * 30 + 15 * 30);
-        assert_eq!(job.remaining(), job.shell_total());
+        // Content chunk (0,0) holds only margin floor (y=63) + margin ceiling (y=96): 2 * 256 = 512.
+        let content_job = ChunkJob::new(&geo, None, 0, 0, -64, 319);
+        assert_eq!(content_job.shell_total(), 512);
+        assert_eq!(content_job.remaining(), 512);
+        // Pure wall chunk (-1,0) holds only the west slab (x=-1, y=64..95, z=0..15): 32 * 16 = 512.
+        let wall_job = ChunkJob::new(&geo, None, -1, 0, -64, 319);
+        assert_eq!(wall_job.shell_total(), 512);
+        assert_eq!(wall_job.remaining(), 512);
     }
 }

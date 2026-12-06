@@ -1,0 +1,167 @@
+# Plan 15 Stage A4: margin barrier shell (outside the cell box at local -1 / S).
+#
+#   1. Place Jar A (cell 0, min 0/64/0, scale 32) with a NORTH-facing door and enter in creative
+#      mode: verify the full margin shell via `/jar selftest shell` and live markers on all six
+#      sides (-1 and 32) plus air on a diagonal edge (-1, 63, -1).
+#   2. Creative-break attempts on all six barrier slabs (including west x=-1 and north z=-1, which
+#      lie outside cell 0's pitch square and require `cells_near`) are refused and remain barrier.
+#   3. Placing blocks at local (0,0,0) and local (31,31,31) (the former padding wall layers)
+#      succeeds.
+#   4. Right-clicking the NORTH exit wall (local z = -1) leaves Jar A (`cells_near` with None
+#      previous pitch square).
+#   5. Place Jar B (cell 1, min 848/64/0, scale 32) with a WEST-facing door, enter, verify its
+#      shell, verify creative break of its west barrier at x=847 (inside cell 0's pitch square!)
+#      is refused, and right-clicking its WEST exit wall (local x = -1, x=847) leaves Jar B
+#      (`cells_near` across adjacent pitch squares).
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode creative
+anchor
+cmd fill ~-5 ~-1 ~-6 ~7 ~-1 ~4 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-6 ~7 ~4 ~4 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+
+# --- create two jars
+cmd jar create
+expect_chat "Created a blank World Jar."
+cmd jar create
+expect_chat "Created a blank World Jar."
+
+# --- place Jar A (cell 0) at ~0 ~ ~-2 from north (~0.5 ~ ~-4.5) so its door faces NORTH
+move ~0.5 ~ ~-4.5
+wait 3t
+save_pos north_of_a
+hotbar 0
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+
+# --- place Jar B (cell 1) at ~4 ~ ~-2 from west (~2.5 ~ ~-1.5) so its door faces WEST
+move ~2.5 ~ ~-1.5
+wait 3t
+save_pos west_of_b
+hotbar 1
+expect_held "World in a Jar"
+use_on ~4 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+
+# --- enter Jar A (north face)
+move $north_of_a
+wait 3t
+hotbar 5
+expect_held_empty
+use_on ~0 ~ ~-2 north
+expect_world_change
+expect_far $north_of_a 64
+wait 20t
+
+# --- 1. full margin shell present on all six sides (local -1 and S=32); edges are not shell
+mark
+cmd jar selftest shell
+expect_log "SELFTEST OK shell_live" 10s
+cmd jar selftest marker -1 65 5 barrier
+expect_log "SELFTEST OK marker (-1,65,5)" 5s
+cmd jar selftest marker 32 65 5 barrier
+expect_log "SELFTEST OK marker (32,65,5)" 5s
+cmd jar selftest marker 5 65 -1 barrier
+expect_log "SELFTEST OK marker (5,65,-1)" 5s
+cmd jar selftest marker 5 65 32 barrier
+expect_log "SELFTEST OK marker (5,65,32)" 5s
+cmd jar selftest marker 5 63 5 barrier
+expect_log "SELFTEST OK marker (5,63,5)" 5s
+cmd jar selftest marker 5 96 5 barrier
+expect_log "SELFTEST OK marker (5,96,5)" 5s
+cmd jar selftest marker -1 63 -1 air
+expect_log "SELFTEST OK marker (-1,63,-1)" 5s
+
+# --- 2. creative break refused on all six barrier slabs (west/north/floor and east/south/ceiling)
+move 1.5 64 1.5
+wait 5t
+mark
+break -1 65 1 east 2
+expect_chat "The glass boundary of a jar cannot be broken."
+expect_block -1 65 1 barrier
+mark
+break 1 65 -1 south 2
+expect_chat "The glass boundary of a jar cannot be broken."
+expect_block 1 65 -1 barrier
+mark
+break 1 63 1 up 2
+expect_chat "The glass boundary of a jar cannot be broken."
+expect_block 1 63 1 barrier
+
+move 30.5 94 30.5
+wait 5t
+mark
+break 32 94 30 west 2
+expect_chat "The glass boundary of a jar cannot be broken."
+expect_block 32 94 30 barrier
+mark
+break 30 94 32 north 2
+expect_chat "The glass boundary of a jar cannot be broken."
+expect_block 30 94 32 barrier
+mark
+break 30 96 30 down 2
+expect_chat "The glass boundary of a jar cannot be broken."
+expect_block 30 96 30 barrier
+
+# --- 3. placing blocks at local 0 and local S-1 succeeds (former padding walls are open room)
+cmd give {bot} minecraft:gold_block
+wait 10t
+hotbar_find "gold_block"
+move 1.5 64 1.5
+wait 5t
+use_on 0 63 0 up
+expect_block 0 64 0 gold_block
+cmd jar selftest marker 0 64 0 gold_block
+expect_log "SELFTEST OK marker (0,64,0)" 5s
+
+move 30.5 94 30.5
+wait 5t
+use_on 31 96 31 down
+expect_block 31 95 31 gold_block
+cmd jar selftest marker 31 95 31 gold_block
+expect_log "SELFTEST OK marker (31,95,31)" 5s
+
+# --- 4. right-clicking the NORTH exit wall (local z = -1) leaves Jar A
+hotbar 5
+expect_held_empty
+move 16.5 64 1.5
+wait 5t
+use_on 16 65 -1 south
+expect_world_change
+expect_near $north_of_a 3.0
+wait 10t
+
+# --- 5. enter Jar B (cell 1, min 848/64/0, WEST-facing door)
+move $west_of_b
+wait 3t
+hotbar 5
+expect_held_empty
+use_on ~4 ~ ~-2 west
+expect_world_change
+expect_far $west_of_b 64
+wait 20t
+mark
+cmd jar selftest shell
+expect_log "SELFTEST OK shell_live" 10s
+# west barrier at x=847 lies in pitch square gx=0 (cell 0's square): protection needs cells_near
+move 849.5 64 16.5
+wait 5t
+mark
+break 847 65 16 east 2
+expect_chat "The glass boundary of a jar cannot be broken."
+expect_block 847 65 16 barrier
+# right-clicking the WEST exit wall (local x = -1, x=847) leaves Jar B
+use_on 847 65 16 east
+expect_world_change
+expect_near $west_of_b 3.0
+expect_no_log "SELFTEST FAIL"
+expect_connected

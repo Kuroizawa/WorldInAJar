@@ -111,7 +111,7 @@ impl CellGeo {
         self.contains_block_i64(i64::from(bx), i64::from(by), i64::from(bz))
     }
 
-    fn contains_block_i64(&self, bx: i64, by: i64, bz: i64) -> bool {
+    pub(crate) fn contains_block_i64(&self, bx: i64, by: i64, bz: i64) -> bool {
         if self.scale <= 0 {
             return false;
         }
@@ -132,43 +132,13 @@ impl CellGeo {
         self.assembly.contains(ax, ay, az)
     }
 
-    /// Returns whether interior block `(bx, by, bz)` lies on the one-block-thick barrier shell of
-    /// this jar assembly (O(1) arithmetic + assembly lookup).
+    /// Returns whether interior block `(bx, by, bz)` lies on the one-block-thick margin barrier
+    /// shell of this jar assembly (O(1) arithmetic + assembly lookup).
     ///
-    /// Java: `InteriorService.isBoundary` + `InteriorBoundary.isBarrier`.
+    /// Delegates to [`crate::boundary::is_margin_shell`].
     #[must_use]
     pub fn is_boundary_block(&self, bx: i32, by: i32, bz: i32) -> bool {
-        if self.scale <= 0 {
-            return false;
-        }
-        let rel_x = i64::from(bx) - i64::from(self.min[0]);
-        let rel_y = i64::from(by) - i64::from(self.min[1]);
-        let rel_z = i64::from(bz) - i64::from(self.min[2]);
-        if rel_x < 0 || rel_y < 0 || rel_z < 0 {
-            return false;
-        }
-        let s = i64::from(self.scale);
-        let (Ok(ax), Ok(ay), Ok(az)) = (
-            i32::try_from(rel_x / s),
-            i32::try_from(rel_y / s),
-            i32::try_from(rel_z / s),
-        ) else {
-            return false;
-        };
-        if !self.assembly.contains(ax, ay, az) {
-            return false;
-        }
-        let lx = (rel_x % s) as i32;
-        let ly = (rel_y % s) as i32;
-        let lz = (rel_z % s) as i32;
-        crate::boundary::InteriorBoundary::is_barrier(
-            &self.assembly,
-            crate::assembly::Cell::new(ax, ay, az),
-            self.scale,
-            lx,
-            ly,
-            lz,
-        )
+        crate::boundary::is_margin_shell(self, bx, by, bz)
     }
 
     /// Returns whether exact interior-world position `(x, y, z)` lies inside the jar assembly's
@@ -190,7 +160,8 @@ impl CellGeo {
         x >= min_x && x < max_x && y >= min_y && y < max_y && z >= min_z && z < max_z
     }
 
-    /// Returns the inclusive `(min_block, max_block)` world-block bounding box of the assembly.
+    /// Returns the inclusive `(min_block, max_block)` world-block bounding box of the assembly
+    /// room (the cell boxes themselves, excluding the outer margin barrier shell).
     #[must_use]
     pub fn block_bounds(&self) -> ([i32; 3], [i32; 3]) {
         let s = self.scale;
@@ -213,7 +184,28 @@ impl CellGeo {
         (min_block, max_block)
     }
 
-    /// Returns the inclusive bounding chunk range `(cx0, cz0, cx1, cz1)` covering the assembly.
+    /// Returns the inclusive `(min_block, max_block)` world-block bounding box covering the
+    /// assembly room **and** its one-block-thick outer margin barrier shell (`block_bounds` grown
+    /// by 1 block on every axis).
+    #[must_use]
+    pub fn shell_bounds(&self) -> ([i32; 3], [i32; 3]) {
+        let (min_b, max_b) = self.block_bounds();
+        (
+            [
+                min_b[0].saturating_sub(1),
+                min_b[1].saturating_sub(1),
+                min_b[2].saturating_sub(1),
+            ],
+            [
+                max_b[0].saturating_add(1),
+                max_b[1].saturating_add(1),
+                max_b[2].saturating_add(1),
+            ],
+        )
+    }
+
+    /// Returns the inclusive bounding chunk range `(cx0, cz0, cx1, cz1)` covering the assembly
+    /// room (content chunks, excluding pure-shell margin columns).
     ///
     /// Java: `InteriorService.interiorChunks` bounds (spec02 §3.7).
     #[must_use]
@@ -222,16 +214,22 @@ impl CellGeo {
         (min_b[0] >> 4, min_b[2] >> 4, max_b[0] >> 4, max_b[2] >> 4)
     }
 
+    /// Returns the inclusive bounding chunk range `(cx0, cz0, cx1, cz1)` covering both the assembly
+    /// room and its outer margin barrier shell.
+    #[must_use]
+    pub fn shell_chunk_range(&self) -> (i32, i32, i32, i32) {
+        let (min_b, max_b) = self.shell_bounds();
+        (min_b[0] >> 4, min_b[2] >> 4, max_b[0] >> 4, max_b[2] >> 4)
+    }
+
     /// Computes `[x, y, z, yaw, pitch]` where a player lands when entering this jar.
     ///
     /// - Without a portal (`door == None`): centered horizontally on the assembly cell minimal by
-    ///   `y`, then `z`, then `x`, at `cell_min_y + 1.1`.
-    /// - With a portal (`Some(door)`): centered on the portal cell at `door.y * scale + 1.1`,
-    ///   offset `margin + 0.5 = 2.5` blocks inward from the portal wall.
+    ///   `y`, then `z`, then `x`, at `cell_min_y + 0.1` (0.1 above the margin barrier floor).
+    /// - With a portal (`Some(door)`): centered on the portal cell at `door.y * scale + 0.1`,
+    ///   offset `1.5` blocks inward from the portal wall plane (`cell_min` / `cell_max`).
     ///
     /// Preserves `player_yaw` and `player_pitch`.
-    ///
-    /// Java: `InteriorService.entryLocation` (spec02 §3.9.3).
     #[must_use]
     pub fn entry_location(
         &self,
@@ -259,7 +257,7 @@ impl CellGeo {
             };
             return [
                 min_x + fx * s + s / 2.0,
-                min_y + fy * s + 1.1,
+                min_y + fy * s + 0.1,
                 min_z + fz * s + s / 2.0,
                 yaw,
                 pitch,
@@ -270,14 +268,14 @@ impl CellGeo {
         let ty = f64::from(door.y);
         let tz = f64::from(door.z);
         let mut x = min_x + tx * s + s / 2.0;
-        let y = min_y + ty * s + 1.1;
+        let y = min_y + ty * s + 0.1;
         let mut z = min_z + tz * s + s / 2.0;
-        let margin = 2.0;
+        let clearance = 1.5;
         match door.face {
-            Face::North => z = min_z + tz * s + margin + 0.5,
-            Face::South => z = min_z + (tz + 1.0) * s - margin - 0.5,
-            Face::West => x = min_x + tx * s + margin + 0.5,
-            Face::East => x = min_x + (tx + 1.0) * s - margin - 0.5,
+            Face::North => z = min_z + tz * s + clearance,
+            Face::South => z = min_z + (tz + 1.0) * s - clearance,
+            Face::West => x = min_x + tx * s + clearance,
+            Face::East => x = min_x + (tx + 1.0) * s - clearance,
             Face::Up | Face::Down => {}
         }
         [x, y, z, yaw, pitch]
@@ -319,37 +317,31 @@ impl CellGeo {
         ]
     }
 
-    /// Returns whether interior block `(bx, by, bz)` lies on the portal cell's exit wall.
-    ///
-    /// Java: `InteriorService.isExitWall` (spec02 §3.4).
+    /// Returns whether interior block `(bx, by, bz)` lies on the portal cell's margin exit wall
+    /// (the `S × S` barrier slab at local `-1` for North/West or local `S` for South/East).
     #[must_use]
     pub fn is_exit_wall(&self, door: Option<DoorInfo>, bx: i32, by: i32, bz: i32) -> bool {
         let Some(door) = door else {
             return false;
         };
-        if self.scale <= 0 || !self.contains_block(bx, by, bz) {
+        if self.scale <= 0 || self.contains_block(bx, by, bz) {
             return false;
         }
-        let s = self.scale;
-        let min_x = self.min[0].saturating_add(door.x.saturating_mul(s));
-        let min_y = self.min[1].saturating_add(door.y.saturating_mul(s));
-        let min_z = self.min[2].saturating_add(door.z.saturating_mul(s));
-        if by < min_y || by >= min_y.saturating_add(s) {
+        let s = i64::from(self.scale);
+        let min_x = i64::from(self.min[0]) + i64::from(door.x) * s;
+        let min_y = i64::from(self.min[1]) + i64::from(door.y) * s;
+        let min_z = i64::from(self.min[2]) + i64::from(door.z) * s;
+        let bx = i64::from(bx);
+        let by = i64::from(by);
+        let bz = i64::from(bz);
+        if by < min_y || by >= min_y + s {
             return false;
         }
         match door.face {
-            Face::North => bz == min_z && bx >= min_x && bx < min_x.saturating_add(s),
-            Face::South => {
-                bz == min_z.saturating_add(s).saturating_sub(1)
-                    && bx >= min_x
-                    && bx < min_x.saturating_add(s)
-            }
-            Face::West => bx == min_x && bz >= min_z && bz < min_z.saturating_add(s),
-            Face::East => {
-                bx == min_x.saturating_add(s).saturating_sub(1)
-                    && bz >= min_z
-                    && bz < min_z.saturating_add(s)
-            }
+            Face::North => bz == min_z - 1 && bx >= min_x && bx < min_x + s,
+            Face::South => bz == min_z + s && bx >= min_x && bx < min_x + s,
+            Face::West => bx == min_x - 1 && bz >= min_z && bz < min_z + s,
+            Face::East => bx == min_x + s && bz >= min_z && bz < min_z + s,
             Face::Up | Face::Down => false,
         }
     }
@@ -403,16 +395,16 @@ mod tests {
 
     #[test]
     fn single_cell_jar_all_four_door_faces() {
-        let cfg = Config::default(); // stride=320, gap=24, base_y=64
+        let cfg = Config::default(); // stride=320, gap=528, base_y=64
         let parts = vec![JarPart::new(0, 0, 0, 1, 1, 1).unwrap()];
         let scale = 32;
 
         // Cell 0 -> min = [0, 64, 0]
         let expected_entries = [
-            (Face::North, [16.0, 65.1, 2.5, 45.0, -10.0]),
-            (Face::South, [16.0, 65.1, 29.5, 45.0, -10.0]),
-            (Face::West, [2.5, 65.1, 16.0, 45.0, -10.0]),
-            (Face::East, [29.5, 65.1, 16.0, 45.0, -10.0]),
+            (Face::North, [16.0, 64.1, 1.5, 45.0, -10.0]),
+            (Face::South, [16.0, 64.1, 30.5, 45.0, -10.0]),
+            (Face::West, [1.5, 64.1, 16.0, 45.0, -10.0]),
+            (Face::East, [30.5, 64.1, 16.0, 45.0, -10.0]),
         ];
         let expected_exits = [
             (Face::North, [10.5, 64.2, -21.0, 0.0, 0.0]),
@@ -428,11 +420,11 @@ mod tests {
             let geo = CellGeo::from_record(&rec, &cfg);
             assert_eq!(geo.min, [0, 64, 0]);
             assert_eq!(geo.block_bounds(), ([0, 64, 0], [31, 95, 31]));
+            assert_eq!(geo.shell_bounds(), ([-1, 63, -1], [32, 96, 32]));
             assert_eq!(geo.chunk_range(), (0, 0, 1, 1));
-            assert_eq!(
-                geo.entry_location(DoorInfo::from_record(&rec), 45.0, -10.0),
-                want_entry
-            );
+            assert_eq!(geo.shell_chunk_range(), (-1, -1, 2, 2));
+            let door = DoorInfo::from_record(&rec);
+            assert_eq!(geo.entry_location(door, 45.0, -10.0), want_entry);
             assert_eq!(CellGeo::exit_location(&rec), Some(want_exit));
             assert!(geo.contains(0.0, 64.0, 0.0));
             assert!(geo.contains(31.999, 95.999, 31.999));
@@ -440,6 +432,32 @@ mod tests {
             assert!(!geo.contains(32.0, 64.0, 0.0));
             assert!(!geo.contains(0.0, 96.0, 0.0));
             assert!(!geo.contains(0.0, 64.0, 32.0));
+
+            // Margin exit wall sits on local -1 (N/W) or S (S/E).
+            match face {
+                Face::North => {
+                    assert!(geo.is_exit_wall(door, 0, 64, -1));
+                    assert!(geo.is_exit_wall(door, 31, 95, -1));
+                    assert!(!geo.is_exit_wall(door, 0, 64, 0));
+                    assert!(!geo.is_exit_wall(door, -1, 64, -1));
+                }
+                Face::South => {
+                    assert!(geo.is_exit_wall(door, 0, 64, 32));
+                    assert!(geo.is_exit_wall(door, 31, 95, 32));
+                    assert!(!geo.is_exit_wall(door, 0, 64, 31));
+                }
+                Face::West => {
+                    assert!(geo.is_exit_wall(door, -1, 64, 0));
+                    assert!(geo.is_exit_wall(door, -1, 95, 31));
+                    assert!(!geo.is_exit_wall(door, 0, 64, 0));
+                }
+                Face::East => {
+                    assert!(geo.is_exit_wall(door, 32, 64, 0));
+                    assert!(geo.is_exit_wall(door, 32, 95, 31));
+                    assert!(!geo.is_exit_wall(door, 31, 64, 0));
+                }
+                Face::Up | Face::Down => {}
+            }
         }
 
         // No-portal branch
@@ -447,7 +465,7 @@ mod tests {
         let geo = CellGeo::from_record(&rec_no_portal, &cfg);
         assert_eq!(
             geo.entry_location(None, 90.0, 5.0),
-            [16.0, 65.1, 16.0, 90.0, 5.0]
+            [16.0, 64.1, 16.0, 90.0, 5.0]
         );
         assert_eq!(CellGeo::exit_location(&rec_no_portal), None);
     }
@@ -462,27 +480,29 @@ mod tests {
         let geo = CellGeo::from_record(&rec, &cfg);
         assert_eq!(geo.min, [344, 64, 0]);
         assert_eq!(geo.block_bounds(), ([344, 64, 0], [407, 95, 63]));
+        assert_eq!(geo.shell_bounds(), ([343, 63, -1], [408, 96, 64]));
         assert_eq!(geo.chunk_range(), (344 >> 4, 0, 407 >> 4, 63 >> 4));
         assert_eq!(geo.chunk_range(), (21, 0, 25, 3));
+        assert_eq!(geo.shell_chunk_range(), (21, -1, 25, 4));
 
         // Door cell (1,0,1) spans x=[376, 407], y=[64, 95], z=[32, 63].
-        // East door: x = 344 + (1+1)*32 - 2.5 = 405.5; y = 65.1; z = 0 + 1*32 + 16 = 48.0.
+        // East door: x = 344 + (1+1)*32 - 1.5 = 406.5; y = 64.1; z = 0 + 1*32 + 16 = 48.0.
         let door = DoorInfo::from_record(&rec);
         assert_eq!(
             geo.entry_location(door, -90.0, 12.5),
-            [405.5, 65.1, 48.0, -90.0, 12.5]
+            [406.5, 64.1, 48.0, -90.0, 12.5]
         );
         // Outside door block is (10+1, 64+0, -20+1) = (11, 64, -19); East (+1, 0, 0) * 1.5
         assert_eq!(
             CellGeo::exit_location(&rec),
             Some([13.0, 64.2, -18.5, 0.0, 0.0])
         );
-        // Exit wall: x == 407, y in 64..96, z in 32..64
-        assert!(geo.is_exit_wall(door, 407, 64, 32));
-        assert!(geo.is_exit_wall(door, 407, 95, 63));
-        assert!(!geo.is_exit_wall(door, 406, 64, 32));
-        assert!(!geo.is_exit_wall(door, 407, 64, 31)); // adjacent cell (1,0,0), not portal cell
-        assert!(!geo.is_exit_wall(door, 407, 96, 32));
+        // Margin exit wall: x == 408, y in 64..96, z in 32..64
+        assert!(geo.is_exit_wall(door, 408, 64, 32));
+        assert!(geo.is_exit_wall(door, 408, 95, 63));
+        assert!(!geo.is_exit_wall(door, 407, 64, 32));
+        assert!(!geo.is_exit_wall(door, 408, 64, 31)); // adjacent cell (1,0,0), not portal cell
+        assert!(!geo.is_exit_wall(door, 408, 96, 32));
         assert_eq!(
             CellGeo::real_world_anchor_placed(&rec),
             [11.0, 65.0, -19.0, 0.0, 0.0]
@@ -509,26 +529,53 @@ mod tests {
     }
 
     #[test]
-    fn boundary_block_is_the_one_block_shell_of_the_assembly() {
-        // Single cell, scale 16, cell min (0, 64, 0): shell = outermost layer on all six sides.
-        let rec = make_record(0, 16, vec![JarPart::new(0, 0, 0, 1, 1, 1).unwrap()], Some(Face::North), 0, 0, 0);
+    fn boundary_block_is_the_one_block_margin_shell_of_the_assembly() {
+        // Single cell, scale 16, cell min (0, 64, 0): room = [0..16, 64..80, 0..16],
+        // shell = face-adjacent slabs at -1 and 16 (y: 63 and 80).
+        let rec = make_record(
+            0,
+            16,
+            vec![JarPart::new(0, 0, 0, 1, 1, 1).unwrap()],
+            Some(Face::North),
+            0,
+            0,
+            0,
+        );
         let geo = CellGeo::from_record_with_layout(&rec, 320, 24, 64);
-        assert!(geo.is_boundary_block(0, 70, 5), "x == min");
-        assert!(geo.is_boundary_block(15, 70, 5), "x == max");
-        assert!(geo.is_boundary_block(5, 64, 5), "floor");
-        assert!(geo.is_boundary_block(5, 79, 5), "ceiling");
-        assert!(geo.is_boundary_block(5, 70, 0), "z == min");
-        assert!(!geo.is_boundary_block(5, 70, 5), "interior block");
-        assert!(!geo.is_boundary_block(-1, 70, 5), "outside the cell");
-        assert!(!geo.is_boundary_block(16, 70, 5), "outside the assembly");
-        assert!(!geo.is_boundary_block(5, 80, 5), "above the cell");
+        assert!(geo.is_boundary_block(-1, 70, 5), "west slab");
+        assert!(geo.is_boundary_block(16, 70, 5), "east slab");
+        assert!(geo.is_boundary_block(5, 63, 5), "floor slab");
+        assert!(geo.is_boundary_block(5, 80, 5), "ceiling slab");
+        assert!(geo.is_boundary_block(5, 70, -1), "north slab");
+        assert!(geo.is_boundary_block(5, 70, 16), "south slab");
 
-        // 2x1x1 jar: the shared face between both cells is NOT a boundary.
-        let two = make_record(0, 16, vec![JarPart::new(0, 0, 0, 2, 1, 1).unwrap()], Some(Face::North), 0, 0, 0);
+        // Room positions (including former padding layers 0 and 15) are NOT boundary.
+        assert!(!geo.is_boundary_block(0, 70, 5), "x == min is room");
+        assert!(!geo.is_boundary_block(15, 70, 5), "x == max is room");
+        assert!(!geo.is_boundary_block(5, 64, 5), "y == min is room");
+        assert!(!geo.is_boundary_block(5, 79, 5), "y == max is room");
+        assert!(!geo.is_boundary_block(5, 70, 5), "interior block");
+
+        // Edges and corners outside in >= 2 axes are NOT boundary.
+        assert!(!geo.is_boundary_block(-1, 63, 5), "edge");
+        assert!(!geo.is_boundary_block(-1, 70, -1), "edge");
+        assert!(!geo.is_boundary_block(16, 80, 16), "corner");
+
+        // 2x1x1 jar: shared face between (0,0,0) and (1,0,0) is NOT boundary; outer faces are.
+        let two = make_record(
+            0,
+            16,
+            vec![JarPart::new(0, 0, 0, 2, 1, 1).unwrap()],
+            Some(Face::North),
+            0,
+            0,
+            0,
+        );
         let geo2 = CellGeo::from_record_with_layout(&two, 320, 24, 64);
         assert!(!geo2.is_boundary_block(15, 70, 5));
         assert!(!geo2.is_boundary_block(16, 70, 5));
-        assert!(geo2.is_boundary_block(31, 70, 5));
-        assert!(geo2.is_boundary_block(20, 70, 0));
+        assert!(geo2.is_boundary_block(-1, 70, 5));
+        assert!(geo2.is_boundary_block(32, 70, 5));
+        assert!(geo2.is_boundary_block(20, 70, -1));
     }
 }

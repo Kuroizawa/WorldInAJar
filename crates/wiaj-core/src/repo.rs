@@ -109,6 +109,31 @@ impl LayoutConfig {
     pub const fn pitch(self) -> i32 {
         self.stride.saturating_add(self.gap)
     }
+
+    /// Maximum combined interior size along X and Z for this layout, reserving room for the
+    /// one-block margin shells on adjacent pitch squares (`stride` when `gap >= 2`, else
+    /// `stride - (2 - gap)`).
+    #[must_use]
+    pub const fn maximum_interior_size(self) -> i32 {
+        let shortfall = if self.gap < 2 {
+            2_i32.saturating_sub(self.gap)
+        } else {
+            0
+        };
+        let eff = self.stride.saturating_sub(shortfall);
+        if eff < 1 { 1 } else { eff }
+    }
+
+    /// Maximum combined interior height given the interior world's max build height, leaving one
+    /// block above the top cell for the margin ceiling shell
+    /// (`max(1, world_max_height - base_y - 1)`).
+    #[must_use]
+    pub const fn maximum_interior_height(self, world_max_height: i32) -> i32 {
+        let diff = world_max_height
+            .saturating_sub(self.base_y)
+            .saturating_sub(1);
+        if diff < 1 { 1 } else { diff }
+    }
 }
 
 /// Pure in-memory store of all [`JarRecord`]s with O(1) footprint & cell lookup and JSON codec.

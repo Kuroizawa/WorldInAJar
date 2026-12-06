@@ -23,8 +23,8 @@ use crate::snapshot::{AIR_STATE, StateFacts};
 pub const MIN_RENDER_SCALE: f64 = 0.0625;
 /// Largest render scale of a scaled entity.
 pub const MAX_RENDER_SCALE: f64 = 16.0;
-/// The floor display sits this far below "one block above the cell floor plane" (`PS:43`): its
-/// top lies inside the floor glass slab, just under the walking surface.
+/// The floor display sits this far below the cell floor plane (`PS:43`): its top lies inside the
+/// floor glass slab, just under the walking surface.
 pub const FLOOR_BLOCK_DROP: f32 = 0.02;
 /// Outward push of the black door-face backing of a sealed scene: just behind the portal drawn
 /// on the same face (Java pushed a 0.99 thick cube by 0.55, `PS:42`).
@@ -142,18 +142,11 @@ pub fn interior_center(cell_min: [i32; 3], size: [i32; 3]) -> [f64; 3] {
     ]
 }
 
-/// The walking surface lies this far above the cell's floor plane (the barrier floor layer).
-/// Everything of the outside world is drawn raised by it, so that the ground next to the jar is
-/// level with the floor the occupant stands on (like the markers of §11.7).
-pub const FLOOR_LAYER: i32 = 1;
-
-/// `(translation, scale)` of an outside block at offset `d` (spec04 §11.3, with the floor layer):
-/// `translation = (dx*S - halfX, dy*S + 1 - halfY, dz*S - halfZ)`, `scale = (S, S, S)`; the drawn
-/// box then starts at `cell_min + d * S + (0, 1, 0)` and has edge `S`.
-///
-/// Java drew the blocks without the `+1`: the outside ground then lay one interior block below
-/// the floor (and below the feet of the outside players' markers), which made the jar look
-/// raised; hardly visible at scale 32, obvious at scale 8.
+/// `(translation, scale)` of an outside block at offset `d` (spec04 §11.3, margin model):
+/// `translation = (dx*S - halfX, dy*S - halfY, dz*S - halfZ)`, `scale = (S, S, S)`; the drawn
+/// box starts at `cell_min + d * S` and has edge `S`. Because the room floor is at local `y = 0`
+/// (margin floor barrier at `y = -1`), the ground beside the jar (`dy = -1`) tops out flush with
+/// the walking surface without any vertical lift.
 #[must_use]
 pub fn interior_block_transform(d: [i32; 3], s: i32, size: [i32; 3]) -> ([f32; 3], [f32; 3]) {
     let h = half_size(size);
@@ -162,18 +155,18 @@ pub fn interior_block_transform(d: [i32; 3], s: i32, size: [i32; 3]) -> ([f32; 3
         di.saturating_mul(s) as f32 - hi
     };
     let sc = s as f32;
-    ([t(0), t(1) + FLOOR_LAYER as f32, t(2)], [sc, sc, sc])
+    ([t(0), t(1), t(2)], [sc, sc, sc])
 }
 
-/// `(translation, scale)` of the floor display under assembly cell `cell` (spec04 §11.4):
-/// `translation = (cellX*S - halfX, (cellY - 1)*S + 1 - 0.02 - halfY, cellZ*S - halfZ)`,
-/// `scale = (S, S, S)`. It covers the whole cell, walls included, so that it joins the outside
-/// ground drawn around the jar without a gap.
+/// `(translation, scale)` of the floor display under assembly cell `cell` (spec04 §11.4, margin
+/// model): `translation = (cellX*S - halfX, (cellY - 1)*S - 0.02 - halfY, cellZ*S - halfZ)`,
+/// `scale = (S, S, S)`. It covers the whole cell so that it joins the outside ground drawn around
+/// the jar without a gap.
 #[must_use]
 pub fn floor_transform(cell: [i32; 3], s: i32, size: [i32; 3]) -> ([f32; 3], [f32; 3]) {
     let h = half_size(size);
     let sc = s as f32;
-    let y_cells = cell[1].saturating_sub(1).saturating_mul(s).saturating_add(1);
+    let y_cells = cell[1].saturating_sub(1).saturating_mul(s);
     (
         [
             cell[0].saturating_mul(s) as f32 - h[0],
@@ -284,123 +277,48 @@ pub struct InnerFace {
     pub cell: [i32; 3],
 }
 
-/// The inner surface of the barrier shell of `assembly` at scale `s`, as non-overlapping
-/// rectangles, sorted by wall, plane and position. Rectangles are merged **within one cell
-/// only**: every jar of a combined jar keeps its own face per wall (one glass each, never one
-/// glass stretched over several jars).
+/// The inner surface of the margin barrier shell of `assembly` at scale `s`, as non-overlapping
+/// `s x s` rectangles (one per exposed cell face), sorted by wall, plane and position.
 ///
-/// The shell is one block thick on every face of a cell that has no neighbouring cell. Each cell
-/// is cut into 3 x 3 x 3 boxes at `1` and `S - 1`; a box is barrier when it lies in such a face
-/// layer, otherwise air, and every boundary between an air box and a barrier box is one
-/// rectangle. Walls therefore end exactly where the next wall begins: nothing overlaps in a
-/// corner, and the short faces at the joints of an L-shaped jar are covered too.
+/// Every jar cell keeps its own face per wall (one glass each, never one glass stretched over
+/// several cells). Because the room is the full union of cell boxes `[c*S, (c+1)*S)` and the
+/// margin barrier sits directly outside exposed faces, the inner surface is exactly one `S x S`
+/// rectangle per `(cell, side)` whose neighbour cell is absent, at plane `c*S` (negative face) or
+/// `(c+1)*S` (positive face). Adjacent walls meet cleanly at the cell edges with no short joint
+/// faces.
 #[must_use]
 pub fn inner_faces(assembly: &JarAssembly, s: i32, door: Option<([i32; 3], Side)>) -> Vec<InnerFace> {
-    if s < 3 {
+    if s < 1 {
         return Vec::new();
     }
-    let has = |c: [i32; 3]| assembly.contains(c[0], c[1], c[2]);
-    let step = |c: [i32; 3], axis: usize, d: i32| -> [i32; 3] {
-        let mut n = c;
-        if let Some(v) = n.get_mut(axis) {
-            *v = v.saturating_add(d);
-        }
-        n
-    };
-    // Box `k` (0, 1, 2) of cell coordinate `c` spans `bound(c, k) .. bound(c, k + 1)`.
-    let bound = |c: i32, k: i32| -> i32 {
-        let base = c.saturating_mul(s);
-        match k {
-            0 => base,
-            1 => base.saturating_add(1),
-            2 => base.saturating_add(s - 1),
-            _ => base.saturating_add(s),
-        }
-    };
-    let is_barrier = |c: [i32; 3], k: [i32; 3]| -> bool {
-        (0..3).any(|ax| {
-            let kk = k.get(ax).copied().unwrap_or(1);
-            (kk == 0 && !has(step(c, ax, -1))) || (kk == 2 && !has(step(c, ax, 1)))
-        })
-    };
     let mut out: Vec<InnerFace> = Vec::new();
     for cell in assembly.cells() {
         let c = [cell.x, cell.y, cell.z];
-        for kx in 0..3 {
-            for ky in 0..3 {
-                for kz in 0..3 {
-                    let k = [kx, ky, kz];
-                    if is_barrier(c, k) {
-                        continue;
-                    }
-                    for side in Side::ORDER {
-                        let (ax, pos) = side.axis();
-                        let kk = k.get(ax).copied().unwrap_or(1);
-                        let d = if pos { 1 } else { -1 };
-                        // The neighbouring box: in this cell or in the next one.
-                        let (nc, nk) = if (0..3).contains(&(kk + d)) {
-                            (c, step(k, ax, d))
-                        } else {
-                            let mut nk = k;
-                            if let Some(v) = nk.get_mut(ax) {
-                                *v = if pos { 0 } else { 2 };
-                            }
-                            (step(c, ax, d), nk)
-                        };
-                        if has(nc) && !is_barrier(nc, nk) {
-                            continue;
-                        }
-                        let (ta, tb) = match ax {
-                            0 => (1, 2),
-                            1 => (0, 2),
-                            _ => (0, 1),
-                        };
-                        let at = |axis: usize, hi: bool| -> i32 {
-                            let cc = c.get(axis).copied().unwrap_or(0);
-                            let kk = k.get(axis).copied().unwrap_or(1);
-                            bound(cc, kk + i32::from(hi))
-                        };
-                        out.push(InnerFace {
-                            side,
-                            plane: at(ax, pos),
-                            a: [at(ta, false), at(ta, true)],
-                            b: [at(tb, false), at(tb, true)],
-                            door: door.is_some_and(|(dc, ds)| dc == c && ds == side),
-                            cell: c,
-                        });
-                    }
-                }
+        for side in Side::ORDER {
+            let step = side.step();
+            let nx = c[0].saturating_add(step[0]);
+            let ny = c[1].saturating_add(step[1]);
+            let nz = c[2].saturating_add(step[2]);
+            if assembly.contains(nx, ny, nz) {
+                continue;
             }
-        }
-    }
-    // Merge rectangles of one plane that share a full edge, until nothing merges any more.
-    loop {
-        let mut merged = false;
-        let mut i = 0;
-        while i < out.len() {
-            let mut j = i + 1;
-            while j < out.len() {
-                let (Some(p), Some(q)) = (out.get(i).copied(), out.get(j).copied()) else {
-                    break;
-                };
-                let same = p.side == q.side && p.plane == q.plane && p.cell == q.cell;
-                let along_a = p.b == q.b && (p.a[1] == q.a[0] || q.a[1] == p.a[0]);
-                let along_b = p.a == q.a && (p.b[1] == q.b[0] || q.b[1] == p.b[0]);
-                if same && (along_a || along_b) {
-                    if let Some(t) = out.get_mut(i) {
-                        t.a = [p.a[0].min(q.a[0]), p.a[1].max(q.a[1])];
-                        t.b = [p.b[0].min(q.b[0]), p.b[1].max(q.b[1])];
-                    }
-                    out.swap_remove(j);
-                    merged = true;
-                } else {
-                    j += 1;
-                }
-            }
-            i += 1;
-        }
-        if !merged {
-            break;
+            let (ax, pos) = side.axis();
+            let (ta, tb) = match ax {
+                0 => (1, 2),
+                1 => (0, 2),
+                _ => (0, 1),
+            };
+            let plane_cell = c.get(ax).copied().unwrap_or(0).saturating_add(i32::from(pos));
+            let ca = c.get(ta).copied().unwrap_or(0);
+            let cb = c.get(tb).copied().unwrap_or(0);
+            out.push(InnerFace {
+                side,
+                plane: plane_cell.saturating_mul(s),
+                a: [ca.saturating_mul(s), ca.saturating_add(1).saturating_mul(s)],
+                b: [cb.saturating_mul(s), cb.saturating_add(1).saturating_mul(s)],
+                door: door.is_some_and(|(dc, ds)| dc == c && ds == side),
+                cell: c,
+            });
         }
     }
     out.sort_by_key(|f| (f.side, f.plane, f.a, f.b));
@@ -456,14 +374,14 @@ pub fn occupant_marker_pos(p: [f64; 3], cell_min: [i32; 3], origin: [i32; 3], s:
 }
 
 /// §11.7: where the marker of an outside player at `p` stands in the interior world:
-/// `(cx + dx*S, cy + 1 + dy*S, cz + dz*S)` with `d = p - origin`. The constant **`+1` on y** puts
-/// the feet on top of the one-block floor layer; the block displays of §11.3 have no such offset.
+/// `(cx + dx*S, cy + dy*S, cz + dz*S)` with `d = p - origin`. With the margin floor at local `-1`,
+/// the walking surface is `cy`, matching `occupant_marker_pos` as an exact inverse.
 #[must_use]
 pub fn outside_marker_pos(p: [f64; 3], origin: [i32; 3], cell_min: [i32; 3], s: i32) -> [f64; 3] {
     let sf = f64::from(s.max(1));
     [
         f64::from(cell_min[0]) + (p[0] - f64::from(origin[0])) * sf,
-        f64::from(cell_min[1]) + 1.0 + (p[1] - f64::from(origin[1])) * sf,
+        f64::from(cell_min[1]) + (p[1] - f64::from(origin[1])) * sf,
         f64::from(cell_min[2]) + (p[2] - f64::from(origin[2])) * sf,
     ]
 }
@@ -1225,20 +1143,18 @@ mod tests {
                 assert_eq!(sc, [s as f32; 3]);
                 for i in 0..3 {
                     let min = c[i] + f64::from(t[i]);
-                    // y: raised by the floor layer, so outside ground is level with the floor.
-                    let lift = if i == 1 { FLOOR_LAYER } else { 0 };
-                    let want = f64::from(cell_min[i] + d[i] * s + lift);
+                    let want = f64::from(cell_min[i] + d[i] * s);
                     assert!((min - want).abs() < 1e-4, "s={s} d={d:?} axis {i}: {min}");
                 }
             }
         }
-        // Hand-computed: S=4, size 4, d=(2,0,-1) -> (2*4-2, 0+1-2, -4-2).
-        assert_eq!(interior_block_transform([2, 0, -1], 4, [4, 4, 4]).0, [6.0, -1.0, -6.0]);
-        // The top of the ground next to the jar (dy = -1) is the walking surface (cell y + 1),
+        // Hand-computed: S=4, size 4, d=(2,0,-1) -> (2*4-2, 0-2, -4-2).
+        assert_eq!(interior_block_transform([2, 0, -1], 4, [4, 4, 4]).0, [6.0, -2.0, -6.0]);
+        // The top of the ground next to the jar (dy = -1) is the walking surface (cell y),
         // exactly where the feet of an outside player standing on it are drawn.
         let (t, sc) = interior_block_transform([3, -1, 0], 8, [8, 8, 8]);
         let top = interior_center([0, 40, 0], [8, 8, 8])[1] + f64::from(t[1]) + f64::from(sc[1]);
-        assert!((top - 41.0).abs() < 1e-6);
+        assert!((top - 40.0).abs() < 1e-6);
         let feet = outside_marker_pos([13.5, 64.0, 20.5], [10, 64, 20], [0, 40, 0], 8);
         assert!((feet[1] - top).abs() < 1e-9);
     }
@@ -1247,8 +1163,8 @@ mod tests {
     fn floor_sits_just_below_the_walking_surface_and_covers_the_whole_cell() {
         let (t, sc) = floor_transform([1, 0, 0], 4, [8, 4, 4]);
         assert_eq!(sc, [4.0; 3]);
-        // x = 1*4 - 4 = 0; y = (0-1)*4 + 1 - 0.02 - 2 = -5.02; z = 0 - 2
-        assert!((t[0] - 0.0).abs() < 1e-6 && (t[1] + 5.02).abs() < 1e-5 && (t[2] + 2.0).abs() < 1e-6, "{t:?}");
+        // x = 1*4 - 4 = 0; y = (0-1)*4 - 0.02 - 2 = -6.02; z = 0 - 2
+        assert!((t[0] - 0.0).abs() < 1e-6 && (t[1] + 6.02).abs() < 1e-5 && (t[2] + 2.0).abs() < 1e-6, "{t:?}");
     }
 
     #[test]
@@ -1256,46 +1172,47 @@ mod tests {
         let f = inner_faces(&JarAssembly::single(), 8, Some(([0, 0, 0], Side::South)));
         assert_eq!(f.len(), 6);
         for face in &f {
-            // Every face spans exactly the room: 1 .. 7 in both directions.
-            assert_eq!((face.a, face.b), ([1, 7], [1, 7]), "{face:?}");
+            // Every face spans the full cell box: 0 .. 8 in both directions.
+            assert_eq!((face.a, face.b), ([0, 8], [0, 8]), "{face:?}");
             let (_, pos) = face.side.axis();
-            assert_eq!(face.plane, if pos { 7 } else { 1 });
+            assert_eq!(face.plane, if pos { 8 } else { 0 });
             assert_eq!(face.door, face.side == Side::South);
         }
-        // The display: 6 x 6, flattened, its room-side face on the plane.
+        // The display: 8 x 8, flattened, its room-side face on the plane.
         let west = f.iter().find(|x| x.side == Side::West).unwrap();
         let (t, sc) = face_transform(west, [8, 8, 8], false, 0.0);
-        assert!((t[0] + 4.0 + FACE_THICKNESS - 1.0).abs() < 1e-6 && t[1] == -3.0 && t[2] == -3.0, "{t:?}");
-        assert_eq!(sc, [FACE_THICKNESS, 6.0, 6.0]);
+        assert!((t[0] + 4.0 + FACE_THICKNESS).abs() < 1e-6 && t[1] == -4.0 && t[2] == -4.0, "{t:?}");
+        assert_eq!(sc, [FACE_THICKNESS, 8.0, 8.0]);
         let up = f.iter().find(|x| x.side == Side::Up).unwrap();
         let (t, sc) = face_transform(up, [8, 8, 8], false, 0.0);
-        assert!((t[1] + 4.0 - 7.0).abs() < 1e-6, "{t:?}");
-        assert_eq!(sc, [6.0, FACE_THICKNESS, 6.0]);
+        assert!((t[1] + 4.0 - 8.0).abs() < 1e-6, "{t:?}");
+        assert_eq!(sc, [8.0, FACE_THICKNESS, 8.0]);
         // The portal's front lies on the same plane as a wall face would.
         let south = f.iter().find(|x| x.side == Side::South).unwrap();
         let (t, sc) = face_transform(south, [8, 8, 8], true, 0.0);
-        assert!((t[2] + 4.0 + 6.0 / 16.0 * PORTAL_SQUASH - 7.0).abs() < 1e-6, "{t:?}");
-        assert_eq!(sc, [6.0, 6.0, PORTAL_SQUASH]);
+        assert!((t[2] + 4.0 + 6.0 / 16.0 * PORTAL_SQUASH - 8.0).abs() < 1e-6, "{t:?}");
+        assert_eq!(sc, [8.0, 8.0, PORTAL_SQUASH]);
     }
 
     #[test]
     fn every_cell_of_a_combined_jar_keeps_its_own_face_per_wall() {
-        // 2 x 1 along x, S = 8: room 14 x 6 x 6 -> 2 ends + 4 walls of each of the two cells.
+        // 2 x 1 along x, S = 8: room 16 x 8 x 8 -> 2 ends + 4 walls of each of the two cells.
         let a = JarAssembly::rectangle(2, 1).unwrap();
         let f = inner_faces(&a, 8, Some(([0, 0, 0], Side::South)));
         assert_eq!(f.len(), 10, "{f:?}");
         let area: i32 = f.iter().map(|x| (x.a[1] - x.a[0]) * (x.b[1] - x.b[0])).sum();
-        assert_eq!(area, 2 * 36 + 4 * 14 * 6);
+        assert_eq!(area, 2 * 64 + 4 * 16 * 8);
         // No face reaches into the other cell: the long walls end at the joint (x = 8).
         let north: Vec<[i32; 2]> = f.iter().filter(|x| x.side == Side::North).map(|x| x.a).collect();
-        assert_eq!(north, vec![[1, 8], [8, 15]]);
+        assert_eq!(north, vec![[0, 8], [8, 16]]);
         let door = f.iter().find(|x| x.door).unwrap();
-        assert_eq!((door.side, door.plane, door.a, door.b), (Side::South, 7, [1, 8], [1, 7]));
+        assert_eq!((door.side, door.plane, door.a, door.b), (Side::South, 8, [0, 8], [0, 8]));
     }
 
     #[test]
     fn an_l_shaped_jar_covers_the_joint_faces_without_overlap() {
-        // Cells (0,0,0), (1,0,0), (0,0,1): inner surface area checked against a brute-force count.
+        // Cells (0,0,0), (1,0,0), (0,0,1): inner surface area checked against a brute-force count
+        // of room-to-non-room block faces.
         let parts = vec![
             crate::assembly::JarPart::new(0, 0, 0, 2, 1, 1).unwrap(),
             crate::assembly::JarPart::new(0, 0, 1, 1, 1, 1).unwrap(),
@@ -1303,29 +1220,18 @@ mod tests {
         let a = JarAssembly::new(parts).unwrap();
         let s = 5;
         let f = inner_faces(&a, s, None);
-        let barrier = |x: i32, y: i32, z: i32| -> Option<bool> {
-            let c = [x.div_euclid(s), y.div_euclid(s), z.div_euclid(s)];
-            if !a.contains(c[0], c[1], c[2]) {
-                return None;
-            }
-            let l = [x.rem_euclid(s), y.rem_euclid(s), z.rem_euclid(s)];
-            Some((0..3).any(|i| {
-                let mut lo = c;
-                lo[i] -= 1;
-                let mut hi = c;
-                hi[i] += 1;
-                (l[i] == 0 && !a.contains(lo[0], lo[1], lo[2])) || (l[i] == s - 1 && !a.contains(hi[0], hi[1], hi[2]))
-            }))
+        let in_room = |x: i32, y: i32, z: i32| -> bool {
+            a.contains(x.div_euclid(s), y.div_euclid(s), z.div_euclid(s))
         };
         let mut want = 0;
         for x in 0..2 * s {
             for y in 0..s {
                 for z in 0..2 * s {
-                    if barrier(x, y, z) != Some(false) {
+                    if !in_room(x, y, z) {
                         continue;
                     }
                     for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
-                        if barrier(x + d[0], y + d[1], z + d[2]) != Some(false) {
+                        if !in_room(x + d[0], y + d[1], z + d[2]) {
                             want += 1;
                         }
                     }
@@ -1334,18 +1240,20 @@ mod tests {
         }
         let area: i32 = f.iter().map(|x| (x.a[1] - x.a[0]) * (x.b[1] - x.b[0])).sum();
         assert_eq!(area, want);
+        assert_eq!(f.len(), 14);
+        assert_eq!(area, 14 * s * s);
     }
 
     #[test]
-    fn marker_mappings_use_the_plus_one_only_for_outside_players() {
+    fn marker_mappings_are_exact_inverses() {
         // Occupant at (cx+2, cy+1, cz+3), S=4, jar origin (10,64,20): (10.5, 64.25, 20.75).
         let p = occupant_marker_pos([102.0, 41.0, -57.0], [100, 40, -60], [10, 64, 20], 4);
         assert!((p[0] - 10.5).abs() < 1e-9 && (p[1] - 64.25).abs() < 1e-9 && (p[2] - 20.75).abs() < 1e-9, "{p:?}");
-        // Outside player at (11.5, 65, 21.5): d = (1.5, 1, 1.5) -> (cx+6, cy+1+4, cz+6).
+        // Outside player at (11.5, 65, 21.5): d = (1.5, 1, 1.5) -> (cx+6, cy+4, cz+6).
         let q = outside_marker_pos([11.5, 65.0, 21.5], [10, 64, 20], [100, 40, -60], 4);
-        assert!((q[0] - 106.0).abs() < 1e-9 && (q[1] - 45.0).abs() < 1e-9 && (q[2] + 54.0).abs() < 1e-9, "{q:?}");
-        // The two mappings are inverse apart from the +1 floor offset.
-        let back = occupant_marker_pos([q[0], q[1] - 1.0, q[2]], [100, 40, -60], [10, 64, 20], 4);
+        assert!((q[0] - 106.0).abs() < 1e-9 && (q[1] - 44.0).abs() < 1e-9 && (q[2] + 54.0).abs() < 1e-9, "{q:?}");
+        // The two mappings are exact inverses (no +1 floor offset).
+        let back = occupant_marker_pos(q, [100, 40, -60], [10, 64, 20], 4);
         assert!((back[0] - 11.5).abs() < 1e-9 && (back[1] - 65.0).abs() < 1e-9 && (back[2] - 21.5).abs() < 1e-9);
     }
 

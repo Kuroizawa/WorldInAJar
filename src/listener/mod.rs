@@ -58,16 +58,24 @@ pub fn register_events(context: &Context) -> Result<(), String> {
 }
 
 /// Returns the jar whose interior barrier shell contains block `pos` of the shared interior
-/// world (O(1): `index_at` -> `by_cell` -> `CellGeo::is_boundary_block`; spec02 §3.4
+/// world (O(1): `cells_near` -> `by_cell` -> `CellGeo::is_boundary_block`; spec02 §3.4
 /// `isBoundary`). Pure: makes no host call and does not know the block's world.
 #[must_use]
 pub(crate) fn boundary_jar_at(pos: [i32; 3]) -> Option<wiaj_core::ids::JarId> {
     let layout = interior::active_layout();
-    let cell = wiaj_core::layout::index_at(pos[0], pos[2], layout.pitch())?;
+    let near = wiaj_core::layout::cells_near(pos[0], pos[2], layout.pitch());
     state::with_repo(|repo| {
-        let rec = repo.by_cell(cell)?;
-        let geo = CellGeo::from_record_with_layout(rec, layout.stride, layout.gap, layout.base_y);
-        geo.is_boundary_block(pos[0], pos[1], pos[2]).then(|| rec.id())
+        for cell in near.into_iter().flatten() {
+            let Some(rec) = repo.by_cell(cell) else {
+                continue;
+            };
+            let geo =
+                CellGeo::from_record_with_layout(rec, layout.stride, layout.gap, layout.base_y);
+            if geo.is_boundary_block(pos[0], pos[1], pos[2]) {
+                return Some(rec.id());
+            }
+        }
+        None
     })
     .flatten()
 }
@@ -76,12 +84,19 @@ pub(crate) fn boundary_jar_at(pos: [i32; 3]) -> Option<wiaj_core::ids::JarId> {
 #[must_use]
 pub(crate) fn exit_wall_jar_at(pos: [i32; 3]) -> Option<JarRecord> {
     let layout = interior::active_layout();
-    let cell = wiaj_core::layout::index_at(pos[0], pos[2], layout.pitch())?;
+    let near = wiaj_core::layout::cells_near(pos[0], pos[2], layout.pitch());
     state::with_repo(|repo| {
-        let rec = repo.by_cell(cell)?;
-        let geo = CellGeo::from_record_with_layout(rec, layout.stride, layout.gap, layout.base_y);
-        geo.is_exit_wall(DoorInfo::from_record(rec), pos[0], pos[1], pos[2])
-            .then(|| rec.clone())
+        for cell in near.into_iter().flatten() {
+            let Some(rec) = repo.by_cell(cell) else {
+                continue;
+            };
+            let geo =
+                CellGeo::from_record_with_layout(rec, layout.stride, layout.gap, layout.base_y);
+            if geo.is_exit_wall(DoorInfo::from_record(rec), pos[0], pos[1], pos[2]) {
+                return Some(rec.clone());
+            }
+        }
+        None
     })
     .flatten()
 }

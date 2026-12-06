@@ -439,22 +439,7 @@ pub fn is_idle() -> bool {
 // ---------------------------------------------------------------------------------------------
 
 fn cells_of_chunk(cx: i32, cz: i32, pitch: i32) -> Vec<i32> {
-    let x0 = cx.saturating_mul(16);
-    let z0 = cz.saturating_mul(16);
-    let mut out = Vec::new();
-    for (x, z) in [
-        (x0, z0),
-        (x0.saturating_add(15), z0),
-        (x0, z0.saturating_add(15)),
-        (x0.saturating_add(15), z0.saturating_add(15)),
-    ] {
-        if let Some(idx) = layout::index_at(x, z, pitch)
-            && !out.contains(&idx)
-        {
-            out.push(idx);
-        }
-    }
-    out
+    layout::cells_for_chunk(cx, cz, pitch)
 }
 
 fn geo_for_cell(cell: i32) -> Option<(JarId, CellGeo)> {
@@ -865,8 +850,10 @@ fn tick_guards(server: &Server, world: &World, pitch: i32, now: u64) {
     }
 }
 
-/// The cell blocks of every chunk within one chunk of `(pcx, pcz)`, as inclusive boxes.
-fn heal_boxes(pcx: i32, pcz: i32, pitch: i32) -> Vec<[i32; 6]> {
+/// The room and margin-shell blocks of every chunk within one chunk of `(pcx, pcz)`, as
+/// inclusive boxes. Including the shell slabs ensures a frozen player receives the floor barrier
+/// at local `y = -1` (outside the cell box) before being unfrozen.
+fn heal_boxes(pcx: i32, pcz: i32, pitch: i32, min_y: i32, max_y: i32) -> Vec<[i32; 6]> {
     let mut boxes: Vec<[i32; 6]> = Vec::new();
     for dz in -1..=1 {
         for dx in -1..=1 {
@@ -883,18 +870,31 @@ fn heal_boxes(pcx: i32, pcz: i32, pitch: i32) -> Vec<[i32; 6]> {
                 }
                 for c in geo.assembly.cells() {
                     let bx0 = geo.min[0].saturating_add(c.x.saturating_mul(s));
-                    let by0 = geo.min[1].saturating_add(c.y.saturating_mul(s));
+                    let by0 = geo.min[1].saturating_add(c.y.saturating_mul(s)).max(min_y);
                     let bz0 = geo.min[2].saturating_add(c.z.saturating_mul(s));
                     let (bx1, by1, bz1) = (
                         bx0.saturating_add(s - 1),
-                        by0.saturating_add(s - 1),
+                        geo.min[1]
+                            .saturating_add(c.y.saturating_mul(s))
+                            .saturating_add(s - 1)
+                            .min(max_y),
                         bz0.saturating_add(s - 1),
                     );
                     let (ax0, ax1) = (bx0.max(x0), bx1.min(x1));
                     let (az0, az1) = (bz0.max(z0), bz1.min(z1));
-                    if ax0 <= ax1 && az0 <= az1 {
+                    if ax0 <= ax1 && by0 <= by1 && az0 <= az1 {
                         boxes.push([ax0, by0, az0, ax1, by1, az1]);
                     }
+                }
+                for fill in wiaj_core::shell::shell_fills(&geo, cx, cz, min_y, max_y) {
+                    boxes.push([
+                        fill.min[0],
+                        fill.min[1],
+                        fill.min[2],
+                        fill.max[0],
+                        fill.max[1],
+                        fill.max[2],
+                    ]);
                 }
             }
         }
@@ -903,8 +903,8 @@ fn heal_boxes(pcx: i32, pcz: i32, pitch: i32) -> Vec<[i32; 6]> {
 }
 
 /// One tick of the re-send for the frozen player `id` standing in chunk `pchunk`: after
-/// [`HEAL_SETTLE_TICKS`] every non-air cell block of the 3x3 chunks is sent to that player as a
-/// block update (budgeted by time and packets), then [`HEAL_RELEASE_TICKS`] pass.
+/// [`HEAL_SETTLE_TICKS`] every non-air cell and shell block of the 3x3 chunks is sent to that
+/// player as a block update (budgeted by time and packets), then [`HEAL_RELEASE_TICKS`] pass.
 fn heal_step(
     world: &World,
     player: &pumpkin_plugin_api::player::Player,
@@ -924,14 +924,18 @@ fn heal_step(
     let Some(taken) = taken else {
         return HealState::Done; // healed already (or the guard is gone)
     };
-    let mut heal = taken.unwrap_or_else(|| Heal {
-        at: now.saturating_add(HEAL_SETTLE_TICKS),
-        boxes: heal_boxes(pchunk.0, pchunk.1, pitch),
-        idx: 0,
-        cur: [0; 3],
-        started: false,
-        sent: 0,
-        done_at: None,
+    let mut heal = taken.unwrap_or_else(|| {
+        let min_y = world.get_min_y();
+        let max_y = min_y.saturating_add(WORLD_HEIGHT - 1);
+        Heal {
+            at: now.saturating_add(HEAL_SETTLE_TICKS),
+            boxes: heal_boxes(pchunk.0, pchunk.1, pitch, min_y, max_y),
+            idx: 0,
+            cur: [0; 3],
+            started: false,
+            sent: 0,
+            done_at: None,
+        }
     });
     let put_back = |heal: Heal, healed: bool| {
         state::with_materialize(|m| {
@@ -1055,13 +1059,24 @@ fn discover(world: &World, players: &[(i32, i32)], vd: i32, pitch: i32) {
     let reach = vd.saturating_add(1);
     let mut probes = 0usize;
     for &(pcx, pcz) in players {
-        let x0 = pcx.saturating_sub(reach).saturating_mul(16).max(0);
-        let z0 = pcz.saturating_sub(reach).saturating_mul(16).max(0);
-        let x1 = pcx.saturating_add(reach.saturating_add(1)).saturating_mul(16);
-        let z1 = pcz.saturating_add(reach.saturating_add(1)).saturating_mul(16);
-        // Every pitch square the window overlaps.
-        for gz in (z0 / pitch)..=(z1 / pitch) {
-            for gx in (x0 / pitch)..=(x1 / pitch) {
+        // Inclusive block window of chunks [pcx - reach, pcx + reach] x [pcz - reach, pcz + reach].
+        // A cell at pitch square (gx, gz) has its west/north margin slabs at (gx*pitch - 1) /
+        // (gz*pitch - 1), so a cell can touch the window iff gx*pitch <= x1 + 1 (i.e. x1 >= -1)
+        // and (gx + 1)*pitch - 1 >= x0 (and analogously for z). This matches the union of
+        // `layout::cells_near(x, z, pitch)` over the window.
+        let x0 = pcx.saturating_sub(reach).saturating_mul(16);
+        let z0 = pcz.saturating_sub(reach).saturating_mul(16);
+        let x1_plus_1 = pcx.saturating_add(reach.saturating_add(1)).saturating_mul(16);
+        let z1_plus_1 = pcz.saturating_add(reach.saturating_add(1)).saturating_mul(16);
+        if x1_plus_1 < 0 || z1_plus_1 < 0 {
+            continue;
+        }
+        let gx0 = x0.max(0) / pitch;
+        let gz0 = z0.max(0) / pitch;
+        let gx1 = x1_plus_1 / pitch;
+        let gz1 = z1_plus_1 / pitch;
+        for gz in gz0..=gz1 {
+            for gx in gx0..=gx1 {
                 let Some(cell) = layout::index_at(
                     gx.saturating_mul(pitch),
                     gz.saturating_mul(pitch),

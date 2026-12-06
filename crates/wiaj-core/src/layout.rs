@@ -99,21 +99,29 @@ impl CellLayout {
     pub fn index_at(x: i32, z: i32, pitch: i32) -> Option<i32> {
         index_at(x, z, pitch)
     }
+
+    /// Returns up to 3 distinct cell indices whose room or margin shell can contain column `(x, z)`.
+    ///
+    /// A jar's west (`min_x - 1`) and north (`min_z - 1`) margin slabs lie one block outside its
+    /// own pitch square (in the previous pitch square, or at `-1` for ring-0 cells). Probing
+    /// `(x, z)`, `(x + 1, z)`, and `(x, z + 1)` finds every cell that can own `(x, z)` as either a
+    /// room block or a face-adjacent margin shell block (provided `cell_gap >= 2`).
+    #[must_use]
+    pub fn cells_near(x: i32, z: i32, pitch: i32) -> [Option<i32>; 3] {
+        cells_near(x, z, pitch)
+    }
+
+    /// Returns all distinct cell indices whose room or margin shell can intersect chunk `(cx, cz)`.
+    #[must_use]
+    pub fn cells_for_chunk(cx: i32, cz: i32, pitch: i32) -> Vec<i32> {
+        cells_for_chunk(cx, cz, pitch)
+    }
 }
 
-/// Closed-form O(1) inverse of [`CellLayout::cell`].
-///
-/// Maps any non-negative block column `(x, z)` to the monotonic cell index whose `pitch`-sized
-/// square `[min_x, min_x + pitch) × [min_z, min_z + pitch)` contains it (`pitch = stride + gap`).
-/// Returns `None` if `pitch <= 0`, `x < 0`, `z < 0`, or the resulting index overflows `i32`.
-#[must_use]
-pub fn index_at(x: i32, z: i32, pitch: i32) -> Option<i32> {
-    if pitch <= 0 || x < 0 || z < 0 {
+fn grid_index(gx: i64, gz: i64) -> Option<i32> {
+    if gx < 0 || gz < 0 {
         return None;
     }
-    let p = i64::from(pitch);
-    let gx = i64::from(x) / p;
-    let gz = i64::from(z) / p;
     let ring = gx.max(gz);
     let row_start = ring.checked_mul(ring)?;
     let idx = if gx == ring {
@@ -126,6 +134,93 @@ pub fn index_at(x: i32, z: i32, pitch: i32) -> Option<i32> {
     };
     i32::try_from(idx).ok()
 }
+
+fn index_at_i64(x: i64, z: i64, pitch: i32) -> Option<i32> {
+    if pitch <= 0 || x < 0 || z < 0 {
+        return None;
+    }
+    let p = i64::from(pitch);
+    grid_index(x / p, z / p)
+}
+
+/// Closed-form O(1) inverse of [`CellLayout::cell`].
+///
+/// Maps any non-negative block column `(x, z)` to the monotonic cell index whose `pitch`-sized
+/// square `[min_x, min_x + pitch) × [min_z, min_z + pitch)` contains it (`pitch = stride + gap`).
+/// Returns `None` if `pitch <= 0`, `x < 0`, `z < 0`, or the resulting index overflows `i32`.
+#[must_use]
+pub fn index_at(x: i32, z: i32, pitch: i32) -> Option<i32> {
+    index_at_i64(i64::from(x), i64::from(z), pitch)
+}
+
+/// Returns up to 3 deduplicated cell indices that can own block column `(x, z)` as either a room
+/// block or a face-adjacent margin shell block (`{index_at(x, z), index_at(x + 1, z),
+/// index_at(x, z + 1)}`).
+///
+/// Returned `Some` entries are packed toward the front of the array. Valid whenever `cell_gap >= 2`.
+#[must_use]
+pub fn cells_near(x: i32, z: i32, pitch: i32) -> [Option<i32>; 3] {
+    let x = i64::from(x);
+    let z = i64::from(z);
+    let candidates = [
+        index_at_i64(x, z, pitch),
+        index_at_i64(x + 1, z, pitch),
+        index_at_i64(x, z + 1, pitch),
+    ];
+    let mut out = [None; 3];
+    let mut len = 0;
+    for cand in candidates.into_iter().flatten() {
+        let dup = out.iter().take(len).any(|&prev| prev == Some(cand));
+        if !dup
+            && let Some(slot) = out.get_mut(len)
+        {
+            *slot = Some(cand);
+            len += 1;
+        }
+    }
+    out
+}
+
+/// Returns all distinct cell indices whose pitch square overlaps chunk `(cx, cz)` directly or via
+/// a face-adjacent west (`x + 1`) or north (`z + 1`) margin slab.
+#[must_use]
+pub fn cells_for_chunk(cx: i32, cz: i32, pitch: i32) -> Vec<i32> {
+    if pitch <= 0 {
+        return Vec::new();
+    }
+    let p = i64::from(pitch);
+    let x0 = i64::from(cx) << 4;
+    let x1 = x0 + 15;
+    let z0 = i64::from(cz) << 4;
+    let z1 = z0 + 15;
+
+    let mut out = Vec::new();
+    let mut push_rect = |rx0: i64, rx1: i64, rz0: i64, rz1: i64| {
+        if rx1 < 0 || rz1 < 0 {
+            return;
+        }
+        let gx0 = rx0.max(0) / p;
+        let gx1 = rx1 / p;
+        let gz0 = rz0.max(0) / p;
+        let gz1 = rz1 / p;
+        for gx in gx0..=gx1 {
+            for gz in gz0..=gz1 {
+                if let Some(idx) = grid_index(gx, gz)
+                    && !out.contains(&idx)
+                {
+                    out.push(idx);
+                }
+            }
+        }
+    };
+
+    // Own pitch square + west (-X) margin slabs (shifted +1 in X).
+    push_rect(x0, x1 + 1, z0, z1);
+    // North (-Z) margin slabs (shifted +1 in Z).
+    push_rect(x0, x1, z0, z1 + 1);
+    out
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -267,5 +362,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cells_near_finds_west_and_north_margin_slabs_across_pitch_boundaries() {
+        let pitch = 848; // default 320 + 528
+        // Cell 0 origin is (0, 0): west slab at x=-1, north slab at z=-1.
+        assert_eq!(cells_near(-1, 0, pitch), [Some(0), None, None]);
+        assert_eq!(cells_near(0, -1, pitch), [Some(0), None, None]);
+        // Corner (-1, -1) is diagonal-only -> no cell owns it.
+        assert_eq!(cells_near(-1, -1, pitch), [None, None, None]);
+        assert_eq!(cells_near(-2, 0, pitch), [None, None, None]);
+
+        // Cell 1 origin is (848, 0): west slab at (847, 5) sits in cell 0's pitch square!
+        let near_c1_west = cells_near(pitch - 1, 5, pitch);
+        assert_eq!(near_c1_west, [Some(0), Some(1), None]);
+
+        // Cell 3 origin is (0, 848): north slab at (5, 847) sits in cell 0's pitch square!
+        let near_c3_north = cells_near(5, pitch - 1, pitch);
+        assert_eq!(near_c3_north, [Some(0), Some(3), None]);
+
+        // Corner of cell 0's pitch square (847, 847) is adjacent to cell 1 (+X) and cell 3 (+Z),
+        // NOT cell 2 (diagonal).
+        let near_corner = cells_near(pitch - 1, pitch - 1, pitch);
+        assert_eq!(near_corner, [Some(0), Some(1), Some(3)]);
+
+        // Interior of cell 0's square returns only cell 0 (deduped).
+        assert_eq!(cells_near(10, 10, pitch), [Some(0), None, None]);
+    }
+
+    #[test]
+    fn cells_for_chunk_matches_union_of_cells_near_over_chunk_columns() {
+        let pitches = [10, 16, 344, 848];
+        for pitch in pitches {
+            for cx in -2..=6 {
+                for cz in -2..=6 {
+                    let mut expected = HashSet::new();
+                    let x0 = cx << 4;
+                    let z0 = cz << 4;
+                    for x in x0..x0 + 16 {
+                        for z in z0..z0 + 16 {
+                            for idx in cells_near(x, z, pitch).into_iter().flatten() {
+                                expected.insert(idx);
+                            }
+                        }
+                    }
+                    let got = cells_for_chunk(cx, cz, pitch);
+                    let got_set: HashSet<i32> = got.iter().copied().collect();
+                    assert_eq!(
+                        got.len(),
+                        got_set.len(),
+                        "duplicate entries for pitch={pitch} chunk=({cx},{cz}): {got:?}"
+                    );
+                    assert_eq!(
+                        got_set, expected,
+                        "mismatch for pitch={pitch} chunk=({cx},{cz})"
+                    );
+                }
+            }
+        }
+        // Specifically verify chunk (-1, -1) has zero cells and (-1, 0)/(0, -1) find cell 0.
+        assert!(cells_for_chunk(-1, -1, 848).is_empty());
+        assert_eq!(cells_for_chunk(-1, 0, 848), vec![0]);
+        assert_eq!(cells_for_chunk(0, -1, 848), vec![0]);
+        // Chunk (52, 0) ends at x=847 = cell 1's west slab -> finds cell 0 and cell 1.
+        let mut c52 = cells_for_chunk(52, 0, 848);
+        c52.sort_unstable();
+        assert_eq!(c52, vec![0, 1]);
     }
 }
