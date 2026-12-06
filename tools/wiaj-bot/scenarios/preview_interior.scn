@@ -43,9 +43,9 @@ use_on ~0 ~ ~-2 south
 expect_world_change
 wait 10t
 
-# the six faces of the single cell: glass floor + ceiling, three panes, the portal on the door wall
-expect_display_block glass == 2 5s
-expect_display_block glass_pane == 3
+# the six inner faces of the single cell: five glass faces and the portal on the door wall
+expect_display_block glass == 5
+expect_display_block glass_pane == 0
 expect_display_block nether_portal == 1
 
 # the outside blocks: gold, emerald, iron in front of the wall, nothing of the diamond behind it
@@ -58,7 +58,7 @@ expect_display_block stone >= 40
 expect_display_scale ≈ 32 tol=0.001
 # positions: min corner = cell + offset * 32. The portal slab (south wall) starts at
 # (cx - 0.005, cy - 0.005, cz + 31): gold is (-2, 0, 0) blocks from the jar origin.
-expect_display_offset nether_portal gold_block -63.995 1.005 -30.629 tol=0.01
+expect_display_offset nether_portal gold_block -65 0 -30.985 tol=0.01
 expect_display_offset gold_block emerald_block 64 0 -128 tol=0.01
 expect_display_offset emerald_block iron_block 64 0 192 tol=0.01
 
@@ -87,7 +87,8 @@ wait 10t
 expect_log "unchanged true" 5s
 expect_display_block gold_block == 1 5s
 expect_display_block iron_block == 1
-expect_display_block glass_pane == 3
+expect_display_block glass == 5
+expect_display_block glass_pane == 0
 wait 2s
 mark again_b
 expect_entity_spawns_between again_a again_b block_display >= 100
@@ -106,5 +107,6 @@ expect_display_block redstone_block == 1 5s
 expect_display_block iron_block == 0
 expect_display_block gold_block == 1
 expect_display_block emerald_block == 1
-expect_display_block glass_pane == 3
+expect_display_block glass == 5
+expect_display_block glass_pane == 0
 expect_display_block nether_portal == 1

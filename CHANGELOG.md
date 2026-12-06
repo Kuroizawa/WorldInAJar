@@ -31,11 +31,14 @@
   back inside (their last position, or the jar's entrance if it happens twice within 10 seconds)
   instead of losing their place. Scenario `combine_occupied`.
 
-- **The glass seen from inside a jar now lies on the inner face of the barrier shell.** Wall
-  panes and the portal were drawn in the middle of the barrier block (0.43 blocks behind the face
-  the player touches) and the floor glass stood 0.08 above the floor. Every slab is now placed so
-  that the face looking into the room is exactly the shell's inner face; the floor slab ends at
-  the walking surface.
+- **The glass seen from inside a jar is now exactly the inner faces of the barrier shell.** Walls
+  were scaled glass panes standing in the middle of the barrier block and reaching past the
+  corners, where they crossed each other; the floor glass stood 0.08 above the floor. Each wall,
+  the floor and the ceiling is now one flat glass face covering only the inner faces of the
+  barrier blocks (1 to S - 1), so the faces meet at their edges and nothing overlaps in a corner.
+  Joined cells share one face per wall; the joints of L-shaped jars are covered. The portal is a
+  flat face on the door wall. The ground block drawn under the jar is cut to the room as well: it
+  used to reach through the walls on all four sides.
 
 - **The jar no longer looks raised when looking out.** Outside blocks were drawn one interior
   block lower than the floor the occupant stands on (and lower than the feet of the outside

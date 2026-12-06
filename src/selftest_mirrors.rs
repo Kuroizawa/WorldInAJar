@@ -193,7 +193,7 @@ pub fn check_interior_incremental() -> Result<(), String> {
                 blocks: b,
                 floor: Vec::new(),
             }
-            .items(32, size, &surfaces, &pl.facts)
+            .items(&assembly, 32, size, &surfaces, &pl.facts)
         })
         .unwrap_or_default()
     };

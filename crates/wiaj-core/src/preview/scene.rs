@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use crate::assembly::JarAssembly;
 use crate::face::Face;
 use crate::preview::interior::{
-    FloorSample, OutsideSample, SEALED_BACKING_OUTWARD, Side, SlabModel, floor_transform, interior_block_transform,
-    surface_transform,
+    FloorSample, OutsideSample, SEALED_BACKING_OUTWARD, Side, face_transform, floor_transform, inner_faces,
+    interior_block_transform,
 };
 use crate::snapshot::StateFacts;
 
@@ -23,14 +23,15 @@ pub enum InteriorKey {
     Block([i32; 3]),
     /// The support block under assembly cell `cell`.
     Floor([i32; 3]),
-    /// The slab on `side` of assembly cell `cell`; `layer` 1 is the portal slab of a sealed
-    /// scene's door face (drawn in addition to the black backing).
+    /// A rectangle of the shell's inner surface on `side`, identified by the lowest cell it
+    /// touches; an odd `layer` is the portal of a sealed scene's door face (drawn in addition to
+    /// the black backing).
     Surface {
         /// Assembly cell.
         cell: [i32; 3],
         /// Wall of the cell.
         side: Side,
-        /// 0 = the surface, 1 = the sealed door portal slab.
+        /// `2 * n` for the `n`-th rectangle of this cell and side, `+ 1` = the sealed door portal.
         layer: u8,
     },
 }
@@ -85,13 +86,16 @@ impl SurfaceStates {
     }
 }
 
-/// Builds the wall / floor / ceiling slabs (spec04 §11.5) for every assembly cell and every side
-/// whose neighbour is not part of the assembly.
+/// Builds the wall / floor / ceiling displays (spec04 §11.5): one flattened display per
+/// rectangle of the shell's inner surface ([`inner_faces`]), lying exactly on the inner faces of
+/// the barrier blocks, so that nothing overlaps or crosses in the corners.
 ///
-/// * normal scene (`sealed = false`): glass floor and ceiling, glass-pane walls with the right
-///   connections, the nether portal on the door face;
-/// * sealed scene: black concrete on every exposed face (the door face pushed 0.55 outward) plus
-///   a portal slab on the door face (layer 1, outward 0) when the jar has a portal.
+/// * normal scene (`sealed = false`): glass on every face, the nether portal on the door face;
+/// * sealed scene: black concrete on every face (the door face pushed just behind the portal)
+///   plus the portal on the door face (odd layer) when the jar has one.
+///
+/// `layer` of the key is `2 * n` (`+ 1` for the sealed portal), `n` counting the rectangles of
+/// one `(cell, side)`.
 #[must_use]
 pub fn build_surfaces(
     assembly: &JarAssembly,
@@ -102,53 +106,35 @@ pub fn build_surfaces(
     sealed: bool,
 ) -> Vec<InteriorItem> {
     let mut out = Vec::new();
-    for c in assembly.cells() {
-        let cell = [c.x, c.y, c.z];
-        for side in Side::ORDER {
-            let n = side.step();
-            if assembly.contains(c.x.saturating_add(n[0]), c.y.saturating_add(n[1]), c.z.saturating_add(n[2])) {
-                continue;
-            }
-            let is_door = door.is_some_and(|d| d.cell == cell && d.face == side.face());
-            let state;
-            let mut model = SlabModel::Full;
-            let mut outward = 0.0_f32;
-            if sealed {
-                state = states.black;
-                if is_door {
-                    outward = SEALED_BACKING_OUTWARD;
-                }
-            } else if is_door && let Some(portal) = door.and_then(|d| states.portal_for(d.face)) {
-                state = portal;
-                model = SlabModel::Portal;
-            } else if matches!(side, Side::West | Side::East) {
-                state = states.pane_z;
-                model = SlabModel::Pane;
-            } else if matches!(side, Side::North | Side::South) {
-                state = states.pane_x;
-                model = SlabModel::Pane;
-            } else {
-                state = states.glass;
-            }
-            let (translation, sc) = surface_transform(side, model, cell, scale, size, outward);
+    let door_side = door.map(|d| (d.cell, Side::from_face(d.face)));
+    let mut counts: HashMap<([i32; 3], Side), u8> = HashMap::new();
+    for face in inner_faces(assembly, scale, door_side) {
+        let n = counts.entry((face.cell, face.side)).or_insert(0);
+        let layer = n.saturating_mul(2);
+        *n = n.saturating_add(1);
+        let portal = if face.door { door.and_then(|d| states.portal_for(d.face)) } else { None };
+        let mut push = |state: u16, is_portal: bool, outward: f32, layer: u8| {
+            let (translation, sc) = face_transform(&face, size, is_portal, outward);
             out.push(InteriorItem {
-                key: InteriorKey::Surface { cell, side, layer: 0 },
+                key: InteriorKey::Surface {
+                    cell: face.cell,
+                    side: face.side,
+                    layer,
+                },
                 state,
                 translation,
                 scale: sc,
             });
-            if sealed
-                && is_door
-                && let Some(portal) = door.and_then(|d| states.portal_for(d.face))
-            {
-                let (translation, sc) = surface_transform(side, SlabModel::Portal, cell, scale, size, 0.0);
-                out.push(InteriorItem {
-                    key: InteriorKey::Surface { cell, side, layer: 1 },
-                    state: portal,
-                    translation,
-                    scale: sc,
-                });
+        };
+        if sealed {
+            push(states.black, false, if face.door { SEALED_BACKING_OUTWARD } else { 0.0 }, layer);
+            if let Some(p) = portal {
+                push(p, true, 0.0, layer.saturating_add(1));
             }
+        } else if let Some(p) = portal {
+            push(p, true, 0.0, layer);
+        } else {
+            push(states.glass, false, 0.0, layer);
         }
     }
     out
@@ -167,13 +153,20 @@ impl InteriorScene {
     /// The displays of the scene in Java's order: floor, then `surfaces`, then outside blocks.
     /// Floor samples whose block is not drawn (air, barrier, ...) produce no display.
     #[must_use]
-    pub fn items(&self, scale: i32, size: [i32; 3], surfaces: &[InteriorItem], facts: &StateFacts) -> Vec<InteriorItem> {
+    pub fn items(
+        &self,
+        assembly: &JarAssembly,
+        scale: i32,
+        size: [i32; 3],
+        surfaces: &[InteriorItem],
+        facts: &StateFacts,
+    ) -> Vec<InteriorItem> {
         let mut out = Vec::with_capacity(self.floor.len() + surfaces.len() + self.blocks.len());
         for f in &self.floor {
             if !facts.is_renderable_interior(f.state) {
                 continue;
             }
-            let (translation, sc) = floor_transform(f.cell, scale, size);
+            let (translation, sc) = floor_transform(assembly, f.cell, scale, size);
             out.push(InteriorItem {
                 key: InteriorKey::Floor(f.cell),
                 state: f.state,
@@ -282,13 +275,11 @@ mod tests {
             })
             .collect();
         assert_eq!(sides, Side::ORDER.to_vec());
-        // west/east: panes running north-south (north=true, south=true) = pane_z;
-        // north/south walls: pane_x; the door face (south) is the portal (axis x for N/S);
-        // floor and ceiling are glass blocks.
+        // every wall is glass; the door face (south) is the portal (axis x for N/S).
         let by = |side: Side| s.iter().find(|i| matches!(i.key, InteriorKey::Surface { side: sd, .. } if sd == side)).map(|i| i.state);
-        assert_eq!(by(Side::West), Some(12));
-        assert_eq!(by(Side::East), Some(12));
-        assert_eq!(by(Side::North), Some(11));
+        assert_eq!(by(Side::West), Some(10));
+        assert_eq!(by(Side::East), Some(10));
+        assert_eq!(by(Side::North), Some(10));
         assert_eq!(by(Side::South), Some(20));
         assert_eq!(by(Side::Down), Some(10));
         assert_eq!(by(Side::Up), Some(10));
@@ -297,9 +288,11 @@ mod tests {
     #[test]
     fn shared_faces_of_a_two_cell_assembly_are_skipped() {
         let a = JarAssembly::rectangle(2, 1).unwrap();
-        let s = build_surfaces(&a, 2, [4, 2, 2], None, &states(), false);
-        // 2 cells x 6 sides - 2 shared faces
-        assert_eq!(s.len(), 10);
+        let s = build_surfaces(&a, 4, [8, 4, 4], None, &states(), false);
+        // one room: 2 ends + 4 long faces (the faces of the two cells are merged)
+        assert_eq!(s.len(), 6);
+        let keys: HashSet<InteriorKey> = s.iter().map(|i| i.key).collect();
+        assert_eq!(keys.len(), s.len());
     }
 
     #[test]
@@ -309,7 +302,7 @@ mod tests {
             face: Face::East,
             cell: [0, 0, 0],
         };
-        let s = build_surfaces(&a, 2, [2, 2, 2], Some(door), &states(), false);
+        let s = build_surfaces(&a, 4, [4, 4, 4], Some(door), &states(), false);
         let east = s.iter().find(|i| matches!(i.key, InteriorKey::Surface { side: Side::East, .. })).unwrap();
         assert_eq!(east.state, 21);
     }
@@ -333,10 +326,10 @@ mod tests {
             .find(|i| matches!(i.key, InteriorKey::Surface { side: Side::South, layer: 1, .. }))
             .unwrap();
         assert_eq!(slab.state, 20);
-        // The portal's inner face lies on the shell's inner face (z = S - 1 = 3, local 3 - 2);
-        // the backing cube starts 0.55 behind that plane.
-        assert!((slab.translation[2] + 0.99 * 6.0 / 16.0 - 1.0).abs() < 1e-5, "{slab:?}");
-        assert!((backing.translation[2] - 1.55).abs() < 1e-5, "{backing:?}");
+        // The portal's front lies on the shell's inner face (z = S - 1 = 3, local 3 - 2); the
+        // black backing starts just behind the plane.
+        assert!((slab.translation[2] + 6.0 / 16.0 * 0.04 - 1.0).abs() < 1e-5, "{slab:?}");
+        assert!((backing.translation[2] - 1.012).abs() < 1e-5, "{backing:?}");
         // No door -> no slab.
         let nodoor = build_surfaces(&a, 4, [4, 4, 4], None, &states(), true);
         assert_eq!(nodoor.len(), 6);
@@ -370,7 +363,8 @@ mod tests {
             ],
         };
         let surfaces = vec![item(InteriorKey::Surface { cell: [0, 0, 0], side: Side::Up, layer: 0 }, 10, 0.0)];
-        let items = scene.items(2, [4, 2, 2], &surfaces, &facts);
+        let a = JarAssembly::rectangle(2, 1).unwrap();
+        let items = scene.items(&a, 2, [4, 2, 2], &surfaces, &facts);
         let keys: Vec<InteriorKey> = items.iter().map(|i| i.key).collect();
         assert_eq!(
             keys,

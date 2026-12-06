@@ -23,15 +23,12 @@ use crate::snapshot::{AIR_STATE, StateFacts};
 pub const MIN_RENDER_SCALE: f64 = 0.0625;
 /// Largest render scale of a scaled entity.
 pub const MAX_RENDER_SCALE: f64 = 16.0;
-/// Thickness of a wall / ceiling slab (`PS:1090`, `T = 0.99`).
-pub const SURFACE_THICKNESS: f32 = 0.99;
 /// The floor display sits this far below "one block above the cell floor plane" (`PS:43`): its
 /// top lies inside the floor glass slab, just under the walking surface.
 pub const FLOOR_BLOCK_DROP: f32 = 0.02;
-/// Y scale of the floor glass slab (`PS:44`).
-pub const FLOOR_GLASS_HEIGHT: f32 = 0.1;
-/// Outward push of the black door-face backing of a sealed scene (`PS:42`).
-pub const SEALED_BACKING_OUTWARD: f32 = 0.55;
+/// Outward push of the black door-face backing of a sealed scene: just behind the portal drawn
+/// on the same face (Java pushed a 0.99 thick cube by 0.55, `PS:42`).
+pub const SEALED_BACKING_OUTWARD: f32 = 0.012;
 /// Entries of the occlusion LRU (`OCCLUSION_CACHE_ENTRIES`).
 pub const OCCLUSION_CACHE_ENTRIES: usize = 64;
 /// Block reads of one unit of work of the job (same unit as the interior scanner).
@@ -168,22 +165,27 @@ pub fn interior_block_transform(d: [i32; 3], s: i32, size: [i32; 3]) -> ([f32; 3
     ([t(0), t(1) + FLOOR_LAYER as f32, t(2)], [sc, sc, sc])
 }
 
-/// `(translation, scale)` of the floor display under assembly cell `cell` (spec04 §11.4):
-/// `translation = (cellX*S - halfX, (cellY - 1)*S + 1 - 0.02 - halfY, cellZ*S - halfZ)`,
-/// `scale = (S, S, S)`.
+/// `(translation, scale)` of the floor display under assembly cell `cell` (spec04 §11.4): the
+/// support block, drawn `S` high with its top 0.02 under the walking surface.
+///
+/// Horizontally it covers only the **room**: on every side where the cell has a wall (no
+/// neighbouring cell) it stops at the inner face of the shell (`1` / `S - 1`) instead of
+/// reaching through the wall to the cell boundary (Java drew the full `S x S`, which stuck out
+/// of the room on all four sides).
 #[must_use]
-pub fn floor_transform(cell: [i32; 3], s: i32, size: [i32; 3]) -> ([f32; 3], [f32; 3]) {
+pub fn floor_transform(assembly: &JarAssembly, cell: [i32; 3], s: i32, size: [i32; 3]) -> ([f32; 3], [f32; 3]) {
     let h = half_size(size);
     let sc = s as f32;
     let y_cells = cell[1].saturating_sub(1).saturating_mul(s).saturating_add(1);
-    (
-        [
-            cell[0].saturating_mul(s) as f32 - h[0],
-            y_cells as f32 - FLOOR_BLOCK_DROP - h[1],
-            cell[2].saturating_mul(s) as f32 - h[2],
-        ],
-        [sc, sc, sc],
-    )
+    let wall = |dx: i32, dz: i32| !assembly.contains(cell[0].saturating_add(dx), cell[1], cell[2].saturating_add(dz));
+    let span = |c: i32, neg: bool, pos: bool| -> (f32, f32) {
+        let lo = c.saturating_mul(s).saturating_add(i32::from(neg));
+        let hi = c.saturating_mul(s).saturating_add(s).saturating_sub(i32::from(pos));
+        (lo as f32, hi.saturating_sub(lo).max(0) as f32)
+    };
+    let (x0, xs) = span(cell[0], wall(-1, 0), wall(1, 0));
+    let (z0, zs) = span(cell[2], wall(0, -1), wall(0, 1));
+    ([x0 - h[0], y_cells as f32 - FLOOR_BLOCK_DROP - h[1], z0 - h[2]], [xs, sc, zs])
 }
 
 /// One wall of a cell, in the order surfaces are created (`WEST, EAST, DOWN, UP, NORTH, SOUTH`).
@@ -247,73 +249,202 @@ impl Side {
     }
 }
 
-/// What a wall slab is drawn with: the part of the unit block its model fills along the wall's
-/// normal decides where the display must sit for its **inner face** to lie on the inner face of
-/// the barrier shell.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum SlabModel {
-    /// A full cube (glass, black concrete): `0 ..= 1`.
-    Full,
-    /// A straight glass pane: `7/16 ..= 9/16`.
-    Pane,
-    /// A nether portal: `6/16 ..= 10/16`.
-    Portal,
-}
+/// Thickness of a wall face (a glass cube flattened onto the inner face of the shell).
+pub const FACE_THICKNESS: f32 = 0.004;
+/// Scale of the nether portal across its plane's normal: the model is 4/16 thick, so the drawn
+/// portal is 0.01 thick.
+pub const PORTAL_SQUASH: f32 = 0.04;
 
-impl SlabModel {
-    /// `(low, high)` of the model along the wall's normal, in block units.
+impl Side {
+    /// `(axis, towards +)` of the wall's outward normal.
     #[must_use]
-    pub const fn extent(self) -> (f32, f32) {
+    pub const fn axis(self) -> (usize, bool) {
         match self {
-            Self::Full => (0.0, 1.0),
-            Self::Pane => (7.0 / 16.0, 9.0 / 16.0),
-            Self::Portal => (6.0 / 16.0, 10.0 / 16.0),
+            Self::West => (0, false),
+            Self::East => (0, true),
+            Self::Down => (1, false),
+            Self::Up => (1, true),
+            Self::North => (2, false),
+            Self::South => (2, true),
         }
     }
 }
 
-/// `(translation, scale)` of the slab on `side` of assembly cell `cell` (spec04 §11.5 table),
-/// with `T = 0.99`, `ext = 1 - T`, `h = ext / 2`, `E = S + ext` and the outward push `o` (only the
-/// door face of a sealed scene has one).
+/// One rectangle of the shell's inner surface: the faces of barrier blocks that touch the air of
+/// the room, in blocks relative to the minimum corner of assembly cell `(0, 0, 0)`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct InnerFace {
+    /// The wall it belongs to (the direction from the room to the barrier).
+    pub side: Side,
+    /// Coordinate of the plane along the wall's normal.
+    pub plane: i32,
+    /// `[from, to)` along the lower of the two other axes.
+    pub a: [i32; 2],
+    /// `[from, to)` along the higher of the two other axes.
+    pub b: [i32; 2],
+    /// Part of the door face of the door cell.
+    pub door: bool,
+    /// Lowest assembly cell the rectangle touches (identity).
+    pub cell: [i32; 3],
+}
+
+/// The inner surface of the barrier shell of `assembly` at scale `s`, as non-overlapping
+/// rectangles (merged as far as they form rectangles; the door face of the door cell is kept
+/// apart), sorted by wall, plane and position.
 ///
-/// The shell is one barrier block thick: its inner faces are the planes `1` and `S - 1` of the
-/// cell. Every slab is placed so that the face of its model that looks into the room lies exactly
-/// on that plane (for a full cube this is the Java table; Java placed panes and portals the same
-/// way as cubes, which left them in the middle of the barrier block, 0.43 behind its face). The
-/// floor slab ends at the walking surface instead of standing 0.08 above it.
+/// The shell is one block thick on every face of a cell that has no neighbouring cell. Each cell
+/// is cut into 3 x 3 x 3 boxes at `1` and `S - 1`; a box is barrier when it lies in such a face
+/// layer, otherwise air, and every boundary between an air box and a barrier box is one
+/// rectangle. Walls therefore end exactly where the next wall begins: nothing overlaps in a
+/// corner, and the short faces at the joints of an L-shaped jar are covered too.
 #[must_use]
-pub fn surface_transform(
-    side: Side,
-    model: SlabModel,
-    cell: [i32; 3],
-    s: i32,
-    size: [i32; 3],
-    outward: f32,
-) -> ([f32; 3], [f32; 3]) {
-    let half = half_size(size);
-    let (x, y, z) = (
-        cell[0].saturating_mul(s) as f32 - half[0],
-        cell[1].saturating_mul(s) as f32 - half[1],
-        cell[2].saturating_mul(s) as f32 - half[2],
-    );
-    let sc = s as f32;
-    let t = SURFACE_THICKNESS;
-    let ext = 1.0_f32 - t;
-    let h = ext / 2.0;
-    let e = sc + ext;
-    let o = outward;
-    let (lo, hi) = model.extent();
-    // Low walls: the model's high face on plane 1. High walls: its low face on plane S - 1.
-    let low = 1.0 - t * hi - o;
-    let high = sc - 1.0 - t * lo + o;
-    match side {
-        Side::West => ([x + low, y - h, z - h], [t, e, e]),
-        Side::East => ([x + high, y - h, z - h], [t, e, e]),
-        Side::North => ([x - h, y - h, z + low], [e, e, t]),
-        Side::South => ([x - h, y - h, z + high], [e, e, t]),
-        Side::Up => ([x - h, y + high, z - h], [e, t, e]),
-        Side::Down => ([x, y - o + 1.0 - FLOOR_GLASS_HEIGHT, z], [sc, FLOOR_GLASS_HEIGHT, sc]),
+pub fn inner_faces(assembly: &JarAssembly, s: i32, door: Option<([i32; 3], Side)>) -> Vec<InnerFace> {
+    if s < 3 {
+        return Vec::new();
     }
+    let has = |c: [i32; 3]| assembly.contains(c[0], c[1], c[2]);
+    let step = |c: [i32; 3], axis: usize, d: i32| -> [i32; 3] {
+        let mut n = c;
+        if let Some(v) = n.get_mut(axis) {
+            *v = v.saturating_add(d);
+        }
+        n
+    };
+    // Box `k` (0, 1, 2) of cell coordinate `c` spans `bound(c, k) .. bound(c, k + 1)`.
+    let bound = |c: i32, k: i32| -> i32 {
+        let base = c.saturating_mul(s);
+        match k {
+            0 => base,
+            1 => base.saturating_add(1),
+            2 => base.saturating_add(s - 1),
+            _ => base.saturating_add(s),
+        }
+    };
+    let is_barrier = |c: [i32; 3], k: [i32; 3]| -> bool {
+        (0..3).any(|ax| {
+            let kk = k.get(ax).copied().unwrap_or(1);
+            (kk == 0 && !has(step(c, ax, -1))) || (kk == 2 && !has(step(c, ax, 1)))
+        })
+    };
+    let mut out: Vec<InnerFace> = Vec::new();
+    for cell in assembly.cells() {
+        let c = [cell.x, cell.y, cell.z];
+        for kx in 0..3 {
+            for ky in 0..3 {
+                for kz in 0..3 {
+                    let k = [kx, ky, kz];
+                    if is_barrier(c, k) {
+                        continue;
+                    }
+                    for side in Side::ORDER {
+                        let (ax, pos) = side.axis();
+                        let kk = k.get(ax).copied().unwrap_or(1);
+                        let d = if pos { 1 } else { -1 };
+                        // The neighbouring box: in this cell or in the next one.
+                        let (nc, nk) = if (0..3).contains(&(kk + d)) {
+                            (c, step(k, ax, d))
+                        } else {
+                            let mut nk = k;
+                            if let Some(v) = nk.get_mut(ax) {
+                                *v = if pos { 0 } else { 2 };
+                            }
+                            (step(c, ax, d), nk)
+                        };
+                        if has(nc) && !is_barrier(nc, nk) {
+                            continue;
+                        }
+                        let (ta, tb) = match ax {
+                            0 => (1, 2),
+                            1 => (0, 2),
+                            _ => (0, 1),
+                        };
+                        let at = |axis: usize, hi: bool| -> i32 {
+                            let cc = c.get(axis).copied().unwrap_or(0);
+                            let kk = k.get(axis).copied().unwrap_or(1);
+                            bound(cc, kk + i32::from(hi))
+                        };
+                        out.push(InnerFace {
+                            side,
+                            plane: at(ax, pos),
+                            a: [at(ta, false), at(ta, true)],
+                            b: [at(tb, false), at(tb, true)],
+                            door: door.is_some_and(|(dc, ds)| dc == c && ds == side),
+                            cell: c,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Merge rectangles of one plane that share a full edge, until nothing merges any more.
+    loop {
+        let mut merged = false;
+        let mut i = 0;
+        while i < out.len() {
+            let mut j = i + 1;
+            while j < out.len() {
+                let (Some(p), Some(q)) = (out.get(i).copied(), out.get(j).copied()) else {
+                    break;
+                };
+                let same = p.side == q.side && p.plane == q.plane && p.door == q.door && (!p.door || p.cell == q.cell);
+                let along_a = p.b == q.b && (p.a[1] == q.a[0] || q.a[1] == p.a[0]);
+                let along_b = p.a == q.a && (p.b[1] == q.b[0] || q.b[1] == p.b[0]);
+                if same && (along_a || along_b) {
+                    if let Some(t) = out.get_mut(i) {
+                        t.a = [p.a[0].min(q.a[0]), p.a[1].max(q.a[1])];
+                        t.b = [p.b[0].min(q.b[0]), p.b[1].max(q.b[1])];
+                        t.cell = p.cell.min(q.cell);
+                    }
+                    out.swap_remove(j);
+                    merged = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        if !merged {
+            break;
+        }
+    }
+    out.sort_by_key(|f| (f.side, f.plane, f.a, f.b));
+    out
+}
+
+/// `(translation, scale)` of the display of `face` (relative to the interior centre): a cube
+/// flattened to [`FACE_THICKNESS`] whose face towards the room lies **on** the inner face of the
+/// shell, pushed `outward` into the barrier. With `portal` the display is a nether portal
+/// instead (its model fills `6/16 ..= 10/16` across its plane; squashed by [`PORTAL_SQUASH`]
+/// and placed so that its front lies on the same plane).
+#[must_use]
+pub fn face_transform(face: &InnerFace, size: [i32; 3], portal: bool, outward: f32) -> ([f32; 3], [f32; 3]) {
+    let half = half_size(size);
+    let (ax, pos) = face.side.axis();
+    let (ta, tb) = match ax {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    let p = face.plane as f32;
+    let (thick, start) = if portal {
+        // Model `lo ..= hi` scaled by the squash: front face on the plane.
+        let (lo, hi) = (6.0 / 16.0 * PORTAL_SQUASH, 10.0 / 16.0 * PORTAL_SQUASH);
+        (PORTAL_SQUASH, if pos { p - lo + outward } else { p - hi - outward })
+    } else {
+        (FACE_THICKNESS, if pos { p + outward } else { p - FACE_THICKNESS - outward })
+    };
+    let mut t = [0.0_f32; 3];
+    let mut sc = [1.0_f32; 3];
+    let mut set = |axis: usize, from: f32, len: f32| {
+        if let (Some(tv), Some(sv), Some(h)) = (t.get_mut(axis), sc.get_mut(axis), half.get(axis)) {
+            *tv = from - h;
+            *sv = len;
+        }
+    };
+    set(ax, start, thick);
+    set(ta, face.a[0] as f32, face.a[1].saturating_sub(face.a[0]) as f32);
+    set(tb, face.b[0] as f32, face.b[1].saturating_sub(face.b[0]) as f32);
+    (t, sc)
 }
 
 /// §11.6: where the marker of an occupant standing at interior position `p` stands in the
@@ -1117,68 +1248,102 @@ mod tests {
     }
 
     #[test]
-    fn floor_sits_just_below_the_walking_surface() {
-        let (t, sc) = floor_transform([1, 0, 0], 4, [8, 4, 4]);
-        assert_eq!(sc, [4.0; 3]);
-        // x = 1*4 - 4 = 0; y = (0-1)*4 + 1 - 0.02 - 2 = -5.02; z = 0 - 2
-        assert!((t[0] - 0.0).abs() < 1e-6 && (t[1] + 5.02).abs() < 1e-5 && (t[2] + 2.0).abs() < 1e-6, "{t:?}");
-        // top of the box = cy + (cellY-1)*S + 0.98 + S: y min = centre + t = cy + 2 - 5.02 = cy - 3.02
-        let c = interior_center([0, 0, 0], [8, 4, 4]);
-        assert!((c[1] + f64::from(t[1]) + 3.02).abs() < 1e-5);
+    fn floor_sits_just_below_the_walking_surface_and_inside_the_room() {
+        // Two cells along x, S = 4: the floor under cell (1,0,0) has walls east, north and south.
+        let a = JarAssembly::rectangle(2, 1).unwrap();
+        let (t, sc) = floor_transform(&a, [1, 0, 0], 4, [8, 4, 4]);
+        // x: 4 .. 7 (open towards cell 0, wall at 7); z: 1 .. 3; y = (0-1)*4 + 1 - 0.02 - 2.
+        assert!((t[0] - 0.0).abs() < 1e-6 && (t[1] + 5.02).abs() < 1e-5 && (t[2] + 1.0).abs() < 1e-6, "{t:?}");
+        assert_eq!(sc, [3.0, 4.0, 2.0]);
+        // A single cell: the room is (S - 2) x (S - 2).
+        let (t, sc) = floor_transform(&JarAssembly::single(), [0, 0, 0], 8, [8, 8, 8]);
+        assert_eq!((t[0], t[2]), (-3.0, -3.0));
+        assert_eq!(sc, [6.0, 8.0, 6.0]);
     }
 
     #[test]
-    fn surface_transforms_match_the_spec_table() {
-        let size = [4, 4, 4];
-        let ext = 1.0_f32 - 0.99;
-        let h = ext / 2.0;
-        let e = 4.0 + ext;
-        let full = SlabModel::Full;
-        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
-        let (t, s) = surface_transform(Side::West, full, [0, 0, 0], 4, size, 0.0);
-        assert!(close(t, [-2.0 + ext, -2.0 - h, -2.0 - h]) && close(s, [0.99, e, e]), "{t:?} {s:?}");
-        let (t, s) = surface_transform(Side::East, full, [0, 0, 0], 4, size, 0.0);
-        assert!(close(t, [-2.0 + 3.0, -2.0 - h, -2.0 - h]) && close(s, [0.99, e, e]));
-        let (t, s) = surface_transform(Side::North, full, [0, 0, 0], 4, size, 0.55);
-        assert!(close(t, [-2.0 - h, -2.0 - h, -2.0 + ext - 0.55]) && close(s, [e, e, 0.99]));
-        let (t, s) = surface_transform(Side::South, full, [0, 0, 0], 4, size, 0.55);
-        assert!(close(t, [-2.0 - h, -2.0 - h, -2.0 + 3.0 + 0.55]) && close(s, [e, e, 0.99]));
-        let (t, s) = surface_transform(Side::Up, full, [0, 0, 0], 4, size, 0.0);
-        assert!(close(t, [-2.0 - h, -2.0 + 3.0, -2.0 - h]) && close(s, [e, 0.99, e]));
-        // The floor slab ends at the walking surface (one block above the cell floor plane).
-        let (t, s) = surface_transform(Side::Down, full, [0, 0, 0], 4, size, 0.0);
-        assert!(close(t, [-2.0, -2.0 + 1.0 - 0.1, -2.0]) && close(s, [4.0, 0.1, 4.0]));
-        // A cell with an offset moves by cell * S.
-        let (t, _) = surface_transform(Side::Down, full, [1, 2, 3], 4, size, 0.0);
-        assert!(close(t, [-2.0 + 4.0, -2.0 + 8.0 + 1.0 - 0.1, -2.0 + 12.0]));
+    fn a_single_cell_has_six_inner_faces_that_meet_only_at_their_edges() {
+        let f = inner_faces(&JarAssembly::single(), 8, Some(([0, 0, 0], Side::South)));
+        assert_eq!(f.len(), 6);
+        for face in &f {
+            // Every face spans exactly the room: 1 .. 7 in both directions.
+            assert_eq!((face.a, face.b), ([1, 7], [1, 7]), "{face:?}");
+            let (_, pos) = face.side.axis();
+            assert_eq!(face.plane, if pos { 7 } else { 1 });
+            assert_eq!(face.door, face.side == Side::South);
+        }
+        // The display: 6 x 6, flattened, its room-side face on the plane.
+        let west = f.iter().find(|x| x.side == Side::West).unwrap();
+        let (t, sc) = face_transform(west, [8, 8, 8], false, 0.0);
+        assert!((t[0] + 4.0 + FACE_THICKNESS - 1.0).abs() < 1e-6 && t[1] == -3.0 && t[2] == -3.0, "{t:?}");
+        assert_eq!(sc, [FACE_THICKNESS, 6.0, 6.0]);
+        let up = f.iter().find(|x| x.side == Side::Up).unwrap();
+        let (t, sc) = face_transform(up, [8, 8, 8], false, 0.0);
+        assert!((t[1] + 4.0 - 7.0).abs() < 1e-6, "{t:?}");
+        assert_eq!(sc, [6.0, FACE_THICKNESS, 6.0]);
+        // The portal's front lies on the same plane as a wall face would.
+        let south = f.iter().find(|x| x.side == Side::South).unwrap();
+        let (t, sc) = face_transform(south, [8, 8, 8], true, 0.0);
+        assert!((t[2] + 4.0 + 6.0 / 16.0 * PORTAL_SQUASH - 7.0).abs() < 1e-6, "{t:?}");
+        assert_eq!(sc, [6.0, 6.0, PORTAL_SQUASH]);
     }
 
     #[test]
-    fn every_slab_shows_its_inner_face_on_the_inner_face_of_the_shell() {
-        // Cell-local planes of the shell's inner faces: 1 and S - 1.
-        for s in [8, 32] {
-            let size = [s, s, s];
-            let half = s as f32 / 2.0;
-            for model in [SlabModel::Full, SlabModel::Pane, SlabModel::Portal] {
-                let (lo, hi) = model.extent();
-                for (side, axis, low_wall) in [
-                    (Side::West, 0, true),
-                    (Side::East, 0, false),
-                    (Side::North, 2, true),
-                    (Side::South, 2, false),
-                    (Side::Up, 1, false),
-                ] {
-                    let (t, sc) = surface_transform(side, model, [0, 0, 0], s, size, 0.0);
-                    // Local coordinate of the model face that looks into the room.
-                    let inner = t[axis] + half + sc[axis] * if low_wall { hi } else { lo };
-                    let want = if low_wall { 1.0 } else { s as f32 - 1.0 };
-                    assert!((inner - want).abs() < 1e-4, "s={s} {model:?} {side:?}: {inner} != {want}");
+    fn walls_of_joined_cells_merge_and_the_total_area_is_the_room_surface() {
+        // 2 x 1 along x, S = 8: room 14 x 6 x 6 -> 2 ends + 4 long faces.
+        let a = JarAssembly::rectangle(2, 1).unwrap();
+        let f = inner_faces(&a, 8, None);
+        assert_eq!(f.len(), 6, "{f:?}");
+        let area: i32 = f.iter().map(|x| (x.a[1] - x.a[0]) * (x.b[1] - x.b[0])).sum();
+        assert_eq!(area, 2 * 36 + 4 * 14 * 6);
+        // The door face of the door cell stays its own rectangle.
+        let f = inner_faces(&a, 8, Some(([0, 0, 0], Side::South)));
+        assert_eq!(f.len(), 7);
+        let door = f.iter().find(|x| x.door).unwrap();
+        assert_eq!((door.side, door.plane, door.a, door.b), (Side::South, 7, [1, 8], [1, 7]));
+    }
+
+    #[test]
+    fn an_l_shaped_jar_covers_the_joint_faces_without_overlap() {
+        // Cells (0,0,0), (1,0,0), (0,0,1): inner surface area checked against a brute-force count.
+        let parts = vec![
+            crate::assembly::JarPart::new(0, 0, 0, 2, 1, 1).unwrap(),
+            crate::assembly::JarPart::new(0, 0, 1, 1, 1, 1).unwrap(),
+        ];
+        let a = JarAssembly::new(parts).unwrap();
+        let s = 5;
+        let f = inner_faces(&a, s, None);
+        let barrier = |x: i32, y: i32, z: i32| -> Option<bool> {
+            let c = [x.div_euclid(s), y.div_euclid(s), z.div_euclid(s)];
+            if !a.contains(c[0], c[1], c[2]) {
+                return None;
+            }
+            let l = [x.rem_euclid(s), y.rem_euclid(s), z.rem_euclid(s)];
+            Some((0..3).any(|i| {
+                let mut lo = c;
+                lo[i] -= 1;
+                let mut hi = c;
+                hi[i] += 1;
+                (l[i] == 0 && !a.contains(lo[0], lo[1], lo[2])) || (l[i] == s - 1 && !a.contains(hi[0], hi[1], hi[2]))
+            }))
+        };
+        let mut want = 0;
+        for x in 0..2 * s {
+            for y in 0..s {
+                for z in 0..2 * s {
+                    if barrier(x, y, z) != Some(false) {
+                        continue;
+                    }
+                    for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
+                        if barrier(x + d[0], y + d[1], z + d[2]) != Some(false) {
+                            want += 1;
+                        }
+                    }
                 }
             }
-            // Floor: the top of the slab is the walking surface.
-            let (t, sc) = surface_transform(Side::Down, SlabModel::Full, [0, 0, 0], s, size, 0.0);
-            assert!((t[1] + half + sc[1] - 1.0).abs() < 1e-4);
         }
+        let area: i32 = f.iter().map(|x| (x.a[1] - x.a[0]) * (x.b[1] - x.b[0])).sum();
+        assert_eq!(area, want);
     }
 
     #[test]
