@@ -63,6 +63,8 @@ pub fn register_events(context: &Context) -> Result<(), String> {
 #[must_use]
 pub(crate) fn boundary_jar_at(pos: [i32; 3]) -> Option<wiaj_core::ids::JarId> {
     let layout = interior::active_layout();
+    let min_y = interior::generator::interior_min_y();
+    let max_y = interior::generator::interior_max_y().saturating_sub(1);
     let near = wiaj_core::layout::cells_near(pos[0], pos[2], layout.pitch());
     state::with_repo(|repo| {
         for cell in near.into_iter().flatten() {
@@ -71,7 +73,7 @@ pub(crate) fn boundary_jar_at(pos: [i32; 3]) -> Option<wiaj_core::ids::JarId> {
             };
             let geo =
                 CellGeo::from_record_with_layout(rec, layout.stride, layout.gap, layout.base_y);
-            if geo.is_boundary_block(pos[0], pos[1], pos[2]) {
+            if geo.is_boundary_block_in_world(pos[0], pos[1], pos[2], min_y, max_y) {
                 return Some(rec.id());
             }
         }

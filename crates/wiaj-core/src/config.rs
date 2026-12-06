@@ -48,7 +48,8 @@ enabled = true
 interior-render-distance = 0
 
 # Interior edge length in blocks (8..256). Existing jars retain the scale they were created with.
-# The default 8 gives a 6 x 6 x 6 room behind each glass block; the Paper plugin used 32.
+# The default 8 gives an 8 x 8 x 8 room behind each glass block (the barrier shell lies just
+# outside the room, it takes none of it); the Paper plugin used 32.
 # Note: previewed players/entities are resized with Minecraft's scale attribute, which the
 # game clamps to 1/16..16 on every client. With scale above 16, blocks still scale fully
 # but previewed entities cap at 16x (and miniatures at 1/16th).

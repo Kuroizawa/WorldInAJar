@@ -30,6 +30,23 @@
 //!   `set_movement_locked` while their 3x3 chunks are written with priority (a larger time slice),
 //!   then released. See [`Guard`].
 //!
+//! # Plan 15 Stage B: migrating padding-era jars (inventory §2.3)
+//!
+//! * The map file is `cells/<cell>.wjm2` (magic `WJM2`, range = the shell chunk range). A bit means
+//!   "this column holds the margin shell, no padding barrier and its content". The old
+//!   `cells/<cell>.wjm` (`WJM1`) is only read, to classify columns, and deleted once the new map
+//!   is complete.
+//! * `cells/margin_from` splits the cells: those below it are padding-born and their unmarked
+//!   columns get a job chosen by [`classify_column`]: **Migrate** (shell, then clear the padding
+//!   barriers, never touch content: the live world is authoritative), **Full** (shell, clear,
+//!   content from the stripped snapshot) or **Mark** (nothing to write). Margin-born cells use the
+//!   plain job.
+//! * Every write is idempotent (shell = set barrier, clear = barrier → air at padding positions
+//!   only, content = only into air) and the bit is persisted only after the job finished, so a
+//!   crash re-runs the job. Clears are written without neighbour updates.
+//! * The scanner and the deferred queue wait for the bit, so an unmigrated column is never read
+//!   back into a snapshot (it would bring the barriers back).
+//!
 //! # Locking
 //!
 //! The `materialize` lock is only ever taken on its own and never across a host call. The writes
@@ -48,7 +65,10 @@ use wiaj_core::deferred::Action;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::interior_geo::CellGeo;
 use wiaj_core::layout;
-use wiaj_core::materialize::{self as mat, ChunkJob, MaterialMap, Write};
+use wiaj_core::legacy_shell;
+use wiaj_core::materialize::{
+    self as mat, ChunkJob, ColumnJobKind, ColumnProbe, MaterialMap, Write, classify_column,
+};
 use wiaj_core::snapshot::AIR_STATE;
 
 use crate::interior::{content, generator, world as interior_world};
@@ -57,6 +77,11 @@ use crate::{deferred, state, storage};
 
 /// File holding the first cell index that is tracked from creation.
 pub const TRACKED_FROM_FILE: &str = "cells/tracked_from";
+/// File holding the first cell index created with the margin shell (plan 15, Stage B). Cells
+/// below it are "padding-born": their live chunks may still hold the old padding barrier layers
+/// inside the room (local `0` / `S-1`), which the migrate jobs clear. Written atomically at the
+/// first start of the margin version, before anything can allocate a cell.
+pub const MARGIN_FROM_FILE: &str = "cells/margin_from";
 /// Discovery cadence (ticks); aligned with the session sync so the player list is shared.
 const DISCOVERY_INTERVAL_TICKS: u64 = 5;
 /// Chunk probes (`get_chunk`) per discovery pass.
@@ -107,6 +132,11 @@ pub fn is_writing() -> bool {
 }
 
 fn map_file(cell: i32) -> String {
+    format!("{}/{cell}.wjm2", storage::CELLS_DIR)
+}
+
+/// The padding-era map (`WJM1`): read once to classify columns, never written again.
+fn legacy_map_file(cell: i32) -> String {
     format!("{}/{cell}.wjm", storage::CELLS_DIR)
 }
 
@@ -122,6 +152,11 @@ pub struct MapEntry {
     todo: Vec<(i32, i32)>,
     /// Tick when the map first changed since the last write.
     dirty_since: Option<u64>,
+    /// The padding-era `WJM1` map of a padding-born cell (read-only): a set bit says the column
+    /// was materialized with the padding shell. `None` when there is no (usable) old map.
+    legacy: Option<MaterialMap>,
+    /// The old `.wjm` file still exists and is deleted once this map is complete and saved.
+    legacy_file: bool,
 }
 
 /// A chunk column being written (kept across ticks while the time slice is used up).
@@ -136,6 +171,8 @@ pub struct ActiveJob {
     legacy: bool,
     writes: u64,
     content_writes: u64,
+    /// Padding barriers set to air by this job.
+    cleared: u64,
     ns: u64,
     min_y: i32,
     max_y: i32,
@@ -202,6 +239,12 @@ pub struct Stats {
     pub max_chunk_ns: u64,
     /// Players frozen so far.
     pub locks: u64,
+    /// Padding-born columns migrated in place (shell, clear; the live world kept).
+    pub migrated: u64,
+    /// Padding-born columns that needed no write (already margin form), only marked.
+    pub marked_only: u64,
+    /// Padding barriers cleared to air.
+    pub cleared: u64,
 }
 
 /// All mutable materialization state (one lock, never held across a host call).
@@ -209,6 +252,9 @@ pub struct Stats {
 pub struct MaterializeState {
     /// Cells with an index `>= tracked_from` are tracked from creation; older ones are legacy.
     tracked_from: i32,
+    /// Cells with an index `>= margin_from` were created with the margin shell and never hold
+    /// padding barriers; older ones are padding-born (plan 15 Stage B).
+    margin_from: i32,
     maps: HashMap<i32, MapEntry>,
     /// `(cell, cx, cz)` marked by the generator callback, drained by the tick loop.
     marks: Vec<(i32, i32, i32)>,
@@ -225,8 +271,10 @@ pub struct MaterializeState {
 impl Default for MaterializeState {
     fn default() -> Self {
         Self {
-            // Until `init` ran every cell is legacy (nothing is trusted).
+            // Until `init` ran every cell is legacy (nothing is trusted) and padding-born (the
+            // migration is idempotent, so the safe side is to clean).
             tracked_from: i32::MAX,
+            margin_from: i32::MAX,
             maps: HashMap::new(),
             marks: Vec::new(),
             compose_pending: HashSet::new(),
@@ -244,35 +292,50 @@ impl Default for MaterializeState {
 // Start-up
 // ---------------------------------------------------------------------------------------------
 
-/// Loads (or creates) `cells/tracked_from`: the first cell index created after this fix.
+/// Reads the cell-index marker `file`, or creates it with `next_cell` when it does not exist (the
+/// first start of the version that introduced it). `None` when it is unreadable.
+fn load_or_create_marker(file: &str, next_cell: i32) -> Option<i32> {
+    match storage::read_text(file) {
+        Ok(Some(text)) => match text.trim().parse::<i32>() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                error!("{file} is not a number ('{}'); treating every cell as older", text.trim());
+                None
+            }
+        },
+        Ok(None) => {
+            if let Err(err) = storage::write_atomic(file, &next_cell.to_string()) {
+                warn!("could not write {file}: {err}; cells created this run are treated as older after a restart");
+            }
+            Some(next_cell)
+        }
+        Err(err) => {
+            error!("could not read {file}: {err}; treating every cell as older");
+            None
+        }
+    }
+}
+
+/// Loads (or creates) `cells/tracked_from` (the first cell index created after the materialization
+/// fix) and `cells/margin_from` (the first cell index created with the margin shell).
 ///
-/// A world without the file has only legacy cells (`next_cell` jars were allocated so far); a new
-/// world starts at `0`. Skipped while the repository is poisoned.
+/// A world without a file has only older cells (`next_cell` jars were allocated so far); a new
+/// world starts at `0`. Both files are written here, before anything can allocate a cell.
+/// Skipped while the repository is poisoned.
 pub fn init() {
     let (poisoned, next_cell) =
         state::with_repo(|r| (r.is_poisoned(), r.next_cell())).unwrap_or((true, 0));
     if poisoned {
-        warn!("jar repository unavailable: every cell is treated as unverified (legacy) this run");
+        warn!("jar repository unavailable: every cell is treated as unverified (legacy, padding-born) this run");
         return;
     }
-    let from = match storage::read_text(TRACKED_FROM_FILE) {
-        Ok(Some(text)) => match text.trim().parse::<i32>() {
-            Ok(v) => v,
-            Err(_) => {
-                error!("{TRACKED_FROM_FILE} is not a number ('{}'); treating every cell as legacy", text.trim());
-                return;
-            }
-        },
-        Ok(None) => {
-            if let Err(err) = storage::write_atomic(TRACKED_FROM_FILE, &next_cell.to_string()) {
-                warn!("could not write {TRACKED_FROM_FILE}: {err}; cells created this run are treated as legacy after a restart");
-            }
-            next_cell
-        }
-        Err(err) => {
-            error!("could not read {TRACKED_FROM_FILE}: {err}; treating every cell as legacy");
-            return;
-        }
+    let margin_from = load_or_create_marker(MARGIN_FROM_FILE, next_cell);
+    if let Some(v) = margin_from {
+        state::with_materialize(|m| m.margin_from = v);
+        info!("margin shell: cells >= {v} were created with it, {v} older cell(s) are migrated when a player comes near");
+    }
+    let Some(from) = load_or_create_marker(TRACKED_FROM_FILE, next_cell) else {
+        return;
     };
     state::with_materialize(|m| m.tracked_from = from);
     info!("cell materialization: cells >= {from} are tracked from creation, {from} older cell(s) are inspected once");
@@ -343,12 +406,22 @@ pub fn forget_cell(cell: i32) {
     if let Err(err) = storage::remove_file(&map_file(cell)) {
         warn!("Failed to delete materialization map of cell {cell}: {err}");
     }
+    if let Err(err) = storage::remove_file(&legacy_map_file(cell)) {
+        warn!("Failed to delete the padding-era materialization map of cell {cell}: {err}");
+    }
 }
 
 /// Whether the plugin has to treat `cell` as created before the fix.
 #[must_use]
 pub fn is_legacy(cell: i32) -> bool {
     state::with_materialize(|m| cell < m.tracked_from).unwrap_or(true)
+}
+
+/// Whether `cell` was created with the padding shell (an index below `cells/margin_from`): its
+/// live chunks may still hold padding barriers that the migration clears.
+#[must_use]
+pub fn is_padding_born(cell: i32) -> bool {
+    state::with_materialize(|m| cell < m.margin_from).unwrap_or(true)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -456,6 +529,9 @@ fn geo_for_cell(cell: i32) -> Option<(JarId, CellGeo)> {
 }
 
 /// Loads (file) or creates (empty) the map of `cell` if it is not in memory yet.
+///
+/// The map is the `WJM2` file over the shell chunk range. For a padding-born cell the old `WJM1`
+/// file is read too (never written): its bits tell which columns carry the padding shell.
 fn ensure_map(cell: i32, geo: &CellGeo) {
     if state::with_materialize(|m| m.maps.contains_key(&cell)).unwrap_or(true) {
         return;
@@ -481,6 +557,11 @@ fn ensure_map(cell: i32, geo: &CellGeo) {
         }
     };
     let map = loaded.unwrap_or_else(|| MaterialMap::for_geo(geo));
+    let (legacy, legacy_file) = if is_padding_born(cell) {
+        load_legacy_map(cell, geo)
+    } else {
+        (None, false)
+    };
     let todo: Vec<(i32, i32)> = mat::touching_chunks(geo)
         .into_iter()
         .filter(|&(cx, cz)| !map.is_done(cx, cz))
@@ -490,8 +571,63 @@ fn ensure_map(cell: i32, geo: &CellGeo) {
             map,
             todo,
             dirty_since: None,
+            legacy,
+            legacy_file,
         });
     });
+}
+
+/// Reads the padding-era `cells/<cell>.wjm` of a padding-born cell: `(map if usable, file exists)`.
+/// A corrupt file is moved aside (the columns are then classified by sampling the live blocks).
+fn load_legacy_map(cell: i32, geo: &CellGeo) -> (Option<MaterialMap>, bool) {
+    let rel = legacy_map_file(cell);
+    match storage::read_bytes(&rel) {
+        Ok(Some(bytes)) => match MaterialMap::decode_v1(&bytes) {
+            Ok(map) if map.fits_legacy(geo) => (Some(map), true),
+            Ok(_) => {
+                warn!("{rel} was written for another chunk range; ignoring it");
+                (None, true)
+            }
+            Err(err) => {
+                let moved = storage::quarantine(&rel).unwrap_or_else(|_| format!("{rel} (quarantine failed)"));
+                warn!("{rel} is corrupt and was moved to {moved} ({err}); its columns are classified from the live blocks");
+                (None, false)
+            }
+        },
+        Ok(None) => (None, false),
+        Err(err) => {
+            warn!("failed to read {rel}: {err}; its columns are classified from the live blocks");
+            (None, true)
+        }
+    }
+}
+
+/// Deletes the padding-era `.wjm` of every cell whose `WJM2` map is complete and saved.
+fn drop_finished_legacy_files() {
+    let done: Vec<i32> = state::with_materialize(|m| {
+        m.maps
+            .iter()
+            .filter(|(_, e)| e.legacy_file && e.todo.is_empty() && !e.map.is_dirty())
+            .map(|(&cell, _)| cell)
+            .collect()
+    })
+    .unwrap_or_default();
+    for cell in done {
+        let removed = storage::remove_file(&legacy_map_file(cell));
+        // Whatever the outcome the file is not tried again this run (no warning every tick).
+        state::with_materialize(|m| {
+            if let Some(e) = m.maps.get_mut(&cell) {
+                e.legacy_file = false;
+                e.legacy = None;
+            }
+        });
+        match removed {
+            Ok(()) => {
+                debug!("cell {cell}: every column is migrated; the padding-era map file was deleted");
+            }
+            Err(err) => warn!("could not delete {}: {err}", legacy_map_file(cell)),
+        }
+    }
 }
 
 fn mark_done(cell: i32, cx: i32, cz: i32) {
@@ -582,6 +718,7 @@ pub fn flush(force: bool) {
             Err(err) => error!("failed to save {}: {err}", map_file(cell)),
         }
     }
+    drop_finished_legacy_files();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1322,13 +1459,22 @@ fn start_next(world: &World, min_y: i32, max_y: i32) -> Option<ActiveJob> {
             continue;
         }
         let legacy = is_legacy(cell);
-        if legacy && inspect_fully_shelled(world, &geo, cx, cz, min_y, max_y) {
+        let padding_born = is_padding_born(cell);
+        let kind = classify_unmarked_column(world, &geo, cell, cx, cz, min_y, max_y, legacy, padding_born);
+        if kind == ColumnJobKind::MarkOnly {
             mark_done(cell, cx, cz);
-            state::with_materialize(|m| m.stats.inspected_ok += 1);
-            debug!("legacy chunk ({cx}, {cz}) of cell {cell} already holds its shell; marked materialized without writing");
+            state::with_materialize(|m| {
+                m.stats.inspected_ok += 1;
+                if padding_born {
+                    m.stats.marked_only += 1;
+                }
+            });
+            debug!("chunk ({cx}, {cz}) of cell {cell} already holds its shell and no padding barrier; marked materialized without writing");
             continue;
         }
-        let job = content::with_snapshot(cell, |snap| ChunkJob::new(&geo, snap, cx, cz, min_y, max_y));
+        let job = content::with_snapshot_for_geo(cell, &geo, |snap| {
+            ChunkJob::for_kind(kind, &geo, snap, cx, cz, min_y, max_y)
+        });
         return Some(ActiveJob {
             cell,
             jar,
@@ -1339,6 +1485,7 @@ fn start_next(world: &World, min_y: i32, max_y: i32) -> Option<ActiveJob> {
             legacy,
             writes: 0,
             content_writes: 0,
+            cleared: 0,
             ns: 0,
             min_y,
             max_y,
@@ -1349,22 +1496,95 @@ fn start_next(world: &World, min_y: i32, max_y: i32) -> Option<ActiveJob> {
     None
 }
 
-/// Requirement 5: a legacy chunk is "fully shelled" when a bounded sample of its expected shell
-/// positions all hold a barrier. A chunk without shell positions (inside a big assembly) is not.
-fn inspect_fully_shelled(world: &World, geo: &CellGeo, cx: i32, cz: i32, min_y: i32, max_y: i32) -> bool {
-    let Some(barrier) = generator::barrier_state_id() else {
-        return false;
-    };
-    let sample = mat::shell_sample(geo, cx, cz, min_y, max_y, INSPECT_SAMPLE);
-    if sample.is_empty() {
-        return false;
-    }
-    sample.iter().all(|p| {
-        world.get_block_state_id(BlockPos {
+/// Whether every / any of `positions` currently holds `barrier`.
+fn barrier_census(world: &World, positions: &[[i32; 3]], barrier: u16) -> (bool, bool) {
+    let mut all = !positions.is_empty();
+    let mut any = false;
+    for p in positions {
+        let is_barrier = world.get_block_state_id(BlockPos {
             x: p[0],
             y: p[1],
             z: p[2],
-        }) == barrier
+        }) == barrier;
+        any |= is_barrier;
+        all &= is_barrier;
+    }
+    (all, any)
+}
+
+/// Whether any legacy padding barrier that the migration would clear is left in the column
+/// (exhaustive, early exit; at most a few thousand reads).
+fn any_padding_barrier_left(world: &World, geo: &CellGeo, cx: i32, cz: i32, min_y: i32, max_y: i32, barrier: u16) -> bool {
+    for fill in legacy_shell::padding_clear_fills(geo, cx, cz, min_y, max_y) {
+        for x in fill.min[0]..=fill.max[0] {
+            for z in fill.min[2]..=fill.max[2] {
+                for y in fill.min[1]..=fill.max[1] {
+                    if world.get_block_state_id(BlockPos { x, y, z }) == barrier {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Picks the job of an unmarked, loaded chunk column (plan 15 Stage B, inventory §2.3).
+///
+/// Margin-born cells that are tracked from creation need no probe (plain job). Legacy cells are
+/// inspected for an already complete margin shell (the old requirement 5) and padding-born cells
+/// additionally for padding barriers and the old `WJM1` bit; [`classify_column`] decides.
+#[allow(clippy::too_many_arguments)]
+fn classify_unmarked_column(
+    world: &World,
+    geo: &CellGeo,
+    cell: i32,
+    cx: i32,
+    cz: i32,
+    min_y: i32,
+    max_y: i32,
+    legacy: bool,
+    padding_born: bool,
+) -> ColumnJobKind {
+    if !legacy && !padding_born {
+        return ColumnJobKind::Standard;
+    }
+    let Some(barrier) = generator::barrier_state_id() else {
+        // Nothing can be probed: the safe side for a padding-born column is the migration, for the
+        // rest the plain job (every write is idempotent).
+        return if padding_born { ColumnJobKind::FullWithClear } else { ColumnJobKind::Standard };
+    };
+    let margin = mat::shell_sample(geo, cx, cz, min_y, max_y, INSPECT_SAMPLE);
+    let (margin_all_barrier, _) = barrier_census(world, &margin, barrier);
+    let (mut padding_all_barrier, mut padding_any_barrier, mut wjm1_done) = (false, false, false);
+    if padding_born {
+        let sample = legacy_shell::padding_clear_sample(geo, cx, cz, min_y, max_y, INSPECT_SAMPLE);
+        (padding_all_barrier, padding_any_barrier) = barrier_census(world, &sample, barrier);
+        wjm1_done = state::with_materialize(|m| {
+            m.maps
+                .get(&cell)
+                .and_then(|e| e.legacy.as_ref())
+                .is_some_and(|old| old.is_done(cx, cz))
+        })
+        .unwrap_or(false);
+        // A sample can miss a few leftover barriers (a crash in the middle of a migration): before
+        // a column is only marked, look at every position the migration would clear.
+        if margin_all_barrier
+            && !wjm1_done
+            && !padding_all_barrier
+            && !padding_any_barrier
+            && any_padding_barrier_left(world, geo, cx, cz, min_y, max_y, barrier)
+        {
+            padding_any_barrier = true;
+        }
+    }
+    classify_column(ColumnProbe {
+        padding_born,
+        legacy_untracked: legacy,
+        wjm1_done,
+        padding_all_barrier,
+        padding_any_barrier,
+        margin_all_barrier,
     })
 }
 
@@ -1433,28 +1653,33 @@ fn run_writes(world: &World, job: &mut ActiveJob, deadline: Instant, barrier: u1
                     }
                 }
             }
-            Write::Content(pos, state) => {
-                if chunk.is_some() || job.fast_shell {
-                    // The fast shell is finished: drop the handle and verify it before anything else.
-                    chunk = None;
-                    if job.fast_shell {
-                        job.fast_shell = false;
-                        if !verify_shell(world, job, barrier) {
-                            error!(
-                                "chunk-handle shell write of chunk ({}, {}) was not visible through the world API; \
-                                 falling back to world.set_block_state for the rest of this run",
-                                job.cx, job.cz
-                            );
-                            FAST_SHELL_OK.store(false, Ordering::Relaxed);
-                            job.slow = true;
-                            let (geo, cell) = (job.geo.clone(), job.cell);
-                            job.job = content::with_snapshot(cell, |snap| {
-                                ChunkJob::new(&geo, snap, job.cx, job.cz, job.min_y, job.max_y)
-                            });
-                            result = RunResult::Yield;
-                            break;
-                        }
+            Write::Clear(pos) => {
+                if !end_fast_shell(world, job, barrier, &mut chunk) {
+                    result = RunResult::Yield;
+                    break;
+                }
+                // Through the world API (not the chunk handle) so that clients that already hold
+                // the chunk see the barrier go; no neighbour updates, so nothing attached to the
+                // old walls or floor pops off.
+                let bp = BlockPos {
+                    x: pos[0],
+                    y: pos[1],
+                    z: pos[2],
+                };
+                if world.get_block_state_id(bp) == barrier {
+                    world.set_block_state(bp, AIR_STATE, cheap_flags());
+                    job.writes += 1;
+                    job.cleared += 1;
+                    if job.cleared.is_multiple_of(WRITES_PER_LOAD_CHECK) && world.get_chunk(job.cx, job.cz).is_none() {
+                        result = RunResult::Unloaded;
+                        break;
                     }
+                }
+            }
+            Write::Content(pos, state) => {
+                if !end_fast_shell(world, job, barrier, &mut chunk) {
+                    result = RunResult::Yield;
+                    break;
                 }
                 let bp = BlockPos {
                     x: pos[0],
@@ -1483,24 +1708,9 @@ fn run_writes(world: &World, job: &mut ActiveJob, deadline: Instant, barrier: u1
             }
         }
     }
-    // A job that ended inside the shell phase (no content) still has to be verified.
-    if matches!(result, RunResult::Finished) && job.fast_shell {
-        chunk = None;
-        job.fast_shell = false;
-        if !verify_shell(world, job, barrier) {
-            error!(
-                "chunk-handle shell write of chunk ({}, {}) was not visible through the world API; \
-                 falling back to world.set_block_state for the rest of this run",
-                job.cx, job.cz
-            );
-            FAST_SHELL_OK.store(false, Ordering::Relaxed);
-            job.slow = true;
-            let (geo, cell) = (job.geo.clone(), job.cell);
-            job.job = content::with_snapshot(cell, |snap| {
-                ChunkJob::new(&geo, snap, job.cx, job.cz, job.min_y, job.max_y)
-            });
-            result = RunResult::Yield;
-        }
+    // A job that ended inside the shell phase (no clear, no content) still has to be verified.
+    if matches!(result, RunResult::Finished) && !end_fast_shell(world, job, barrier, &mut chunk) {
+        result = RunResult::Yield;
     }
     drop(chunk);
     WRITING.store(false, Ordering::Relaxed);
@@ -1511,13 +1721,52 @@ fn run_writes(world: &World, job: &mut ActiveJob, deadline: Instant, barrier: u1
     result
 }
 
+/// Ends the chunk-handle shell phase before the first world-API write: drops the handle and reads
+/// a few shell positions back through the world API. Returns `false` when they are not visible:
+/// the rest of the run then uses `world.set_block_state` for the shell and the job restarts.
+fn end_fast_shell(
+    world: &World,
+    job: &mut ActiveJob,
+    barrier: u16,
+    chunk: &mut Option<pumpkin_plugin_api::world::Chunk>,
+) -> bool {
+    if chunk.is_none() && !job.fast_shell {
+        return true;
+    }
+    *chunk = None;
+    if !job.fast_shell {
+        return true;
+    }
+    job.fast_shell = false;
+    if verify_shell(world, job, barrier) {
+        return true;
+    }
+    error!(
+        "chunk-handle shell write of chunk ({}, {}) was not visible through the world API; \
+         falling back to world.set_block_state for the rest of this run",
+        job.cx, job.cz
+    );
+    FAST_SHELL_OK.store(false, Ordering::Relaxed);
+    job.slow = true;
+    let (geo, cell, kind) = (job.geo.clone(), job.cell, job.job.kind());
+    job.job = content::with_snapshot_for_geo(cell, &geo, |snap| {
+        ChunkJob::for_kind(kind, &geo, snap, job.cx, job.cz, job.min_y, job.max_y)
+    });
+    false
+}
+
 /// Queues the block-entity NBT of the chunk (unless compose already did), then marks it.
 fn finish(_world: &World, job: ActiveJob) {
     let world_name = interior_world::world_name();
-    let entities = content::with_snapshot(job.cell, |snap| {
-        snap.map(|s| mat::block_entities_in_chunk(&job.geo, s, job.cx, job.cz))
-    })
-    .unwrap_or_default();
+    // A migrated column keeps the live blocks: the block entities in it are alive already.
+    let entities = if job.job.should_apply_block_entities() {
+        content::with_snapshot_for_geo(job.cell, &job.geo, |snap| {
+            snap.map(|s| mat::block_entities_in_chunk(&job.geo, s, job.cx, job.cz))
+        })
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut queued = 0usize;
     for (pos, nbt) in entities {
         if deferred::has_set_block_entity_at(&world_name, pos) {
@@ -1529,18 +1778,25 @@ fn finish(_world: &World, job: ActiveJob) {
     mark_done(job.cell, job.cx, job.cz);
     state::with_materialize(|m| {
         m.stats.chunks += 1;
+        if job.job.kind() == ColumnJobKind::Migrate {
+            m.stats.migrated += 1;
+        }
+        m.stats.cleared += job.cleared;
         m.stats.writes += job.writes;
         m.stats.write_ns = m.stats.write_ns.saturating_add(job.ns);
         m.stats.max_chunk_ns = m.stats.max_chunk_ns.max(job.ns);
     });
     debug!(
-        "materialized cell={} jar={} chunk=({}, {}) legacy={} shell_blocks={} content_blocks={} writes={} block_entities={queued} took {} us",
+        "materialized cell={} jar={} chunk=({}, {}) kind={:?} legacy={} shell_blocks={} clear_candidates={} cleared={} content_blocks={} writes={} block_entities={queued} took {} us",
         job.cell,
         job.jar,
         job.cx,
         job.cz,
+        job.job.kind(),
         job.legacy,
         job.job.shell_total(),
+        job.job.clear_total(),
+        job.cleared,
         job.job.content_total(),
         job.writes,
         job.ns / 1000
@@ -1558,10 +1814,13 @@ pub fn log_stats() {
     let st = stats();
     let per_write = if st.writes == 0 { 0.0 } else { st.write_ns as f64 / st.writes as f64 / 1000.0 };
     info!(
-        "SELFTEST INFO materialize: chunks={} generator_marks={} inspected_ok={} writes={} us_per_write={per_write:.2} max_chunk_ms={:.2} locks={}",
+        "SELFTEST INFO materialize: chunks={} generator_marks={} inspected_ok={} migrated={} marked_only={} cleared={} writes={} us_per_write={per_write:.2} max_chunk_ms={:.2} locks={}",
         st.chunks,
         st.generator_marks,
         st.inspected_ok,
+        st.migrated,
+        st.marked_only,
+        st.cleared,
         st.writes,
         st.max_chunk_ns as f64 / 1_000_000.0,
         st.locks

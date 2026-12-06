@@ -8,7 +8,7 @@ through its portal to build, store items and share the space at full size, then 
 without losing anything inside. This is the Rust/WebAssembly port of the Paper plugin of the same
 name for [Pumpkin MC](https://github.com/Pumpkin-MC/Pumpkin).
 
-Version **1.1.1**.
+Version **1.2.0**.
 
 ## Requirements
 
@@ -26,7 +26,7 @@ Version **1.1.1**.
 ## Install
 
 1. Stop the server.
-2. Copy `world_in_a_jar-1.1.1.wasm` into the server's `plugins/` folder.
+2. Copy `world_in_a_jar-1.2.0.wasm` into the server's `plugins/` folder.
 3. Start the server. The plugin approves its two file permissions (`fs.read.data`,
    `fs.write.data`) when `ask_permission_confirmation = false` in `pumpkin.toml` (the default
    setup), or asks once. On the first start it creates `plugins/data/WorldInAJar/config.toml`,

@@ -75,7 +75,7 @@ pub fn run_shell(server: &Server, player: &pumpkin_plugin_api::Player) {
             while z <= z1 {
                 let mut y = y0;
                 while y <= y1 {
-                    let expected = materialize::is_shell_block(&geo, x, y, z);
+                    let expected = materialize::is_shell_block_in_world(&geo, x, y, z, min_y, max_y);
                     // Positions off the shell are sampled when the volume is large.
                     let sampled = expected || step == 1 || (x + y + z).rem_euclid(step) == 0;
                     if sampled {
@@ -237,7 +237,7 @@ pub fn check_materialize_map_file() -> Result<(), String> {
     for &(cx, cz) in chunks.iter().take(2) {
         map.mark(cx, cz);
     }
-    let rel = format!("{}/{TEST_CELL}.wjm", crate::storage::CELLS_DIR);
+    let rel = format!("{}/{TEST_CELL}.wjm2", crate::storage::CELLS_DIR);
     crate::storage::write_atomic_bytes(&rel, &map.encode()).map_err(|e| format!("write: {e}"))?;
     let bytes = crate::storage::read_bytes(&rel)
         .map_err(|e| format!("read: {e}"))?
@@ -249,6 +249,22 @@ pub fn check_materialize_map_file() -> Result<(), String> {
     }
     if MaterialMap::decode(bytes.get(..bytes.len().saturating_sub(1)).unwrap_or(&[])).is_ok() {
         return Err("a truncated map file was accepted".to_owned());
+    }
+    if bytes.get(..4) != Some(b"WJM2".as_slice()) {
+        return Err("the map was not written as WJM2".to_owned());
+    }
+    // The padding-era format is still readable (to classify columns) but never as a WJM2 map.
+    let mut old = MaterialMap::for_geo_legacy(&geo);
+    for &(cx, cz) in materialize::content_chunks(&geo).iter().take(2) {
+        old.mark(cx, cz);
+    }
+    let old_bytes = old.encode_v1();
+    let back_old = MaterialMap::decode_v1(&old_bytes).map_err(|e| format!("decode WJM1: {e}"))?;
+    if !back_old.fits_legacy(&geo) || back_old.done_count() != 2 {
+        return Err("the WJM1 map did not read back".to_owned());
+    }
+    if MaterialMap::decode(&old_bytes).is_ok() || MaterialMap::decode_v1(&bytes).is_ok() {
+        return Err("a map of the wrong generation was accepted".to_owned());
     }
     Ok(())
 }

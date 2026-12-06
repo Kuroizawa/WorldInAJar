@@ -42,6 +42,8 @@ static BARRIER_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_STRIDE: AtomicI32 = AtomicI32::new(320);
 static ACTIVE_GAP: AtomicI32 = AtomicI32::new(24);
 static ACTIVE_BASE_Y: AtomicI32 = AtomicI32::new(64);
+/// Minimum Y observed from the interior world (default `-64`).
+static INTERIOR_MIN_Y: AtomicI32 = AtomicI32::new(wiaj_core::boundary::DEFAULT_WORLD_MIN_Y);
 /// Exclusive upper Y bound (`min_y + height`) observed from the interior world's `ChunkBuffer`.
 static INTERIOR_MAX_Y: AtomicI32 = AtomicI32::new(320);
 
@@ -63,6 +65,17 @@ pub fn set_mob_spawning(enabled: bool) {
     MOB_SPAWNING.store(enabled, Ordering::Relaxed);
 }
 
+/// Returns the cached inclusive minimum Y bound of the interior world (default `-64`).
+#[must_use]
+pub fn interior_min_y() -> i32 {
+    INTERIOR_MIN_Y.load(Ordering::Relaxed)
+}
+
+/// Updates the cached inclusive minimum Y bound of the interior world.
+pub fn set_interior_min_y(min_y: i32) {
+    INTERIOR_MIN_Y.store(min_y, Ordering::Relaxed);
+}
+
 /// Returns the cached exclusive upper Y bound of the interior world (default `320`).
 #[must_use]
 pub fn interior_max_y() -> i32 {
@@ -74,6 +87,16 @@ pub fn set_active_layout(layout: LayoutConfig) {
     ACTIVE_STRIDE.store(layout.stride, Ordering::Relaxed);
     ACTIVE_GAP.store(layout.gap, Ordering::Relaxed);
     ACTIVE_BASE_Y.store(layout.base_y, Ordering::Relaxed);
+}
+
+/// Returns the active layout parameters lock-free.
+#[must_use]
+pub fn active_layout() -> LayoutConfig {
+    LayoutConfig {
+        stride: ACTIVE_STRIDE.load(Ordering::Relaxed),
+        gap: ACTIVE_GAP.load(Ordering::Relaxed),
+        base_y: ACTIVE_BASE_Y.load(Ordering::Relaxed),
+    }
 }
 
 /// Returns the active cell pitch (`stride + gap`) lock-free.
@@ -149,6 +172,7 @@ impl ChunkGenerator for InteriorGenerator {
         if height == 0 {
             return;
         }
+        INTERIOR_MIN_Y.store(min_y, Ordering::Relaxed);
         if let Some(excl_max_y) = i64::from(min_y)
             .checked_add(i64::from(height))
             .and_then(|v| i32::try_from(v).ok())

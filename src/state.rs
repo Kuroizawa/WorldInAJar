@@ -111,6 +111,9 @@ pub struct CachedSnapshot {
     pub last_access: u64,
     pub last_saved_tick: u64,
     pub force_save: bool,
+    /// True only if a `WJS1` snapshot was loaded before its `CellGeo` or barrier id was known;
+    /// cleared as soon as the padding-shell strip runs and the snapshot is queued to save as `WJS2`.
+    pub needs_strip: bool,
 }
 
 /// An in-flight incremental snapshot composition job (Plan 04 E6).

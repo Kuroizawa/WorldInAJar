@@ -164,6 +164,7 @@ Assertions (all poll until they hold or the timeout, default in brackets, runs o
 | `# config: jar.last-holder-minutes=0.05` | the dotted key and TOML value are written to the throwaway server's `plugins/data/WorldInAJar/config.toml` (strings need their quotes: `# config: interior.world="x"`); every key not named keeps its default. One line per key. |
 | `# file: jars.json=fixtures/back_pages_jars.json` | copies a fixture (path relative to the scenario's directory) to `plugins/data/WorldInAJar/<name>` before the server starts, e.g. a pre-seeded repository. The fixtures of plan 12 name the default bot (`BOT_NAME=WiajBot`). |
 
+| `# tree: plugins/data/WorldInAJar/cells=fixtures/padding-era/cells` | copies a whole fixture directory (path relative to the scenario's directory) to a path relative to the throwaway server's directory, recursively; used for the region files of a saved interior world (`# tree: world/world_in_a_jar=fixtures/padding-era/world_in_a_jar`) and the `cells/` folder. |
 | `# plugins: gourdperms` / `# plugins: path/a.wasm path/b.wasm` | extra plugins copied next to ours (`$BOT_PLUGINS` does the same for every scenario). `gourdperms` builds GourdPerms from a copy of `.reference/gourd-perms` into `target/gourd-perms/` (own Cargo project, `[workspace]` appended to the copy, never inside `.reference/`) and reuses it while the sources are unchanged. A relative path is relative to the repository root; a missing file fails the run. (plan 13) |
 
 Example (from `tools/wiaj-bot/scenarios/jar_lifecycle.scn`):
@@ -262,6 +263,8 @@ iteration of the plugin API, the scenario is **SKIPPED, loudly** (a `SKIP` line,
 | `combine_occupied` | two bots: a jar is grown (attach) and shrunk (detach) while the other bot is inside; the occupant is frozen, gets the blocks around them again (floor + own build), stays an occupant; dropping below the floor puts them back |
 | `jar_scale8` | the lifecycle of `jar_lifecycle` with the real default `jar.scale = 8` (every other scenario runs on the harness base `jar.scale = 32`, which `scripts/bot-test.sh` writes unless the scenario names its own) |
 | `dh_disabled` | `distant-horizons.enabled=false`: no message at all |
+| `shell_margin` | plan 15 stage A: the barrier shell is outside the room: all six slabs of a jar at local `-1` / `S`, none on the edges, creative breaks refused (also on the west and north walls, outside the cell's pitch square), blocks placeable on the outermost room layers, the north and west exit walls leave the jar |
+| `shell_migration` | plan 15 stage B: a server saved by the padding-era plugin (fixture `scenarios/fixtures/padding-era`: commit `26ba11f`, scale 8, made by `fixtures/padding-era/make_padding_fixture.scn`) is started with the margin version. A visited jar is migrated in place (frozen, `kind=Migrate` for the column with the old barriers, `kind=FullWithClear` for the void columns next to it, the old `.wjm` file deleted), the old floor/wall/ceiling layers are air, the margin shell stands, every build is unchanged, nothing comes back after leaving and entering again, a barrier placed into the room survives the next load (a `WJS2` snapshot is never stripped); a combined jar that nobody ever visited is generated from its stripped snapshot |
 
 Selftest commands used: `jar selftest voice`, `jar selftest dh` (the `SELFTEST VOICE …` / `SELFTEST DH …` lines), `jar selftest containment_ring_safe`.
 
@@ -269,7 +272,7 @@ Selftest commands used: `jar selftest voice`, `jar selftest dh` (the `SELFTEST V
 
 | Command | Log line |
 |---|---|
-| `jar selftest shell` | `SELFTEST OK shell_live cells=<n> chunks=<m> ...` / `SELFTEST FAIL shell_live: ... first mismatch at (x,y,z)`: every loaded chunk of the cell the admin is in holds exactly `InteriorBoundary::is_barrier` |
+| `jar selftest shell` | `SELFTEST OK shell_live cells=<n> chunks=<m> ...` / `SELFTEST FAIL shell_live: ... first mismatch at (x,y,z)`: every loaded chunk of the cell the admin is in holds exactly the margin shell (`is_margin_shell`, with the top/bottom caps of a jar at the world limit) |
 | `jar selftest content` | `SELFTEST OK content_live blocks=<n> ... missing=0`: every snapshot block of a loaded chunk is live |
 | `jar selftest marker <x> <y> <z> <block>` | `SELFTEST OK marker (x,y,z) = minecraft:<block>` (absolute interior-world position, so the scenario must know the cell origin: `CellLayout::cell(index, 320, 528, 64)` with the default layout) |
 | `jar selftest legacy` | `SELFTEST INFO legacy: ...` forgets the materialization bitmaps and makes every existing cell legacy (memory only) |

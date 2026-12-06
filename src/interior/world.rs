@@ -142,6 +142,7 @@ fn ensure_world(server: &Server, from_on_load: bool) -> bool {
         return false;
     };
 
+    generator::set_interior_min_y(verified.get_min_y());
     let dimension = verified.get_dimension();
     state::with_interior(|i| {
         i.ready = true;

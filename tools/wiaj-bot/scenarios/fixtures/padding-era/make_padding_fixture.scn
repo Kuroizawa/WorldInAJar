@@ -1,0 +1,80 @@
+# config: jar.scale=8
+# Builds the padding-era fixture (run on commit 26ba11f, never in the repository's own suite):
+#   J0 (cell 0): visited and furnished.  J1 (cell 1): furnished, then J2 (cell 2, blank) is attached
+#   to its east face -> the combined jar (cell 3) was never visited (snapshot only).
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode creative
+anchor
+cmd fill ~-5 ~-1 ~-5 ~12 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~12 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_chat "Created a blank World Jar."
+cmd jar create
+expect_chat "Created a blank World Jar."
+cmd jar create
+expect_chat "Created a blank World Jar."
+hotbar 0
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+move ~4.5 ~ ~0.5
+wait 3t
+hotbar 1
+use_on ~4 ~-1 ~-2 up
+expect_chat "Jar placed."
+move ~0.5 ~ ~0.5
+wait 3t
+
+# --- J0: enter and furnish (room is local 1..6 in the padding era; origin 0/64/0)
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 30t
+cmd setblock 3 65 3 minecraft:gold_block
+cmd setblock 3 66 3 minecraft:stone
+cmd setblock 3 67 3 minecraft:stone
+cmd setblock 3 68 3 minecraft:stone
+cmd setblock 6 67 3 minecraft:emerald_block
+cmd setblock 0 67 3 minecraft:glass
+cmd setblock 1 66 5 minecraft:wall_torch[facing=east]
+cmd setblock 4 65 4 minecraft:chest
+cmd setblock 5 70 5 minecraft:redstone_block
+wait 8s
+cmd jar exit
+expect_world_change
+wait 20t
+
+# --- J1: enter and furnish (origin 848/64/0)
+move ~4.5 ~ ~0.5
+wait 3t
+use_on ~4 ~ ~-2 south
+expect_world_change
+wait 30t
+cmd setblock 851 65 3 minecraft:diamond_block
+cmd setblock 851 66 3 minecraft:diamond_block
+cmd setblock 854 67 4 minecraft:gold_block
+cmd setblock 848 67 3 minecraft:glass
+cmd setblock 855 67 4 minecraft:glass
+cmd setblock 852 70 5 minecraft:lapis_block
+wait 8s
+cmd jar exit
+expect_world_change
+wait 20t
+
+# --- attach the blank J2 (hotbar 2) to J1's east face
+move ~5.5 ~ ~-0.5
+wait 3t
+hotbar 2
+sneak on
+wait 2t
+use_on ~4 ~ ~-2 east
+expect_chat "Jar attached. Its interior is being prepared in the background."
+sneak off
+wait 10s
+print_state

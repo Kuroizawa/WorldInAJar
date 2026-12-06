@@ -10,6 +10,12 @@
 
 use crate::interior_geo::CellGeo;
 
+/// Default inclusive minimum world Y of the overworld interior dimension.
+pub const DEFAULT_WORLD_MIN_Y: i32 = -64;
+
+/// Default inclusive maximum world Y of the overworld interior dimension.
+pub const DEFAULT_WORLD_MAX_Y: i32 = 319;
+
 /// Pure block-level boundary geometry for a scaled jar assembly.
 pub struct InteriorBoundary;
 
@@ -20,6 +26,23 @@ impl InteriorBoundary {
     #[must_use]
     pub fn is_margin_shell(geo: &CellGeo, bx: i32, by: i32, bz: i32) -> bool {
         is_margin_shell(geo, bx, by, bz)
+    }
+
+    /// Returns whether world block `(bx, by, bz)` lies on the barrier shell of `geo` within
+    /// inclusive world vertical bounds `[world_min_y, world_max_y]`, including the Z7 top-cap and
+    /// floor-cap layers when a jar cell touches or exceeds a world vertical limit.
+    ///
+    /// Delegates to [`is_margin_shell_in_world`].
+    #[must_use]
+    pub fn is_margin_shell_in_world(
+        geo: &CellGeo,
+        bx: i32,
+        by: i32,
+        bz: i32,
+        world_min_y: i32,
+        world_max_y: i32,
+    ) -> bool {
+        is_margin_shell_in_world(geo, bx, by, bz, world_min_y, world_max_y)
     }
 }
 
@@ -45,6 +68,79 @@ pub fn is_margin_shell(geo: &CellGeo, bx: i32, by: i32, bz: i32) -> bool {
         || geo.contains_block_i64(x, y + 1, z)
         || geo.contains_block_i64(x, y, z - 1)
         || geo.contains_block_i64(x, y, z + 1)
+}
+
+/// Returns whether world block `(bx, by, bz)` lies on a Z7 top-cap or floor-cap barrier layer
+/// inside a cell of `geo` because the world vertical bounds `[world_min_y, world_max_y]`
+/// (inclusive) leave no room outside the cell for a margin ceiling or floor.
+///
+/// - **Top cap**: `(bx, by, bz)` is inside an assembly cell `c` whose `+Y` face is exposed,
+///   its ceiling `y1 >= world_max_y` (so `y1 + 1` is outside the world), and `by == world_max_y`.
+/// - **Floor cap**: `(bx, by, bz)` is inside an assembly cell `c` whose `-Y` face is exposed,
+///   its floor `y0 <= world_min_y` (so `y0 - 1` is outside the world), and `by == world_min_y`.
+#[must_use]
+pub fn is_cap_shell(
+    geo: &CellGeo,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    world_min_y: i32,
+    world_max_y: i32,
+) -> bool {
+    if geo.scale <= 0 || world_min_y > world_max_y || by < world_min_y || by > world_max_y {
+        return false;
+    }
+    if by != world_min_y && by != world_max_y {
+        return false;
+    }
+    let rel_x = i64::from(bx) - i64::from(geo.min[0]);
+    let rel_y = i64::from(by) - i64::from(geo.min[1]);
+    let rel_z = i64::from(bz) - i64::from(geo.min[2]);
+    if rel_x < 0 || rel_y < 0 || rel_z < 0 {
+        return false;
+    }
+    let s = i64::from(geo.scale);
+    let (Ok(cx), Ok(cy), Ok(cz)) = (
+        i32::try_from(rel_x / s),
+        i32::try_from(rel_y / s),
+        i32::try_from(rel_z / s),
+    ) else {
+        return false;
+    };
+    if !geo.assembly.contains(cx, cy, cz) {
+        return false;
+    }
+    let y0 = i64::from(geo.min[1]) + i64::from(cy) * s;
+    let y1 = y0 + s - 1;
+    let min_y = i64::from(world_min_y);
+    let max_y = i64::from(world_max_y);
+    let by64 = i64::from(by);
+
+    let floor_cap = by64 == min_y
+        && y0 <= min_y
+        && !geo.assembly.contains(cx, cy.wrapping_sub(1), cz);
+    let top_cap = by64 == max_y
+        && y1 >= max_y
+        && !geo.assembly.contains(cx, cy.wrapping_add(1), cz);
+    floor_cap || top_cap
+}
+
+/// Returns whether world block `(bx, by, bz)` lies on the barrier shell of `geo` within inclusive
+/// world vertical bounds `[world_min_y, world_max_y]`: either on the normal outer margin shell
+/// ([`is_margin_shell`]) or on a Z7 top-cap / floor-cap layer ([`is_cap_shell`]).
+#[must_use]
+pub fn is_margin_shell_in_world(
+    geo: &CellGeo,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    world_min_y: i32,
+    world_max_y: i32,
+) -> bool {
+    if world_min_y > world_max_y || by < world_min_y || by > world_max_y {
+        return false;
+    }
+    is_margin_shell(geo, bx, by, bz) || is_cap_shell(geo, bx, by, bz, world_min_y, world_max_y)
 }
 
 #[cfg(test)]
@@ -183,6 +279,39 @@ mod tests {
         };
         assert!(is_margin_shell(&geo, i32::MIN, 64, i32::MIN + 1));
         assert!(!is_margin_shell(&geo, i32::MIN, 64, i32::MIN));
+    }
+
+    #[test]
+    fn top_cap_and_floor_cap_keep_padding_layer_as_shell() {
+        // Height 8 at scale 32 from base_y 64 reaches y = 64 + 256 - 1 = 319 (world_max_y).
+        let top_geo = CellGeo {
+            min: [0, 64, 0],
+            scale: 32,
+            assembly: JarAssembly::new(vec![JarPart::new(0, 0, 0, 1, 8, 1).unwrap()]).unwrap(),
+        };
+        // Normal margin ceiling at 320 is outside world bounds.
+        assert!(!is_margin_shell_in_world(&top_geo, 5, 320, 5, -64, 319));
+        // Top-cap layer at y = 319 IS shell inside world bounds.
+        assert!(is_cap_shell(&top_geo, 5, 319, 5, -64, 319));
+        assert!(is_margin_shell_in_world(&top_geo, 5, 319, 5, -64, 319));
+        // One block below top cap (y = 318) is room, not shell.
+        assert!(!is_cap_shell(&top_geo, 5, 318, 5, -64, 319));
+        assert!(!is_margin_shell_in_world(&top_geo, 5, 318, 5, -64, 319));
+        // Floor has room at y = 63, so y = 64 is room (not floor cap).
+        assert!(!is_cap_shell(&top_geo, 5, 64, 5, -64, 319));
+        assert!(is_margin_shell_in_world(&top_geo, 5, 63, 5, -64, 319));
+
+        // Stored layout with base_y == world_min_y (-64): floor cap at y = -64.
+        let floor_geo = CellGeo {
+            min: [0, -64, 0],
+            scale: 8,
+            assembly: JarAssembly::single(),
+        };
+        assert!(!is_margin_shell_in_world(&floor_geo, 3, -65, 3, -64, 319));
+        assert!(is_cap_shell(&floor_geo, 3, -64, 3, -64, 319));
+        assert!(is_margin_shell_in_world(&floor_geo, 3, -64, 3, -64, 319));
+        assert!(!is_cap_shell(&floor_geo, 3, -63, 3, -64, 319));
+        assert!(is_margin_shell_in_world(&floor_geo, 3, -56, 3, -64, 319));
     }
 }
 

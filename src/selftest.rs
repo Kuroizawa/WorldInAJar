@@ -1340,7 +1340,127 @@ fn check_snapshot_file_roundtrip() -> Result<(), String> {
     if loaded.block_entities != snap.block_entities {
         return Err("block_entities mismatch after disk roundtrip".to_owned());
     }
-    Ok(())
+    check_wjs1_strip_roundtrip()
+}
+
+/// Plan 15 Stage B: a padding-era `WJS1` file is stripped of its padding barriers when it is
+/// loaded, saved as `WJS2`, never stripped again; the top-cap layer of a jar at the world top
+/// keeps its barrier.
+fn check_wjs1_strip_roundtrip() -> Result<(), String> {
+    use wiaj_core::legacy_shell::is_padding_shell_block;
+
+    const STRIP_CELL: i32 = -40;
+    const CAP_CELL: i32 = -41;
+    let stone = palette::string_to_state("minecraft:stone")
+        .ok_or_else(|| "failed to resolve minecraft:stone".to_owned())?;
+    let barrier = interior::generator::resolve_barrier_state()
+        .ok_or_else(|| "failed to resolve minecraft:barrier".to_owned())?;
+    let max_y = interior::generator::interior_max_y().saturating_sub(1);
+    let scale = 8;
+
+    let cleanup = || {
+        content::forget_cell(STRIP_CELL);
+        content::forget_cell(CAP_CELL);
+    };
+    let run = || -> Result<(), String> {
+        let write_v1 = |cell: i32, snap: &Snapshot| -> Result<(), String> {
+            let bytes = wiaj_core::snapshot_codec::encode_v1(snap, &palette::state_to_string);
+            storage::ensure_dir(storage::CELLS_DIR).map_err(|e| e.to_string())?;
+            storage::write_atomic_bytes(&content::cell_file(cell), &bytes).map_err(|e| e.to_string())?;
+            state::with_snapshots(|cache| {
+                cache.entries.remove(&cell);
+            });
+            Ok(())
+        };
+        let magic_of = |cell: i32| -> Result<Vec<u8>, String> {
+            let bytes = storage::read_bytes(&content::cell_file(cell))
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "snapshot file missing".to_owned())?;
+            Ok(bytes.get(..4).map(<[u8]>::to_vec).unwrap_or_default())
+        };
+
+        // Two cells side by side, base y 64: padding barriers everywhere on the shell, a stone
+        // block on the old floor layer, a barrier a player put inside the room.
+        let geo = CellGeo {
+            min: [0, 64, 0],
+            scale,
+            assembly: JarAssembly::new(vec![JarPart::new(0, 0, 0, 2, 1, 1).map_err(|e| e.to_string())?])
+                .map_err(|e| e.to_string())?,
+        };
+        let mut old = Snapshot::new(scale);
+        for x in 0..2 * scale {
+            for y in 0..scale {
+                for z in 0..scale {
+                    if is_padding_shell_block(&geo, x, 64 + y, z) {
+                        old.set([x, y, z], barrier);
+                    }
+                }
+            }
+        }
+        old.set([3, 3, 3], barrier); // inside the room: content
+        old.set([4, 0, 4], stone); // on the old floor layer: replaces the barrier there
+        write_v1(STRIP_CELL, &old)?;
+        if !content::ensure_loaded_with_geo(STRIP_CELL, Some(&geo)) {
+            return Err("the WJS1 snapshot did not load".to_owned());
+        }
+        let probe = |cell: i32, p: [i32; 3]| content::with_snapshot(cell, |s| s.map(|s| s.get(p)));
+        for (p, want, what) in [
+            ([0, 0, 0], AIR_STATE, "old corner"),
+            ([9, 7, 4], AIR_STATE, "old ceiling"),
+            ([0, 3, 3], AIR_STATE, "old west wall"),
+            ([15, 3, 3], AIR_STATE, "old east wall"),
+            ([3, 3, 3], barrier, "room barrier"),
+            ([4, 0, 4], stone, "floor stone"),
+        ] {
+            if probe(STRIP_CELL, p) != Some(want) {
+                return Err(format!("{what} at {p:?} is {:?} after the strip", probe(STRIP_CELL, p)));
+            }
+        }
+        content::flush_dirty(true);
+        if magic_of(STRIP_CELL)? != b"WJS2" {
+            return Err("the stripped snapshot was not saved as WJS2".to_owned());
+        }
+        // A WJS2 file is never stripped: a barrier put on the old wall layer is content.
+        content::with_snapshot_mut(STRIP_CELL, scale, |snap| snap.set([0, 3, 3], barrier));
+        content::flush_dirty(true);
+        state::with_snapshots(|cache| {
+            cache.entries.remove(&STRIP_CELL);
+        });
+        if !content::ensure_loaded_with_geo(STRIP_CELL, Some(&geo)) || probe(STRIP_CELL, [0, 3, 3]) != Some(barrier) {
+            return Err("a barrier in a WJS2 snapshot was stripped".to_owned());
+        }
+
+        // Top cap: a jar whose top layer is the last layer of the world keeps it as its shell.
+        let cap_geo = CellGeo {
+            min: [0, max_y + 1 - scale, 0],
+            scale,
+            assembly: JarAssembly::single(),
+        };
+        let mut cap = Snapshot::new(scale);
+        for x in 0..scale {
+            for y in 0..scale {
+                for z in 0..scale {
+                    if is_padding_shell_block(&cap_geo, x, cap_geo.min[1] + y, z) {
+                        cap.set([x, y, z], barrier);
+                    }
+                }
+            }
+        }
+        write_v1(CAP_CELL, &cap)?;
+        if !content::ensure_loaded_with_geo(CAP_CELL, Some(&cap_geo)) {
+            return Err("the top-cap WJS1 snapshot did not load".to_owned());
+        }
+        if probe(CAP_CELL, [4, scale - 1, 4]) != Some(barrier) {
+            return Err("the top-cap layer lost its barrier".to_owned());
+        }
+        if probe(CAP_CELL, [4, 0, 4]) != Some(AIR_STATE) || probe(CAP_CELL, [0, 3, 3]) != Some(AIR_STATE) {
+            return Err("the top-cap jar kept padding barriers below its cap".to_owned());
+        }
+        Ok(())
+    };
+    let result = run();
+    cleanup();
+    result
 }
 
 fn start_compose_job_check(server: &Server) -> Result<PendingComposeCheck, String> {
@@ -1614,13 +1734,24 @@ fn start_combine_flow(server: &Server) -> Result<ComboCheck, String> {
         return Err("replace_in_new_cell did not keep the id / allocate a new cell".to_owned());
     }
 
+    // The target is a padding-era snapshot (`WJS1`): its barriers on the old east wall (the face
+    // that gets joined), west wall and floor are padding and must be stripped when the compose job
+    // loads it. The source is a margin snapshot (`WJS2`): the barrier on its west layer is content
+    // and is copied.
     let mut snap_a = Snapshot::new(COMBO_SCALE);
     snap_a.set([2, 2, 2], stone);
-    snap_a.set([15, 5, 5], barrier); // east wall of the target (joined face)
+    for p in [[15, 5, 5], [0, 5, 5], [5, 0, 5]] {
+        snap_a.set(p, barrier);
+    }
     let mut snap_b = Snapshot::new(COMBO_SCALE);
     snap_b.set([3, 4, 5], dirt);
-    snap_b.set([0, 5, 5], barrier); // west wall of the source (joined face)
-    content::put(TEST_COMBO_A_CELL, snap_a);
+    snap_b.set([0, 5, 5], barrier);
+    let old_bytes = wiaj_core::snapshot_codec::encode_v1(&snap_a, &palette::state_to_string);
+    storage::ensure_dir(storage::CELLS_DIR).map_err(|e| e.to_string())?;
+    storage::write_atomic_bytes(&content::cell_file(TEST_COMBO_A_CELL), &old_bytes).map_err(|e| e.to_string())?;
+    state::with_snapshots(|cache| {
+        cache.entries.remove(&TEST_COMBO_A_CELL);
+    });
     content::put(TEST_COMBO_B_CELL, snap_b);
 
     let sources = [
@@ -1678,17 +1809,17 @@ fn verify_combine_result() -> Result<(), String> {
     let stone = combo_state("minecraft:stone")?;
     let dirt = combo_state("minecraft:dirt")?;
     let barrier = combo_state("minecraft:barrier")?;
-    // Margin model: the shell lies outside the cell boxes, so blocks on the joined faces
-    // (x = 15 of target, x = 0 -> 16 of source) are ordinary content and copied intact.
+    // Margin model: the shell lies outside the cell boxes, so a barrier of a margin snapshot on the
+    // joined face (x = 0 -> 16 of the source) is ordinary content and copied intact, while the
+    // padding barriers of the padding-era target (east wall x = 15, west wall, floor) are gone.
     expect_blocks(
         TEST_COMBO_OUT_CELL,
         &[
             ([2, 2, 2], stone),
             ([COMBO_SCALE + 3, 4, 5], dirt),
-            ([15, 5, 5], barrier),
             ([COMBO_SCALE, 5, 5], barrier),
         ],
-        &[[7, 7, 7]],
+        &[[7, 7, 7], [15, 5, 5], [0, 5, 5], [5, 0, 5]],
     )
 }
 

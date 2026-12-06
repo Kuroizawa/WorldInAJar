@@ -20,7 +20,7 @@ use wiaj_core::layout;
 use wiaj_core::snapshot::{
     AIR_STATE, ComposeJob, OwnedComposePart, Section, Snapshot, section_index,
 };
-use wiaj_core::snapshot_codec;
+use wiaj_core::snapshot_codec::{self, SnapshotFormat};
 
 use crate::interior::{generator, palette, scanner, world};
 use crate::state::{self, ActiveComposeJob, CachedSnapshot};
@@ -38,16 +38,42 @@ pub(crate) fn cell_file(cell: i32) -> String {
     format!("{}/{cell}.wjs", storage::CELLS_DIR)
 }
 
+/// Resolves the [`CellGeo`] for `cell` from `repo` using lock-free layout parameters.
+///
+/// Only briefly locks `repo`; safe to call outside the `snapshots` lock.
+fn resolve_geo_for_cell(cell: i32) -> Option<CellGeo> {
+    let layout = generator::active_layout();
+    state::with_repo(|repo| {
+        repo.by_cell(cell)
+            .map(|rec| CellGeo::from_record_with_layout(rec, layout.stride, layout.gap, layout.base_y))
+    })
+    .flatten()
+}
+
 /// Ensures `cell`'s snapshot is present in the in-memory cache if a file exists on disk.
 ///
 /// Returns `true` if `cell` is now in the cache, `false` if no file exists (or the file was
 /// corrupt and quarantined). Never holds `snapshots` across disk I/O or host palette calls.
 pub(crate) fn ensure_loaded(cell: i32) -> bool {
+    ensure_loaded_with_geo(cell, None)
+}
+
+/// Like [`ensure_loaded`], with an optional [`CellGeo`] hint used when stripping legacy `WJS1`
+/// padding-shell barriers on load (Plan 15 Stage B).
+///
+/// Callers that already hold a `CellGeo` (such as [`generate`], [`compose_into`], or
+/// `materialize`) pass `Some(geo)` so `WJS1` stripping works even when `cell` is no longer in
+/// `repo` (for example during crash recovery) or inside re-entrant chunk generation.
+pub(crate) fn ensure_loaded_with_geo(cell: i32, geo_hint: Option<&CellGeo>) -> bool {
     let status = state::with_snapshots(|cache| {
         if let Some(entry) = cache.entries.get_mut(&cell) {
             cache.access_clock = cache.access_clock.wrapping_add(1);
             entry.last_access = cache.access_clock;
-            return LoadStatus::Cached;
+            return if entry.needs_strip {
+                LoadStatus::NeedsStrip
+            } else {
+                LoadStatus::Cached
+            };
         }
         if cache.loading.contains(&cell) {
             return LoadStatus::InProgress;
@@ -60,14 +86,46 @@ pub(crate) fn ensure_loaded(cell: i32) -> bool {
     match status {
         LoadStatus::Cached => return true,
         LoadStatus::InProgress => return false,
+        LoadStatus::NeedsStrip => {
+            if let Some(geo) = geo_hint.cloned().or_else(|| resolve_geo_for_cell(cell))
+                && let Some(barrier) = generator::resolve_barrier_state()
+            {
+                let min_y = generator::interior_min_y();
+                let max_y = generator::interior_max_y().saturating_sub(1);
+                let stripped = state::with_snapshots(|cache| {
+                    let entry = cache.entries.get_mut(&cell)?;
+                    if !entry.needs_strip {
+                        return None;
+                    }
+                    let count = wiaj_core::legacy_shell::strip_padding_barriers(
+                        &mut entry.snapshot,
+                        &geo,
+                        barrier,
+                        min_y,
+                        max_y,
+                    );
+                    entry.snapshot.mark_dirty();
+                    entry.force_save = true;
+                    entry.needs_strip = false;
+                    Some(count)
+                })
+                .flatten();
+                if let Some(count) = stripped {
+                    debug!(
+                        "migrated deferred WJS1 snapshot cell={cell} stripped_barriers={count}"
+                    );
+                }
+            }
+            return true;
+        }
         LoadStatus::NeedRead => {}
     }
 
     let rel = cell_file(cell);
     let loaded = match storage::read_bytes(&rel) {
         Ok(None) => None,
-        Ok(Some(bytes)) => match snapshot_codec::decode(&bytes, &palette::string_to_state) {
-            Ok((snap, unknown)) => {
+        Ok(Some(bytes)) => match snapshot_codec::decode_with_format(&bytes, &palette::string_to_state) {
+            Ok((mut snap, unknown, format)) => {
                 if !unknown.is_empty() {
                     warn!(
                         "Snapshot {rel} contained {} unknown block state(s) decoded as air: {:?}",
@@ -75,7 +133,34 @@ pub(crate) fn ensure_loaded(cell: i32) -> bool {
                         unknown
                     );
                 }
-                Some(snap)
+                let (force_save, needs_strip) = match format {
+                    SnapshotFormat::V2 => (false, false),
+                    SnapshotFormat::V1 => {
+                        if let Some(geo) = geo_hint.cloned().or_else(|| resolve_geo_for_cell(cell))
+                            && let Some(barrier) = generator::resolve_barrier_state()
+                        {
+                            let min_y = generator::interior_min_y();
+                            let max_y = generator::interior_max_y().saturating_sub(1);
+                            let count = wiaj_core::legacy_shell::strip_padding_barriers(
+                                &mut snap,
+                                &geo,
+                                barrier,
+                                min_y,
+                                max_y,
+                            );
+                            snap.mark_dirty();
+                            debug!(
+                                "migrated WJS1 snapshot cell={cell} stripped_barriers={count}"
+                            );
+                            (true, false)
+                        } else {
+                            // Keep unstripped flag so we strip as soon as geo & barrier are known;
+                            // never mark dirty until stripped so V1 is not prematurely saved as V2.
+                            (false, true)
+                        }
+                    }
+                };
+                Some((snap, force_save, needs_strip))
             }
             Err(err) => {
                 let moved = match storage::quarantine(&rel) {
@@ -98,14 +183,15 @@ pub(crate) fn ensure_loaded(cell: i32) -> bool {
     let now = state::current_tick();
     let present = state::with_snapshots(|cache| {
         cache.loading.remove(&cell);
-        if let Some(snap) = loaded {
+        if let Some((snap, force_save, needs_strip)) = loaded {
             cache.access_clock = cache.access_clock.wrapping_add(1);
             let access = cache.access_clock;
             cache.entries.entry(cell).or_insert(CachedSnapshot {
                 snapshot: snap,
                 last_access: access,
                 last_saved_tick: now,
-                force_save: false,
+                force_save,
+                needs_strip,
             });
             true
         } else {
@@ -122,6 +208,7 @@ pub(crate) fn ensure_loaded(cell: i32) -> bool {
 
 enum LoadStatus {
     Cached,
+    NeedsStrip,
     InProgress,
     NeedRead,
 }
@@ -131,6 +218,29 @@ enum LoadStatus {
 /// **Contract (R2):** `f` must NOT call any Pumpkin host function or perform file I/O.
 pub fn with_snapshot<R>(cell: i32, f: impl FnOnce(Option<&Snapshot>) -> R) -> R {
     let _ = ensure_loaded(cell);
+    state::with_snapshots_opt(|cache_opt| match cache_opt {
+        Some(cache) => {
+            if let Some(entry) = cache.entries.get_mut(&cell) {
+                cache.access_clock = cache.access_clock.wrapping_add(1);
+                entry.last_access = cache.access_clock;
+                f(Some(&entry.snapshot))
+            } else {
+                f(None)
+            }
+        }
+        None => f(None),
+    })
+}
+
+/// Like [`with_snapshot`], passing `geo` as a hint for `WJS1` padding-shell stripping on load.
+///
+/// **Contract (R2):** `f` must NOT call any Pumpkin host function or perform file I/O.
+pub fn with_snapshot_for_geo<R>(
+    cell: i32,
+    geo: &CellGeo,
+    f: impl FnOnce(Option<&Snapshot>) -> R,
+) -> R {
+    let _ = ensure_loaded_with_geo(cell, Some(geo));
     state::with_snapshots_opt(|cache_opt| match cache_opt {
         Some(cache) => {
             if let Some(entry) = cache.entries.get_mut(&cell) {
@@ -164,6 +274,7 @@ pub fn with_snapshot_mut<R>(
             last_access: access,
             last_saved_tick: now,
             force_save: false,
+            needs_strip: false,
         });
         entry.last_access = access;
         f(&mut entry.snapshot)
@@ -190,6 +301,7 @@ pub fn put(cell: i32, mut snapshot: Snapshot) {
                 last_access: access,
                 last_saved_tick: now,
                 force_save: true,
+                needs_strip: false,
             },
         );
     });
@@ -282,7 +394,8 @@ fn evict_if_needed() {
             let victim = cache
                 .entries
                 .iter()
-                .filter(|(cell, _)| !occupied.contains(cell))
+                // (an unstripped WJS1 snapshot stays in memory until it is stripped and saved)
+                .filter(|(cell, entry)| !occupied.contains(cell) && !entry.needs_strip)
                 .min_by_key(|(_, entry)| entry.last_access)
                 .map(|(&cell, entry)| (cell, entry.snapshot.is_dirty(), entry.snapshot.version()));
 
@@ -334,6 +447,7 @@ pub fn flush_dirty(force: bool) {
     let any_due = state::with_snapshots(|cache| {
         cache.entries.values().any(|e| {
             e.snapshot.is_dirty()
+                && !e.needs_strip
                 && (force
                     || e.force_save
                     || now.saturating_sub(e.last_saved_tick) >= SNAPSHOT_SAVE_DEBOUNCE_TICKS)
@@ -350,6 +464,7 @@ pub fn flush_dirty(force: bool) {
             .iter()
             .filter(|(_, e)| {
                 e.snapshot.is_dirty()
+                    && !e.needs_strip
                     && (force
                         || e.force_save
                         || now.saturating_sub(e.last_saved_tick) >= SNAPSHOT_SAVE_DEBOUNCE_TICKS)
@@ -433,7 +548,7 @@ pub fn generate(
         return;
     };
 
-    if !ensure_loaded(cell) {
+    if !ensure_loaded_with_geo(cell, Some(geo)) {
         return;
     }
 
@@ -556,15 +671,28 @@ pub fn generate(
                 if st == AIR_STATE {
                     continue;
                 }
-                // Fill clipped to each overlapping assembly cell's full room box (margin shell is outside).
+                // Fill clipped to each overlapping assembly cell's full room box (margin shell is
+                // outside), skipping any Z7 floor/top cap layer that holds the barrier shell.
                 for &ac in geo.assembly.cells() {
                     let Some((bx0, by0, bz0, bx1, by1, bz1)) = cell_world_box(geo, ac) else {
                         continue;
                     };
                     let fx0 = ix0.max(bx0);
                     let fx1 = ix1.min(bx1);
-                    let fy0 = iy0.max(by0);
-                    let fy1 = iy1.min(by1);
+                    let mut fy0 = iy0.max(by0);
+                    let mut fy1 = iy1.min(by1);
+                    if fy0 == min_y
+                        && by0 <= min_y
+                        && !geo.assembly.contains(ac.x, ac.y.saturating_sub(1), ac.z)
+                    {
+                        fy0 = fy0.saturating_add(1);
+                    }
+                    if fy1 == max_y
+                        && by1 >= max_y
+                        && !geo.assembly.contains(ac.x, ac.y.saturating_add(1), ac.z)
+                    {
+                        fy1 = fy1.saturating_sub(1);
+                    }
                     let fz0 = iz0.max(bz0);
                     let fz1 = iz1.min(bz1);
                     if fx0 > fx1 || fy0 > fy1 || fz0 > fz1 {
@@ -618,6 +746,9 @@ pub fn generate(
                             }
                             let ac_x = rel_x / s;
                             if !geo.assembly.contains(ac_x, ac_y, ac_z) {
+                                continue;
+                            }
+                            if wiaj_core::boundary::is_cap_shell(geo, wx, wy, wz, min_y, max_y) {
                                 continue;
                             }
                             if let Ok(chunk_lx) = u8::try_from(wx - chunk_min_x)
@@ -688,7 +819,7 @@ pub fn compose_into(
 
     let mut owned_parts = Vec::with_capacity(sources.len());
     for src in sources {
-        let snap = with_snapshot(src.cell, |opt| {
+        let snap = with_snapshot_for_geo(src.cell, &src.source_geo, |opt| {
             opt.cloned()
                 .unwrap_or_else(|| Snapshot::new(src.source_geo.scale))
         });

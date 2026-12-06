@@ -1,6 +1,7 @@
-//! Binary codec (`WJS1`) and canonical block-state string helpers for [`Snapshot`].
+//! Binary codec (`WJS1` / `WJS2`) and canonical block-state string helpers for [`Snapshot`].
 //!
-//! Plan 04 Requirements A4 and D4 (`block_entities`).
+//! Plan 04 Requirements A4 and D4 (`block_entities`), upgraded to `WJS2` in Plan 15 Stage B
+//! (margin shell; `WJS1` files are still decoded and stripped on load).
 //!
 //! Numeric block state ids are **never** written to disk: the file stores a palette of canonical
 //! block state strings (`minecraft:oak_stairs[facing=east,half=bottom]`, properties sorted by key)
@@ -11,8 +12,20 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::error::CoreError;
 use crate::snapshot::{AIR_STATE, SECTION_VOLUME, Section, Snapshot};
 
-/// File magic header for World in a Jar Snapshot format v1.
-pub const MAGIC: [u8; 4] = *b"WJS1";
+/// File magic header for legacy World in a Jar Snapshot format v1 (padding-shell era).
+pub const MAGIC_V1: [u8; 4] = *b"WJS1";
+
+/// File magic header for World in a Jar Snapshot format v2 (margin-shell era).
+pub const MAGIC: [u8; 4] = *b"WJS2";
+
+/// Wire format version observed when decoding a snapshot file.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotFormat {
+    /// Legacy padding-shell era snapshot (`WJS1`); padding barriers must be stripped on load.
+    V1,
+    /// Margin-shell era snapshot (`WJS2`); never stripped on load.
+    V2,
+}
 
 const KIND_UNIFORM: u8 = 0;
 const KIND_RLE: u8 = 1;
@@ -112,12 +125,26 @@ pub fn parse_block_state(raw: &str) -> Result<ParsedBlockState<'_>, CoreError> {
     Ok((name, props))
 }
 
-/// Encodes `snapshot` into the binary `WJS1` format using `state_to_str` to translate runtime
+/// Encodes `snapshot` into the binary `WJS2` format using `state_to_str` to translate runtime
 /// block state ids into canonical block state strings.
 ///
 /// Any runtime state id that `state_to_str` cannot resolve maps to `"minecraft:air"`.
 #[must_use]
 pub fn encode(snapshot: &Snapshot, state_to_str: &dyn Fn(u16) -> Option<String>) -> Vec<u8> {
+    encode_with_magic(snapshot, state_to_str, MAGIC)
+}
+
+/// Encodes `snapshot` with the legacy `WJS1` magic header (for migration tests and selftests).
+#[must_use]
+pub fn encode_v1(snapshot: &Snapshot, state_to_str: &dyn Fn(u16) -> Option<String>) -> Vec<u8> {
+    encode_with_magic(snapshot, state_to_str, MAGIC_V1)
+}
+
+fn encode_with_magic(
+    snapshot: &Snapshot,
+    state_to_str: &dyn Fn(u16) -> Option<String>,
+    magic: [u8; 4],
+) -> Vec<u8> {
     let mut palette_strings: Vec<String> = Vec::new();
     let mut string_to_pidx: HashMap<String, u32> = HashMap::new();
     let mut state_to_pidx: HashMap<u16, u32> = HashMap::new();
@@ -142,7 +169,7 @@ pub fn encode(snapshot: &Snapshot, state_to_str: &dyn Fn(u16) -> Option<String>)
         let pidx = if let Some(&existing) = string_to_pidx.get(&s) {
             existing
         } else {
-            let next = palette_strings.len() as u32;
+            let next = u32::try_from(palette_strings.len()).unwrap_or(u32::MAX);
             palette_strings.push(s.clone());
             string_to_pidx.insert(s, next);
             next
@@ -172,20 +199,23 @@ pub fn encode(snapshot: &Snapshot, state_to_str: &dyn Fn(u16) -> Option<String>)
     }
 
     let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&magic);
     let scale_u32 = u32::try_from(snapshot.scale().max(1)).unwrap_or(1);
     write_varint(&mut out, scale_u32);
 
     // File-level string palette.
-    write_varint(&mut out, palette_strings.len() as u32);
+    write_varint(
+        &mut out,
+        u32::try_from(palette_strings.len()).unwrap_or(u32::MAX),
+    );
     for s in &palette_strings {
         let bytes = s.as_bytes();
-        write_varint(&mut out, bytes.len() as u32);
+        write_varint(&mut out, u32::try_from(bytes.len()).unwrap_or(u32::MAX));
         out.extend_from_slice(bytes);
     }
 
     // Sections.
-    write_varint(&mut out, keys.len() as u32);
+    write_varint(&mut out, u32::try_from(keys.len()).unwrap_or(u32::MAX));
     let mut unpack_buf = [AIR_STATE; SECTION_VOLUME];
     for &key in &keys {
         let Some(sec) = snapshot.section(key) else {
@@ -222,7 +252,7 @@ pub fn encode(snapshot: &Snapshot, state_to_str: &dyn Fn(u16) -> Option<String>)
                 }
                 runs.push((cur_len, cur_pidx));
 
-                write_varint(&mut out, runs.len() as u32);
+                write_varint(&mut out, u32::try_from(runs.len()).unwrap_or(u32::MAX));
                 for (run_len, pidx) in runs {
                     write_varint(&mut out, run_len);
                     write_varint(&mut out, pidx);
@@ -232,19 +262,22 @@ pub fn encode(snapshot: &Snapshot, state_to_str: &dyn Fn(u16) -> Option<String>)
     }
 
     // Block entities (already sorted in BTreeMap order).
-    write_varint(&mut out, snapshot.block_entities.len() as u32);
+    write_varint(
+        &mut out,
+        u32::try_from(snapshot.block_entities.len()).unwrap_or(u32::MAX),
+    );
     for (pos, nbt) in &snapshot.block_entities {
         write_zigzag_i32(&mut out, pos[0]);
         write_zigzag_i32(&mut out, pos[1]);
         write_zigzag_i32(&mut out, pos[2]);
-        write_varint(&mut out, nbt.len() as u32);
+        write_varint(&mut out, u32::try_from(nbt.len()).unwrap_or(u32::MAX));
         out.extend_from_slice(nbt);
     }
 
     out
 }
 
-/// Decodes a binary `WJS1` snapshot, resolving block state strings via `str_to_state`.
+/// Decodes a binary `WJS1` or `WJS2` snapshot, resolving block state strings via `str_to_state`.
 ///
 /// Unknown block state strings decode as air (`0`) and are returned (deduplicated, in order of
 /// appearance) in the second tuple element rather than failing the load.
@@ -254,11 +287,26 @@ pub fn decode(
     input: &[u8],
     str_to_state: &dyn Fn(&str) -> Option<u16>,
 ) -> Result<(Snapshot, Vec<String>), CoreError> {
+    let (snap, unknown, _format) = decode_with_format(input, str_to_state)?;
+    Ok((snap, unknown))
+}
+
+/// Decodes a binary `WJS1` or `WJS2` snapshot and reports which format magic was read.
+pub fn decode_with_format(
+    input: &[u8],
+    str_to_state: &dyn Fn(&str) -> Option<u16>,
+) -> Result<(Snapshot, Vec<String>, SnapshotFormat), CoreError> {
     let mut reader = Reader::new(input);
     let magic = reader.read_bytes(4)?;
-    if magic != MAGIC {
-        return Err(CoreError::Parse("invalid snapshot magic (expected WJS1)".to_owned()));
-    }
+    let format = if magic == MAGIC {
+        SnapshotFormat::V2
+    } else if magic == MAGIC_V1 {
+        SnapshotFormat::V1
+    } else {
+        return Err(CoreError::Parse(
+            "invalid snapshot magic (expected WJS1 or WJS2)".to_owned(),
+        ));
+    };
 
     let scale_u32 = reader.read_varint()?;
     let scale = i32::try_from(scale_u32)
@@ -419,7 +467,11 @@ pub fn decode(
         )));
     }
 
-    Ok((Snapshot::from_parts(scale, sections, block_entities), unknown_states))
+    Ok((
+        Snapshot::from_parts(scale, sections, block_entities),
+        unknown_states,
+        format,
+    ))
 }
 
 #[inline]
@@ -757,5 +809,29 @@ mod tests {
                 let _ = decode(&mutated, &test_str_to_state);
             }
         }
+    }
+
+    #[test]
+    fn encode_writes_wjs2_and_decode_distinguishes_v1_and_v2() {
+        let mut snap = Snapshot::new(8);
+        snap.set([1, 2, 3], 42);
+
+        let v2_bytes = encode(&snap, &test_state_to_str);
+        assert_eq!(&v2_bytes[..4], b"WJS2");
+        let (d2, unk2, fmt2) = decode_with_format(&v2_bytes, &test_str_to_state).unwrap();
+        assert_eq!(fmt2, SnapshotFormat::V2);
+        assert!(unk2.is_empty());
+        assert_eq!(d2.get([1, 2, 3]), 42);
+
+        let v1_bytes = encode_v1(&snap, &test_state_to_str);
+        assert_eq!(&v1_bytes[..4], b"WJS1");
+        let (d1, unk1, fmt1) = decode_with_format(&v1_bytes, &test_str_to_state).unwrap();
+        assert_eq!(fmt1, SnapshotFormat::V1);
+        assert!(unk1.is_empty());
+        assert_eq!(d1.get([1, 2, 3]), 42);
+
+        let mut bad = v2_bytes;
+        bad[3] = b'3';
+        assert!(decode_with_format(&bad, &test_str_to_state).is_err());
     }
 }

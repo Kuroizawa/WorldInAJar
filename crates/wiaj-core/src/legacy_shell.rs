@@ -9,9 +9,11 @@
 //! [`crate::shell::shell_fills`]).
 
 use crate::assembly::{Cell, JarAssembly};
+use crate::boundary::is_cap_shell;
 use crate::interior_geo::CellGeo;
 use crate::materialize::sample_fills;
 use crate::shell::Fill;
+use crate::snapshot::{AIR_STATE, SECTION_VOLUME, Section, Snapshot};
 
 /// Returns whether the interior block at `(local_x, local_y, local_z)` inside `cell` was part of
 /// the legacy padding barrier shell (local layer `0` or `scale - 1` on an exposed cell face).
@@ -85,6 +87,35 @@ pub fn padding_shell_fills(
     min_y: i32,
     max_y: i32,
 ) -> Vec<Fill> {
+    padding_fills_inner(geo, chunk_x, chunk_z, min_y, max_y, false)
+}
+
+/// Computes the inclusive legacy padding barrier cuboids for `geo` clipped to chunk
+/// `(chunk_x, chunk_z)` and vertical range `[min_y, max_y]` that must be **cleared** during
+/// Stage B migration: every block where [`is_padding_shell_block`] is `true` **except** Z7
+/// floor-cap (`y0 <= min_y`) and top-cap (`y1 >= max_y`) layers.
+///
+/// The returned cuboids are pairwise disjoint and their union equals
+/// `{ (x, y, z) in chunk ∩ [min_y..=max_y] : is_padding_shell_block && !is_cap_shell }`.
+#[must_use]
+pub fn padding_clear_fills(
+    geo: &CellGeo,
+    chunk_x: i32,
+    chunk_z: i32,
+    min_y: i32,
+    max_y: i32,
+) -> Vec<Fill> {
+    padding_fills_inner(geo, chunk_x, chunk_z, min_y, max_y, true)
+}
+
+fn padding_fills_inner(
+    geo: &CellGeo,
+    chunk_x: i32,
+    chunk_z: i32,
+    min_y: i32,
+    max_y: i32,
+    exclude_caps: bool,
+) -> Vec<Fill> {
     if geo.scale <= 0 || min_y > max_y {
         return Vec::new();
     }
@@ -138,7 +169,10 @@ pub fn padding_shell_fills(
         let neg_z = !geo.assembly.contains(cell.x, cell.y, cell.z.wrapping_sub(1));
         let pos_z = !geo.assembly.contains(cell.x, cell.y, cell.z.wrapping_add(1));
 
-        if neg_y {
+        let floor_capped = exclude_caps && neg_y && y0 <= clip_min_y;
+        let top_capped = exclude_caps && pos_y && y1 >= clip_max_y;
+
+        if neg_y && !floor_capped {
             push_clipped(
                 &mut fills,
                 [x0, y0, z0],
@@ -151,7 +185,7 @@ pub fn padding_shell_fills(
                 chunk_max_z,
             );
         }
-        if pos_y && !(neg_y && y0 == y1) {
+        if pos_y && !top_capped && !(neg_y && y0 == y1) {
             push_clipped(
                 &mut fills,
                 [x0, y1, z0],
@@ -165,8 +199,14 @@ pub fn padding_shell_fills(
             );
         }
 
-        let y_lo = if neg_y { y0 + 1 } else { y0 };
-        let y_hi = if pos_y { y1 - 1 } else { y1 };
+        let mut y_lo = if neg_y { y0 + 1 } else { y0 };
+        let mut y_hi = if pos_y { y1 - 1 } else { y1 };
+        if floor_capped {
+            y_lo = y_lo.max(clip_min_y + 1);
+        }
+        if top_capped {
+            y_hi = y_hi.min(clip_max_y - 1);
+        }
         if y_lo > y_hi {
             continue;
         }
@@ -236,7 +276,7 @@ pub fn padding_shell_fills(
 }
 
 /// Up to `max` deterministic world positions spread over the legacy padding shell fills of chunk
-/// `(cx, cz)`, used by Stage B migration to recognize padding-materialized chunks.
+/// `(cx, cz)`.
 #[must_use]
 pub fn padding_shell_sample(
     geo: &CellGeo,
@@ -248,6 +288,94 @@ pub fn padding_shell_sample(
 ) -> Vec<[i32; 3]> {
     let fills = padding_shell_fills(geo, cx, cz, min_y, max_y);
     sample_fills(&fills, max)
+}
+
+/// Up to `max` deterministic world positions spread over [`padding_clear_fills`] of chunk
+/// `(cx, cz)` (excluding Z7 cap layers that stay barrier after migration).
+///
+/// Used by Stage B live migration to probe whether a padding-born column still holds unmigrated
+/// padding barriers.
+#[must_use]
+pub fn padding_clear_sample(
+    geo: &CellGeo,
+    cx: i32,
+    cz: i32,
+    min_y: i32,
+    max_y: i32,
+    max: usize,
+) -> Vec<[i32; 3]> {
+    let fills = padding_clear_fills(geo, cx, cz, min_y, max_y);
+    sample_fills(&fills, max)
+}
+
+/// Strips `barrier_state` at every legacy padding-shell position of `geo` from `snap` (Plan 15
+/// Z6–Z7), turning only matching barriers into [`AIR_STATE`].
+///
+/// Preserves:
+/// - non-barrier blocks at any position,
+/// - `barrier_state` blocks at non-padding-shell positions (inside the room),
+/// - `barrier_state` blocks on a Z7 top-cap (`y1 >= world_max_y`) or floor-cap
+///   (`y0 <= world_min_y`) layer.
+///
+/// Returns the number of blocks cleared to air.
+pub fn strip_padding_barriers(
+    snap: &mut Snapshot,
+    geo: &CellGeo,
+    barrier_state: u16,
+    world_min_y: i32,
+    world_max_y: i32,
+) -> u64 {
+    if geo.scale <= 0 || barrier_state == AIR_STATE || world_min_y > world_max_y {
+        return 0;
+    }
+    let keys: Vec<[i16; 3]> = snap.sections().keys().copied().collect();
+    let mut states = [AIR_STATE; SECTION_VOLUME];
+    let mut cleared = 0u64;
+
+    for key in keys {
+        let contains_barrier = match snap.section(key) {
+            Some(Section::Uniform(st)) => *st == barrier_state,
+            Some(Section::Paletted { palette, .. }) => palette.contains(&barrier_state),
+            None => false,
+        };
+        if !contains_barrier {
+            continue;
+        }
+        let Some(section) = snap.section(key) else {
+            continue;
+        };
+        section.unpack_into(&mut states);
+
+        let base_x = i64::from(geo.min[0]) + (i64::from(key[0]) << 4);
+        let base_y = i64::from(geo.min[1]) + (i64::from(key[1]) << 4);
+        let base_z = i64::from(geo.min[2]) + (i64::from(key[2]) << 4);
+
+        let mut modified = false;
+        for (i, slot) in states.iter_mut().enumerate() {
+            if *slot != barrier_state {
+                continue;
+            }
+            let x = base_x + i64::try_from(i & 15).unwrap_or(0);
+            let y = base_y + i64::try_from(i >> 8).unwrap_or(0);
+            let z = base_z + i64::try_from((i >> 4) & 15).unwrap_or(0);
+            let (Ok(wx), Ok(wy), Ok(wz)) =
+                (i32::try_from(x), i32::try_from(y), i32::try_from(z))
+            else {
+                continue;
+            };
+            if is_padding_shell_block(geo, wx, wy, wz)
+                && !is_cap_shell(geo, wx, wy, wz, world_min_y, world_max_y)
+            {
+                *slot = AIR_STATE;
+                cleared = cleared.saturating_add(1);
+                modified = true;
+            }
+        }
+        if modified {
+            snap.replace_section(key, &states);
+        }
+    }
+    cleared
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -300,6 +428,8 @@ mod tests {
     use std::collections::HashSet;
 
     const SCALE: i32 = 5;
+    const BARRIER: u16 = 9_999;
+    const STONE: u16 = 1;
 
     // Ported from InteriorBoundaryTest.java:13-22
     #[test]
@@ -402,5 +532,175 @@ mod tests {
         for p in sample {
             assert!(is_padding_shell_block(&geo, p[0], p[1], p[2]));
         }
+    }
+
+    #[test]
+    fn padding_clear_fills_exclude_top_cap_and_floor_cap_layers() {
+        // Top-capped single cell: y in 312..=319 with world_max_y = 319.
+        let top_geo = CellGeo {
+            min: [0, 312, 0],
+            scale: 8,
+            assembly: JarAssembly::single(),
+        };
+        let fills = padding_clear_fills(&top_geo, 0, 0, -64, 319);
+        let mut actual = HashSet::new();
+        for f in &fills {
+            for x in f.min[0]..=f.max[0] {
+                for y in f.min[1]..=f.max[1] {
+                    for z in f.min[2]..=f.max[2] {
+                        assert!(actual.insert((x, y, z)), "overlap at ({x},{y},{z})");
+                    }
+                }
+            }
+        }
+        let mut expected = HashSet::new();
+        for x in 0..8 {
+            for y in 312..320 {
+                for z in 0..8 {
+                    if is_padding_shell_block(&top_geo, x, y, z)
+                        && !is_cap_shell(&top_geo, x, y, z, -64, 319)
+                    {
+                        expected.insert((x, y, z));
+                    }
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+        assert!(!actual.contains(&(0, 319, 0)), "top-cap corner must not be cleared");
+        assert!(!actual.contains(&(4, 319, 4)), "top-cap interior must not be cleared");
+        assert!(actual.contains(&(4, 312, 4)), "non-cap floor must be cleared");
+
+        // Floor-capped single cell: y in -64..=-57 with world_min_y = -64.
+        let floor_geo = CellGeo {
+            min: [0, -64, 0],
+            scale: 8,
+            assembly: JarAssembly::single(),
+        };
+        let floor_fills = padding_clear_fills(&floor_geo, 0, 0, -64, 319);
+        let mut floor_actual = HashSet::new();
+        for f in &floor_fills {
+            for x in f.min[0]..=f.max[0] {
+                for y in f.min[1]..=f.max[1] {
+                    for z in f.min[2]..=f.max[2] {
+                        assert!(floor_actual.insert((x, y, z)));
+                    }
+                }
+            }
+        }
+        let mut floor_expected = HashSet::new();
+        for x in 0..8 {
+            for y in -64..-56 {
+                for z in 0..8 {
+                    if is_padding_shell_block(&floor_geo, x, y, z)
+                        && !is_cap_shell(&floor_geo, x, y, z, -64, 319)
+                    {
+                        floor_expected.insert((x, y, z));
+                    }
+                }
+            }
+        }
+        assert_eq!(floor_actual, floor_expected);
+        assert!(!floor_actual.contains(&(0, -64, 0)));
+        assert!(floor_actual.contains(&(4, -57, 4)));
+    }
+
+    #[test]
+    fn strip_padding_barriers_strips_only_non_cap_padding_barriers_and_is_idempotent() {
+        let geo = CellGeo {
+            min: [0, 64, 0],
+            scale: 8,
+            assembly: JarAssembly::new(vec![JarPart::new(0, 0, 0, 2, 1, 1).unwrap()]).unwrap(),
+        };
+        let mut snap = Snapshot::new(8);
+        // Fill all padding-shell positions with BARRIER.
+        for x in 0..16 {
+            for y in 0..8 {
+                for z in 0..8 {
+                    if is_padding_shell_block(&geo, x, 64 + y, z) {
+                        snap.set([x, y, z], BARRIER);
+                    }
+                }
+            }
+        }
+        // Non-barrier block at a padding position (preserved).
+        snap.set([0, 4, 4], STONE);
+        // Barrier placed intentionally inside the room (preserved).
+        snap.set([3, 3, 3], BARRIER);
+        // Barrier on the shared joint between cell (0,0,0) and (1,0,0) (preserved: not padding shell).
+        snap.set([7, 3, 3], BARRIER);
+        // Regular room block.
+        snap.set([2, 1, 2], STONE);
+
+        let stripped = strip_padding_barriers(&mut snap, &geo, BARRIER, -64, 319);
+        assert!(stripped > 0);
+        // Old padding barriers are now air.
+        assert_eq!(snap.get([0, 0, 0]), AIR_STATE);
+        assert_eq!(snap.get([15, 7, 7]), AIR_STATE);
+        assert_eq!(snap.get([4, 0, 4]), AIR_STATE);
+        assert_eq!(snap.get([10, 7, 4]), AIR_STATE);
+        // Preserved blocks remain untouched.
+        assert_eq!(snap.get([0, 4, 4]), STONE);
+        assert_eq!(snap.get([3, 3, 3]), BARRIER);
+        assert_eq!(snap.get([7, 3, 3]), BARRIER);
+        assert_eq!(snap.get([2, 1, 2]), STONE);
+        // Idempotent: second strip clears 0 blocks.
+        assert_eq!(strip_padding_barriers(&mut snap, &geo, BARRIER, -64, 319), 0);
+    }
+
+    #[test]
+    fn strip_padding_barriers_keeps_top_cap_and_floor_cap_barriers() {
+        // Top-cap jar: y = 312..=319 (world_max_y = 319).
+        let top_geo = CellGeo {
+            min: [0, 312, 0],
+            scale: 8,
+            assembly: JarAssembly::single(),
+        };
+        let mut snap = Snapshot::new(8);
+        for x in 0..8 {
+            for y in 0..8 {
+                for z in 0..8 {
+                    if is_padding_shell_block(&top_geo, x, 312 + y, z) {
+                        snap.set([x, y, z], BARRIER);
+                    }
+                }
+            }
+        }
+        let stripped = strip_padding_barriers(&mut snap, &top_geo, BARRIER, -64, 319);
+        // Total padding blocks = 8^3 - 6^3 = 296; top cap layer = 8*8 = 64 kept -> 232 stripped.
+        assert_eq!(stripped, 232);
+        // Every block on local y = 7 (world y = 319) is kept as BARRIER.
+        for x in 0..8 {
+            for z in 0..8 {
+                assert_eq!(snap.get([x, 7, z]), BARRIER, "top cap ({x},7,{z})");
+            }
+        }
+        // Floor (local y = 0) and side walls below top cap are stripped to air.
+        assert_eq!(snap.get([4, 0, 4]), AIR_STATE);
+        assert_eq!(snap.get([0, 3, 4]), AIR_STATE);
+
+        // Floor-cap jar: y = -64..=-57 (world_min_y = -64).
+        let floor_geo = CellGeo {
+            min: [0, -64, 0],
+            scale: 8,
+            assembly: JarAssembly::single(),
+        };
+        let mut floor_snap = Snapshot::new(8);
+        for x in 0..8 {
+            for y in 0..8 {
+                for z in 0..8 {
+                    if is_padding_shell_block(&floor_geo, x, -64 + y, z) {
+                        floor_snap.set([x, y, z], BARRIER);
+                    }
+                }
+            }
+        }
+        let floor_stripped = strip_padding_barriers(&mut floor_snap, &floor_geo, BARRIER, -64, 319);
+        assert_eq!(floor_stripped, 232);
+        for x in 0..8 {
+            for z in 0..8 {
+                assert_eq!(floor_snap.get([x, 0, z]), BARRIER, "floor cap ({x},0,{z})");
+            }
+        }
+        assert_eq!(floor_snap.get([4, 7, 4]), AIR_STATE);
     }
 }

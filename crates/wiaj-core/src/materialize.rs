@@ -16,14 +16,17 @@
 //! afterwards from the shell plan and the snapshot ([`ChunkJob`]). Everything here is pure; the
 //! plugin performs the host calls.
 
-use crate::boundary::is_margin_shell;
+use crate::boundary::{is_cap_shell, is_margin_shell, is_margin_shell_in_world};
 use crate::error::CoreError;
 use crate::interior_geo::CellGeo;
+use crate::legacy_shell;
 use crate::shell::{self, Fill};
 use crate::snapshot::{AIR_STATE, SECTION_VOLUME, Snapshot};
 
-/// Magic of a `cells/<cell>.wjm` materialization file.
-const MAP_MAGIC: &[u8; 4] = b"WJM1";
+/// Magic of a legacy `cells/<cell>.wjm` materialization file (padding-shell era).
+const MAP_MAGIC_V1: &[u8; 4] = b"WJM1";
+/// Magic of a `cells/<cell>.wjm2` materialization file (margin-shell era).
+const MAP_MAGIC_V2: &[u8; 4] = b"WJM2";
 /// Upper bound on the chunk columns of one cell map (a 320-block stride is 21 chunks wide).
 const MAX_MAP_SIDE: u32 = 256;
 
@@ -68,6 +71,20 @@ pub fn view_reach_warning(
 #[must_use]
 pub fn is_shell_block(geo: &CellGeo, x: i32, y: i32, z: i32) -> bool {
     is_margin_shell(geo, x, y, z)
+}
+
+/// Whether the world block `(x, y, z)` is part of `geo`'s barrier shell within inclusive world
+/// vertical bounds `[min_y, max_y]`, including Z7 top-cap / floor-cap layers.
+#[must_use]
+pub fn is_shell_block_in_world(
+    geo: &CellGeo,
+    x: i32,
+    y: i32,
+    z: i32,
+    min_y: i32,
+    max_y: i32,
+) -> bool {
+    is_margin_shell_in_world(geo, x, y, z, min_y, max_y)
 }
 
 /// Whether any assembly cell box (room/content) of `geo` overlaps chunk column `(cx, cz)`.
@@ -184,10 +201,19 @@ pub struct MaterialMap {
 }
 
 impl MaterialMap {
-    /// An empty map (nothing materialized) covering `geo`'s bounding shell chunk range.
+    /// An empty map (nothing materialized) covering `geo`'s bounding shell chunk range (`WJM2`).
     #[must_use]
     pub fn for_geo(geo: &CellGeo) -> Self {
-        let (cx0, cz0, cx1, cz1) = geo.shell_chunk_range();
+        Self::for_range(geo.shell_chunk_range())
+    }
+
+    /// An empty map covering `geo`'s legacy content-only chunk range (`WJM1`).
+    #[must_use]
+    pub fn for_geo_legacy(geo: &CellGeo) -> Self {
+        Self::for_range(geo.chunk_range())
+    }
+
+    fn for_range((cx0, cz0, cx1, cz1): (i32, i32, i32, i32)) -> Self {
         let width = u32::try_from(i64::from(cx1) - i64::from(cx0) + 1).unwrap_or(0);
         let height = u32::try_from(i64::from(cz1) - i64::from(cz0) + 1).unwrap_or(0);
         let width = width.min(MAX_MAP_SIDE);
@@ -204,10 +230,19 @@ impl MaterialMap {
         }
     }
 
-    /// Whether this map was built for exactly `geo`'s shell chunk range.
+    /// Whether this map was built for exactly `geo`'s shell chunk range (`WJM2`).
     #[must_use]
     pub fn fits(&self, geo: &CellGeo) -> bool {
-        let fresh = Self::for_geo(geo);
+        self.fits_other(&Self::for_geo(geo))
+    }
+
+    /// Whether this map was built for exactly `geo`'s legacy content chunk range (`WJM1`).
+    #[must_use]
+    pub fn fits_legacy(&self, geo: &CellGeo) -> bool {
+        self.fits_other(&Self::for_geo_legacy(geo))
+    }
+
+    fn fits_other(&self, fresh: &Self) -> bool {
         self.cx0 == fresh.cx0
             && self.cz0 == fresh.cz0
             && self.width == fresh.width
@@ -282,11 +317,21 @@ impl MaterialMap {
         self.dirty = false;
     }
 
-    /// Serializes the map: `WJM1`, `cx0`, `cz0` (`i32` LE), `width`, `height` (`u16` LE), bitmap.
+    /// Serializes the map: `WJM2`, `cx0`, `cz0` (`i32` LE), `width`, `height` (`u16` LE), bitmap.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with_magic(MAP_MAGIC_V2)
+    }
+
+    /// Serializes the map with legacy `WJM1` magic (for migration tests and selftests).
+    #[must_use]
+    pub fn encode_v1(&self) -> Vec<u8> {
+        self.encode_with_magic(MAP_MAGIC_V1)
+    }
+
+    fn encode_with_magic(&self, magic: &[u8; 4]) -> Vec<u8> {
         let mut out = Vec::with_capacity(16usize.saturating_add(self.bits.len()));
-        out.extend_from_slice(MAP_MAGIC);
+        out.extend_from_slice(magic);
         out.extend_from_slice(&self.cx0.to_le_bytes());
         out.extend_from_slice(&self.cz0.to_le_bytes());
         out.extend_from_slice(&u16::try_from(self.width).unwrap_or(u16::MAX).to_le_bytes());
@@ -295,11 +340,20 @@ impl MaterialMap {
         out
     }
 
-    /// Parses [`Self::encode`] output. Truncated or inconsistent input is an error, never a panic.
+    /// Parses [`Self::encode`] (`WJM2`) output. Truncated or inconsistent input is an error, never a panic.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        Self::decode_with_magic(bytes, MAP_MAGIC_V2)
+    }
+
+    /// Parses legacy `WJM1` output. Truncated or inconsistent input is an error, never a panic.
+    pub fn decode_v1(bytes: &[u8]) -> Result<Self, CoreError> {
+        Self::decode_with_magic(bytes, MAP_MAGIC_V1)
+    }
+
+    fn decode_with_magic(bytes: &[u8], expected_magic: &[u8; 4]) -> Result<Self, CoreError> {
         let bad = |why: &str| CoreError::Parse(format!("materialization map: {why}"));
         let header = bytes.get(..16).ok_or_else(|| bad("truncated header"))?;
-        if header.get(..4) != Some(MAP_MAGIC.as_slice()) {
+        if header.get(..4) != Some(expected_magic.as_slice()) {
             return Err(bad("bad magic"));
         }
         let word = |at: usize| -> Option<[u8; 4]> {
@@ -423,31 +477,98 @@ fn fill_pos(fill: &Fill, offset: u64) -> Option<[i32; 3]> {
     ])
 }
 
+/// What a materialization job must do for one chunk column (Plan 15 Stage B, inventory §2.3).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ColumnJobKind {
+    /// Normal margin-born chunk: write margin shell, then snapshot content into air.
+    Standard,
+    /// Padding-born live chunk: write margin shell, then clear non-cap padding-shell barriers to
+    /// air. Does **not** write snapshot content or block-entity NBT (live world is authoritative).
+    Migrate,
+    /// Padding-born void / unmaterialized chunk: write margin shell, clear any stray non-cap
+    /// padding barriers (protects a crashed half-generated padding chunk), then write stripped
+    /// snapshot content into air + block-entity NBT.
+    FullWithClear,
+    /// Chunk already holds the complete margin shell and no unmigrated padding barriers: mark
+    /// done in `WJM2` without writing any blocks.
+    MarkOnly,
+}
+
+/// Observed state of an unmarked chunk column used by [`classify_column`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ColumnProbe {
+    /// Whether the jar's cell index is `< margin_from` (created under the old padding model).
+    pub padding_born: bool,
+    /// Whether the jar's cell index is `< tracked_from` (created before `.wjm` tracking existed).
+    pub legacy_untracked: bool,
+    /// Whether the old `WJM1` map marked this column done.
+    pub wjm1_done: bool,
+    /// Whether every sampled non-cap padding-shell position currently holds barrier
+    /// (`false` when the column has no non-cap padding shell).
+    pub padding_all_barrier: bool,
+    /// Whether at least one sampled non-cap padding-shell position currently holds barrier.
+    pub padding_any_barrier: bool,
+    /// Whether every sampled margin-shell position currently holds barrier
+    /// (`false` when the column has no margin shell).
+    pub margin_all_barrier: bool,
+}
+
+/// Classifies an unmarked chunk column into the [`ColumnJobKind`] to run (Plan 15 Stage B,
+/// inventory §2.3).
+#[must_use]
+pub const fn classify_column(probe: ColumnProbe) -> ColumnJobKind {
+    if !probe.padding_born {
+        return if probe.legacy_untracked && probe.margin_all_barrier {
+            ColumnJobKind::MarkOnly
+        } else {
+            ColumnJobKind::Standard
+        };
+    }
+    // A padding barrier in the live column can only come from the old plugin having materialized
+    // it: the live world is then authoritative (never re-place snapshot content), whatever else
+    // the samples say.
+    if probe.wjm1_done || probe.padding_all_barrier || probe.padding_any_barrier {
+        ColumnJobKind::Migrate
+    } else if probe.margin_all_barrier {
+        ColumnJobKind::MarkOnly
+    } else {
+        ColumnJobKind::FullWithClear
+    }
+}
+
 /// One block write of a [`ChunkJob`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Write {
     /// Place the barrier at this position (always, whatever is there now).
     Shell([i32; 3]),
+    /// Clear a legacy padding-shell barrier to air (only if the live block is barrier, without
+    /// neighbour updates).
+    Clear([i32; 3]),
     /// Place `state` here, but only if the live block is air.
     Content([i32; 3], u16),
 }
 
-/// The writes that materialize one chunk column of one cell: the margin shell first, then the
-/// snapshot content (inside the cell boxes), iterated lazily so the plugin can spread them over
-/// ticks.
+/// The writes that materialize or migrate one chunk column of one cell: margin shell first,
+/// optional padding-barrier clears second, optional snapshot content third — iterated lazily so
+/// the plugin can spread them over ticks.
 #[derive(Clone, Debug)]
 pub struct ChunkJob {
+    kind: ColumnJobKind,
     fills: Vec<Fill>,
     fill_idx: usize,
     fill_off: u64,
+    clears: Vec<Fill>,
+    clear_idx: usize,
+    clear_off: u64,
     content: Vec<([i32; 3], u16)>,
     content_idx: usize,
     shell_total: u64,
+    clear_total: u64,
 }
 
 impl ChunkJob {
-    /// Plans chunk `(cx, cz)` of `geo` within `[min_y, max_y]`; `snapshot` is the cell's snapshot
-    /// (`None` = empty, shell only).
+    /// Plans a standard margin-born job for chunk `(cx, cz)` of `geo` within `[min_y, max_y]`;
+    /// `snapshot` is the cell's snapshot (`None` = empty, shell only).
     #[must_use]
     pub fn new(
         geo: &CellGeo,
@@ -457,25 +578,90 @@ impl ChunkJob {
         min_y: i32,
         max_y: i32,
     ) -> Self {
+        Self::for_kind(ColumnJobKind::Standard, geo, snapshot, cx, cz, min_y, max_y)
+    }
+
+    /// Plans chunk `(cx, cz)` of `geo` within `[min_y, max_y]` according to `kind`.
+    #[must_use]
+    pub fn for_kind(
+        kind: ColumnJobKind,
+        geo: &CellGeo,
+        snapshot: Option<&Snapshot>,
+        cx: i32,
+        cz: i32,
+        min_y: i32,
+        max_y: i32,
+    ) -> Self {
+        if kind == ColumnJobKind::MarkOnly {
+            return Self {
+                kind,
+                fills: Vec::new(),
+                fill_idx: 0,
+                fill_off: 0,
+                clears: Vec::new(),
+                clear_idx: 0,
+                clear_off: 0,
+                content: Vec::new(),
+                content_idx: 0,
+                shell_total: 0,
+                clear_total: 0,
+            };
+        }
         let fills = shell::shell_fills(geo, cx, cz, min_y, max_y);
         let shell_total = fills.iter().map(fill_volume).sum();
-        let content = snapshot
-            .map(|snap| content_blocks(geo, snap, cx, cz, min_y, max_y))
-            .unwrap_or_default();
+        let clears = match kind {
+            ColumnJobKind::Migrate | ColumnJobKind::FullWithClear => {
+                legacy_shell::padding_clear_fills(geo, cx, cz, min_y, max_y)
+            }
+            ColumnJobKind::Standard | ColumnJobKind::MarkOnly => Vec::new(),
+        };
+        let clear_total = clears.iter().map(fill_volume).sum();
+        let content = match kind {
+            ColumnJobKind::Standard | ColumnJobKind::FullWithClear => snapshot
+                .map(|snap| content_blocks(geo, snap, cx, cz, min_y, max_y))
+                .unwrap_or_default(),
+            ColumnJobKind::Migrate | ColumnJobKind::MarkOnly => Vec::new(),
+        };
         Self {
+            kind,
             fills,
             fill_idx: 0,
             fill_off: 0,
+            clears,
+            clear_idx: 0,
+            clear_off: 0,
             content,
             content_idx: 0,
             shell_total,
+            clear_total,
         }
+    }
+
+    /// The classification this job was built for.
+    #[must_use]
+    pub const fn kind(&self) -> ColumnJobKind {
+        self.kind
+    }
+
+    /// Whether finishing this job should also queue block-entity NBT writes from the snapshot.
+    ///
+    /// Returns `false` for [`ColumnJobKind::Migrate`] (live world is authoritative) and
+    /// [`ColumnJobKind::MarkOnly`].
+    #[must_use]
+    pub const fn should_apply_block_entities(&self) -> bool {
+        matches!(self.kind, ColumnJobKind::Standard | ColumnJobKind::FullWithClear)
     }
 
     /// Shell blocks of this chunk.
     #[must_use]
     pub const fn shell_total(&self) -> u64 {
         self.shell_total
+    }
+
+    /// Legacy padding-shell clear candidates of this chunk.
+    #[must_use]
+    pub const fn clear_total(&self) -> u64 {
+        self.clear_total
     }
 
     /// Non-air snapshot blocks of this chunk (inside the cell boxes).
@@ -495,13 +681,22 @@ impl ChunkJob {
                 left = left.saturating_add(fill_volume(fill).saturating_sub(self.fill_off));
             }
         }
+        for (i, fill) in self.clears.iter().enumerate() {
+            if i > self.clear_idx {
+                left = left.saturating_add(fill_volume(fill));
+            } else if i == self.clear_idx {
+                left = left.saturating_add(fill_volume(fill).saturating_sub(self.clear_off));
+            }
+        }
         left.saturating_add(u64::try_from(self.content.len().saturating_sub(self.content_idx)).unwrap_or(0))
     }
 
     /// Whether every write was handed out.
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        self.fill_idx >= self.fills.len() && self.content_idx >= self.content.len()
+        self.fill_idx >= self.fills.len()
+            && self.clear_idx >= self.clears.len()
+            && self.content_idx >= self.content.len()
     }
 
     /// The next write, or `None` when the job is finished.
@@ -518,14 +713,26 @@ impl ChunkJob {
                 }
             }
         }
+        while let Some(fill) = self.clears.get(self.clear_idx) {
+            match fill_pos(fill, self.clear_off) {
+                Some(pos) => {
+                    self.clear_off = self.clear_off.saturating_add(1);
+                    return Some(Write::Clear(pos));
+                }
+                None => {
+                    self.clear_idx = self.clear_idx.saturating_add(1);
+                    self.clear_off = 0;
+                }
+            }
+        }
         let (pos, state) = *self.content.get(self.content_idx)?;
         self.content_idx = self.content_idx.saturating_add(1);
         Some(Write::Content(pos, state))
     }
 }
 
-/// Every non-air snapshot block of chunk column `(cx, cz)` inside the assembly room (the full cell
-/// boxes; the margin shell lies strictly outside), sorted bottom-up by section.
+/// Every non-air snapshot block of chunk column `(cx, cz)` inside the assembly room (excluding
+/// any Z7 top-cap or floor-cap shell layer), sorted bottom-up by section.
 #[must_use]
 pub fn content_blocks(
     geo: &CellGeo,
@@ -586,7 +793,7 @@ pub fn content_blocks(
             else {
                 continue;
             };
-            if !geo.contains_block(wx, wy, wz) {
+            if !geo.contains_block(wx, wy, wz) || is_cap_shell(geo, wx, wy, wz, min_y, max_y) {
                 continue;
             }
             out.push(([wx, wy, wz], state));
@@ -685,6 +892,11 @@ mod tests {
             match write {
                 Write::Shell(pos) => {
                     world.insert(pos, BARRIER);
+                }
+                Write::Clear(pos) => {
+                    if world.get(&pos).copied() == Some(BARRIER) {
+                        world.remove(&pos);
+                    }
                 }
                 Write::Content(pos, state) => {
                     let live = world.get(&pos).copied().unwrap_or(AIR_STATE);
@@ -901,6 +1113,7 @@ mod tests {
             seen += 1;
             match w {
                 Write::Shell(_) => assert!(last_shell, "shell before content"),
+                Write::Clear(_) => panic!("standard job must not emit Clear writes"),
                 Write::Content(pos, state) => {
                     last_shell = false;
                     written_content.push((pos, state));
@@ -949,7 +1162,7 @@ mod tests {
                 ((xorshift(&mut seed) % 61) as i32) * 3,
             ];
             let geo = geo_of(assembly, scale, min);
-            let (bmin, bmax) = geo.block_bounds();
+            let (_bmin, bmax) = geo.block_bounds();
             let (smin, smax) = geo.shell_bounds();
 
             // Random snapshot content, including positions at local 0 / S-1 and outside the assembly.
@@ -1040,5 +1253,251 @@ mod tests {
         let wall_job = ChunkJob::new(&geo, None, -1, 0, -64, 319);
         assert_eq!(wall_job.shell_total(), 512);
         assert_eq!(wall_job.remaining(), 512);
+    }
+
+    #[test]
+    fn wjm2_and_wjm1_codecs_are_distinct_and_validate_ranges() {
+        let geo = geo_of(JarAssembly::single(), 32, [0, 64, 0]);
+        let mut v2 = MaterialMap::for_geo(&geo);
+        v2.mark(-1, 0);
+        v2.mark(0, 0);
+        let b2 = v2.encode();
+        assert_eq!(&b2[..4], b"WJM2");
+        assert!(MaterialMap::decode(&b2).unwrap().fits(&geo));
+        assert!(MaterialMap::decode_v1(&b2).is_err());
+
+        let mut v1 = MaterialMap::for_geo_legacy(&geo);
+        v1.mark(0, 0);
+        let b1 = v1.encode_v1();
+        assert_eq!(&b1[..4], b"WJM1");
+        let dec1 = MaterialMap::decode_v1(&b1).unwrap();
+        assert!(dec1.fits_legacy(&geo));
+        assert!(!dec1.fits(&geo));
+        assert!(dec1.is_done(0, 0));
+        assert!(!dec1.is_done(-1, 0));
+        assert!(MaterialMap::decode(&b1).is_err());
+    }
+
+    #[test]
+    fn classify_column_covers_margin_born_and_padding_born_cases() {
+        // Margin-born cells ignore padding signals.
+        assert_eq!(
+            classify_column(ColumnProbe {
+                padding_born: false,
+                legacy_untracked: false,
+                wjm1_done: false,
+                padding_all_barrier: false,
+                padding_any_barrier: false,
+                margin_all_barrier: true,
+            }),
+            ColumnJobKind::Standard
+        );
+        assert_eq!(
+            classify_column(ColumnProbe {
+                padding_born: false,
+                legacy_untracked: true,
+                wjm1_done: false,
+                padding_all_barrier: false,
+                padding_any_barrier: false,
+                margin_all_barrier: true,
+            }),
+            ColumnJobKind::MarkOnly
+        );
+        assert_eq!(
+            classify_column(ColumnProbe {
+                padding_born: false,
+                legacy_untracked: true,
+                wjm1_done: false,
+                padding_all_barrier: false,
+                padding_any_barrier: false,
+                margin_all_barrier: false,
+            }),
+            ColumnJobKind::Standard
+        );
+
+        // Padding-born with WJM1 bit set -> always Migrate (even if margin shell already written).
+        assert_eq!(
+            classify_column(ColumnProbe {
+                padding_born: true,
+                legacy_untracked: false,
+                wjm1_done: true,
+                padding_all_barrier: false,
+                padding_any_barrier: false,
+                margin_all_barrier: true,
+            }),
+            ColumnJobKind::Migrate
+        );
+        // Padding-born pre-tracked_from with padding shell -> Migrate.
+        assert_eq!(
+            classify_column(ColumnProbe {
+                padding_born: true,
+                legacy_untracked: true,
+                wjm1_done: false,
+                padding_all_barrier: true,
+                padding_any_barrier: true,
+                margin_all_barrier: false,
+            }),
+            ColumnJobKind::Migrate
+        );
+        // Padding-born mid-Migrate crash (margin done, some padding barriers left) -> Migrate.
+        assert_eq!(
+            classify_column(ColumnProbe {
+                padding_born: true,
+                legacy_untracked: true,
+                wjm1_done: false,
+                padding_all_barrier: false,
+                padding_any_barrier: true,
+                margin_all_barrier: true,
+            }),
+            ColumnJobKind::Migrate
+        );
+        // Padding-born freshly generated by new generator (or already migrated) -> MarkOnly.
+        assert_eq!(
+            classify_column(ColumnProbe {
+                padding_born: true,
+                legacy_untracked: false,
+                wjm1_done: false,
+                padding_all_barrier: false,
+                padding_any_barrier: false,
+                margin_all_barrier: true,
+            }),
+            ColumnJobKind::MarkOnly
+        );
+        // Padding-born, no old map bit, a sample found a padding barrier but not all of them (a
+        // player broke some): the old plugin materialized it, the live world wins -> Migrate.
+        assert_eq!(
+            classify_column(ColumnProbe {
+                padding_born: true,
+                legacy_untracked: true,
+                wjm1_done: false,
+                padding_all_barrier: false,
+                padding_any_barrier: true,
+                margin_all_barrier: false,
+            }),
+            ColumnJobKind::Migrate
+        );
+        // Padding-born void chunk / pure-shell margin column -> FullWithClear.
+        assert_eq!(
+            classify_column(ColumnProbe {
+                padding_born: true,
+                legacy_untracked: false,
+                wjm1_done: false,
+                padding_all_barrier: false,
+                padding_any_barrier: false,
+                margin_all_barrier: false,
+            }),
+            ColumnJobKind::FullWithClear
+        );
+    }
+
+    #[test]
+    fn migrate_and_full_with_clear_jobs_order_writes_and_respect_caps() {
+        let geo = geo_of(JarAssembly::single(), 8, [0, 64, 0]);
+        let mut snap = Snapshot::new(8);
+        snap.set([2, 1, 2], 7); // old snapshot block
+        snap.set([3, 3, 3], 8); // snapshot block not present in live world
+
+        // Populate live world like a padding-era jar: padding shell + player build + room barrier.
+        let mut world: HashMap<[i32; 3], u16> = HashMap::new();
+        for x in 0..8 {
+            for y in 64..72 {
+                for z in 0..8 {
+                    if legacy_shell::is_padding_shell_block(&geo, x, y, z) {
+                        world.insert([x, y, z], BARRIER);
+                    }
+                }
+            }
+        }
+        world.insert([2, 65, 2], 55); // newer live block than snapshot
+        world.insert([4, 67, 4], BARRIER); // player-placed barrier inside room
+
+        // Run Migrate over every touching chunk.
+        for (cx, cz) in touching_chunks(&geo) {
+            let mut job = ChunkJob::for_kind(
+                ColumnJobKind::Migrate,
+                &geo,
+                Some(&snap),
+                cx,
+                cz,
+                -64,
+                319,
+            );
+            assert!(!job.should_apply_block_entities());
+            assert_eq!(job.content_total(), 0);
+            let mut phase = 0u8; // 0 = Shell, 1 = Clear
+            while let Some(w) = job.next_write() {
+                match w {
+                    Write::Shell(pos) => {
+                        assert_eq!(phase, 0, "all Shell writes must precede Clear");
+                        world.insert(pos, BARRIER);
+                    }
+                    Write::Clear(pos) => {
+                        phase = 1;
+                        if world.get(&pos).copied() == Some(BARRIER) {
+                            world.remove(&pos);
+                        }
+                    }
+                    Write::Content(_, _) => panic!("Migrate must never emit Content"),
+                }
+            }
+        }
+
+        // Old padding layers are air, margin shell is barrier, live world untouched.
+        assert_eq!(world.get(&[0, 64, 0]), None);
+        assert_eq!(world.get(&[7, 71, 7]), None);
+        assert_eq!(world.get(&[-1, 65, 2]), Some(&BARRIER));
+        assert_eq!(world.get(&[8, 65, 2]), Some(&BARRIER));
+        assert_eq!(world.get(&[2, 63, 2]), Some(&BARRIER));
+        assert_eq!(world.get(&[2, 72, 2]), Some(&BARRIER));
+        assert_eq!(world.get(&[2, 65, 2]), Some(&55), "live build preserved");
+        assert_eq!(world.get(&[4, 67, 4]), Some(&BARRIER), "room barrier preserved");
+        assert_eq!(world.get(&[3, 67, 3]), None, "Migrate must not re-place deleted snapshot blocks");
+
+        // FullWithClear writes Shell -> Clear -> Content and enables block entities.
+        let mut void_world: HashMap<[i32; 3], u16> = HashMap::new();
+        void_world.insert([0, 64, 0], BARRIER); // stray padding barrier from half-generated chunk
+        let mut fwc = ChunkJob::for_kind(
+            ColumnJobKind::FullWithClear,
+            &geo,
+            Some(&snap),
+            0,
+            0,
+            -64,
+            319,
+        );
+        assert!(fwc.should_apply_block_entities());
+        let mut phase = 0u8;
+        while let Some(w) = fwc.next_write() {
+            match w {
+                Write::Shell(pos) => {
+                    assert_eq!(phase, 0);
+                    void_world.insert(pos, BARRIER);
+                }
+                Write::Clear(pos) => {
+                    assert!(phase <= 1);
+                    phase = 1;
+                    if void_world.get(&pos).copied() == Some(BARRIER) {
+                        void_world.remove(&pos);
+                    }
+                }
+                Write::Content(pos, st) => {
+                    phase = 2;
+                    if void_world.get(&pos).copied().unwrap_or(AIR_STATE) == AIR_STATE {
+                        void_world.insert(pos, st);
+                    }
+                }
+            }
+        }
+        assert_eq!(void_world.get(&[0, 64, 0]), None, "stray padding barrier cleared");
+        assert_eq!(void_world.get(&[2, 65, 2]), Some(&7), "snapshot content restored");
+        assert_eq!(void_world.get(&[2, 63, 2]), Some(&BARRIER), "margin floor placed");
+
+        // Top-cap jar: content_blocks skips y = 319 and Migrate preserves y = 319 barrier.
+        let cap_geo = geo_of(JarAssembly::single(), 8, [0, 312, 0]);
+        let mut cap_snap = Snapshot::new(8);
+        cap_snap.set([3, 7, 3], 12); // y = 319 -> top-cap layer
+        cap_snap.set([3, 6, 3], 13); // y = 318 -> room
+        let blocks = content_blocks(&cap_geo, &cap_snap, 0, 0, -64, 319);
+        assert_eq!(blocks, vec![([3, 318, 3], 13)]);
     }
 }

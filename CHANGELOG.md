@@ -1,5 +1,49 @@
 # Changelog
 
+## 1.2.0
+
+### Changed
+
+- **The room inside a jar is the whole cell: `S x S x S`, not `(S - 2)^3`.** The one-block barrier
+  shell no longer takes a layer of the room on every side: it lies just *outside* the cell, one
+  block below the floor, one above the ceiling and one beyond each wall (like a CSS margin instead
+  of padding). With the default `jar.scale = 8` the room is 8 x 8 x 8 instead of 6 x 6 x 6; a
+  combined jar's room is the whole union of its cells. Only the faces of the jar that face the
+  outside have a shell; the joints between the jars of a combined jar stay open as before.
+  The glass seen from inside, the miniature seen from outside, the portal and exit walls, hoppers
+  on the door wall and the walk-through arrival all follow the new plane. Players still arrive
+  1.5 blocks in front of the door wall.
+- Settings that keep the shell safe: `interior.cell-gap` is at least 2 and `interior.base-y` at
+  least one above the lowest world layer (a lower value is raised with a warning on a fresh
+  layout); a jar can be 1 block shorter than the build height allows so that its ceiling shell
+  fits. A server that already stores jars keeps its layout, and a jar whose room reaches the top
+  (or bottom) of the world keeps its old outermost layer as shell there.
+
+### Migration (existing servers)
+
+Jars made with 1.1.x keep every block and every entity at the same coordinates. Nothing has to be
+done by hand and nothing is lost:
+
+- The snapshot files (`cells/<n>.wjs`) are rewritten in a new format (`WJS2`) the first time a jar
+  is read. Their old barrier layer (local layer `0` and `S - 1` of the faces that faced the
+  outside) is dropped; every other block, barriers you placed inside the room included, is kept.
+  Combining and detaching jars therefore no longer lose the blocks that stood on the old wall
+  layer.
+- A jar's interior is converted the next time somebody comes near it (the player is frozen for a
+  moment, as for any chunk the plugin prepares): the new shell is written outside the room and the
+  old barrier layers are turned into air, without block updates. Nothing else in the live world is
+  touched. Jars nobody visits stay as they are until they are visited. The old
+  `cells/<n>.wjm` files are replaced by `cells/<n>.wjm2`, and `cells/margin_from` records which
+  jars are older than this version. Do not downgrade after the first start of 1.2.0.
+- **What you will notice.** The old floor layer (one barrier layer, the floor the builds stand
+  on) becomes an empty layer: **everything built on the old floor now hangs one block above the
+  new floor**, and so do players, mobs and items standing on it (they drop one block, no damage).
+  The same layer is air along the old walls and ceiling: a window you built into the wall now
+  stands one block inside the room, and the room is 2 blocks wider on every axis. Hoppers on the
+  old door-wall layer no longer touch the portal: move them one block towards it. Beds and
+  respawn points keep their coordinates. Blocks that need a support (torches, buttons, ladders)
+  cannot have been attached to the barrier walls, so none of them is affected.
+
 ## 1.1.1
 
 ### Fixed

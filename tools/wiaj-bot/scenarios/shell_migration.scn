@@ -1,0 +1,144 @@
+# config: jar.scale=8
+# file: jars.json=fixtures/padding-era/jars.json
+# tree: plugins/data/WorldInAJar/cells=fixtures/padding-era/cells
+# tree: world/world_in_a_jar=fixtures/padding-era/world_in_a_jar
+# Plan 15 Stage B: a server saved by the padding-era plugin (commit 26ba11f, scale 8, made with
+# fixtures/padding-era/make_padding_fixture.scn) is started with the margin-shell version.
+#
+#   J0   219c58e2-... cell 0, origin 0/64/0, visited and furnished: its old padding barriers (local
+#        0 / 7) are live in the region files, its snapshot is WJS1 and cells/0.wjm marks chunk
+#        (0,0). Old room: local 1..6. The two void chunks next to it (-1,0) and (0,-1), generated
+#        long ago when nobody needed them, hold the margin slabs now.
+#   J12  0d19d7eb-... cell 2, origin 848/64/848, J1 + J2 attached (2x1x1): never visited, snapshot
+#        only (WJS1, no barrier left in it: the old compose dropped them); its chunks do not exist.
+#
+# Furniture of J0 (absolute interior blocks): gold 3/65/3, stone pillar 3/66..68/3, emerald 6/67/3
+# (the last old room layer), glass 0/67/3 (a window put into the old wall layer), chest 4/65/4,
+# redstone 5/70/5 (the last old room layer below the ceiling). Furniture of J12: diamond 851/65/851 + 851/66/851, gold 854/67/852, lapis 852/70/853.
+#
+# After the migration: the old floor / wall / ceiling layers are AIR (the room is the whole 8x8x8
+# box), the margin shell is barrier at -1 / 8, every build is where it was (one block above the new
+# floor, since the old floor layer is now an air layer) and nothing was resurrected or erased.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode creative
+
+# --- J0 (visited padding-era jar): migrate in place
+mark
+cmd jar admin enter 219c58e2-1f2a-44dc-a5c9-8801452ff67a
+expect_world_change
+expect_log "frozen at chunk" 10s
+expect_log "kind=Migrate" 10s
+expect_log "kind=FullWithClear" 10s
+expect_log "released: the chunks around them are materialized" 20s
+# the old map file is deleted once every column of the cell is migrated
+expect_log "every column is migrated; the padding-era map file was deleted" 20s
+wait 2s
+cmd jar selftest shell
+expect_log "SELFTEST OK shell_live" 10s
+cmd jar selftest content
+expect_log "SELFTEST OK content_live" 10s
+
+# the old floor, wall and ceiling layers are gone (air), the corners too
+mark
+cmd jar selftest marker 0 64 0 air
+expect_log "SELFTEST OK marker (0,64,0)" 5s
+cmd jar selftest marker 3 64 3 air
+expect_log "SELFTEST OK marker (3,64,3)" 5s
+cmd jar selftest marker 0 66 5 air
+expect_log "SELFTEST OK marker (0,66,5)" 5s
+cmd jar selftest marker 7 66 3 air
+expect_log "SELFTEST OK marker (7,66,3)" 5s
+cmd jar selftest marker 3 71 3 air
+expect_log "SELFTEST OK marker (3,71,3)" 5s
+cmd jar selftest marker 7 71 7 air
+expect_log "SELFTEST OK marker (7,71,7)" 5s
+# the margin shell stands outside the box, on all six sides
+cmd jar selftest marker 3 63 3 barrier
+expect_log "SELFTEST OK marker (3,63,3)" 5s
+cmd jar selftest marker 3 72 3 barrier
+expect_log "SELFTEST OK marker (3,72,3)" 5s
+cmd jar selftest marker -1 66 5 barrier
+expect_log "SELFTEST OK marker (-1,66,5)" 5s
+cmd jar selftest marker 8 66 3 barrier
+expect_log "SELFTEST OK marker (8,66,3)" 5s
+cmd jar selftest marker 3 66 -1 barrier
+expect_log "SELFTEST OK marker (3,66,-1)" 5s
+cmd jar selftest marker 3 66 8 barrier
+expect_log "SELFTEST OK marker (3,66,8)" 5s
+# every build is where it was and the window stayed glass (nothing can be attached to a barrier
+# block, so the old wall carried no torches)
+cmd jar selftest marker 3 65 3 gold_block
+expect_log "SELFTEST OK marker (3,65,3)" 5s
+cmd jar selftest marker 3 68 3 stone
+expect_log "SELFTEST OK marker (3,68,3)" 5s
+cmd jar selftest marker 6 67 3 emerald_block
+expect_log "SELFTEST OK marker (6,67,3)" 5s
+cmd jar selftest marker 0 67 3 glass
+expect_log "SELFTEST OK marker (0,67,3)" 5s
+cmd jar selftest marker 4 65 4 chest
+expect_log "SELFTEST OK marker (4,65,4)" 5s
+cmd jar selftest marker 5 70 5 redstone_block
+expect_log "SELFTEST OK marker (5,70,5)" 5s
+
+# --- out and in again: the scanner must not have read a barrier back into the snapshot
+cmd jar exit
+expect_world_change
+wait 2s
+cmd jar admin enter 219c58e2-1f2a-44dc-a5c9-8801452ff67a
+expect_world_change
+wait 3s
+cmd jar selftest content
+expect_log "SELFTEST OK content_live" 10s
+cmd jar selftest shell
+expect_log "SELFTEST OK shell_live" 10s
+cmd jar selftest marker 0 66 5 air
+expect_log "SELFTEST OK marker (0,66,5)" 5s
+cmd jar selftest marker 3 64 3 air
+expect_log "SELFTEST OK marker (3,64,3)" 5s
+# a barrier put into the old wall layer is content now (a WJS2 snapshot is never stripped again)
+cmd setblock 0 68 4 minecraft:barrier
+wait 6s
+cmd jar exit
+expect_world_change
+wait 2s
+cmd jar admin enter 219c58e2-1f2a-44dc-a5c9-8801452ff67a
+expect_world_change
+wait 3s
+cmd jar selftest marker 0 68 4 barrier
+expect_log "SELFTEST OK marker (0,68,4)" 5s
+cmd jar exit
+expect_world_change
+wait 1s
+
+# --- J12 (never visited, snapshot only): its chunks are generated in margin form
+mark
+cmd jar admin enter 0d19d7eb-1a45-4fed-bb48-4e0461626092
+expect_world_change
+wait 4s
+cmd jar selftest shell
+expect_log "SELFTEST OK shell_live" 15s
+cmd jar selftest content
+expect_log "SELFTEST OK content_live" 15s
+cmd jar selftest marker 851 65 851 diamond_block
+expect_log "SELFTEST OK marker (851,65,851)" 5s
+cmd jar selftest marker 851 66 851 diamond_block
+expect_log "SELFTEST OK marker (851,66,851)" 5s
+cmd jar selftest marker 854 67 852 gold_block
+expect_log "SELFTEST OK marker (854,67,852)" 5s
+cmd jar selftest marker 852 70 853 lapis_block
+expect_log "SELFTEST OK marker (852,70,853)" 5s
+cmd jar selftest marker 847 66 851 barrier
+expect_log "SELFTEST OK marker (847,66,851)" 5s
+cmd jar selftest marker 864 66 851 barrier
+expect_log "SELFTEST OK marker (864,66,851)" 5s
+cmd jar selftest marker 851 63 851 barrier
+expect_log "SELFTEST OK marker (851,63,851)" 5s
+cmd jar selftest marker 848 66 851 air
+expect_log "SELFTEST OK marker (848,66,851)" 5s
+cmd jar selftest marker 856 66 851 air
+expect_log "SELFTEST OK marker (856,66,851)" 5s
+cmd jar exit
+expect_world_change

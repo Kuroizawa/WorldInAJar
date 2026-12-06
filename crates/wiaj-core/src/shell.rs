@@ -89,32 +89,56 @@ pub fn shell_fills(
         let neg_z = !geo.assembly.contains(cell.x, cell.y, cell.z.wrapping_sub(1));
         let pos_z = !geo.assembly.contains(cell.x, cell.y, cell.z.wrapping_add(1));
 
-        // 1. Floor (-Y) and ceiling (+Y) slabs sit at y0 - 1 and y1 + 1.
+        // 1. Floor (-Y) and ceiling (+Y) slabs sit at y0 - 1 and y1 + 1, or fall back to the
+        //    Z7 cap layer at clip_min_y / clip_max_y when world vertical bounds leave no margin
+        //    room (Plan 15 Z7).
+        let mut emitted_floor_y: Option<i64> = None;
         if neg_y {
-            push_clipped(
-                &mut fills,
-                [x0, y0 - 1, z0],
-                [x1, y0 - 1, z1],
-                chunk_min_x,
-                chunk_max_x,
-                clip_min_y,
-                clip_max_y,
-                chunk_min_z,
-                chunk_max_z,
-            );
+            let floor_y = if y0 > clip_min_y {
+                Some(y0 - 1)
+            } else if y1 >= clip_min_y {
+                Some(clip_min_y)
+            } else {
+                None
+            };
+            if let Some(fy) = floor_y {
+                emitted_floor_y = Some(fy);
+                push_clipped(
+                    &mut fills,
+                    [x0, fy, z0],
+                    [x1, fy, z1],
+                    chunk_min_x,
+                    chunk_max_x,
+                    clip_min_y,
+                    clip_max_y,
+                    chunk_min_z,
+                    chunk_max_z,
+                );
+            }
         }
         if pos_y {
-            push_clipped(
-                &mut fills,
-                [x0, y1 + 1, z0],
-                [x1, y1 + 1, z1],
-                chunk_min_x,
-                chunk_max_x,
-                clip_min_y,
-                clip_max_y,
-                chunk_min_z,
-                chunk_max_z,
-            );
+            let ceil_y = if y1 < clip_max_y {
+                Some(y1 + 1)
+            } else if y0 <= clip_max_y {
+                Some(clip_max_y)
+            } else {
+                None
+            };
+            if let Some(cy) = ceil_y
+                && emitted_floor_y != Some(cy)
+            {
+                push_clipped(
+                    &mut fills,
+                    [x0, cy, z0],
+                    [x1, cy, z1],
+                    chunk_min_x,
+                    chunk_max_x,
+                    clip_min_y,
+                    clip_max_y,
+                    chunk_min_z,
+                    chunk_max_z,
+                );
+            }
         }
 
         // 2. West (-X) and East (+X) slabs sit at x0 - 1 and x1 + 1, spanning [y0..=y1] × [z0..=z1].
@@ -224,7 +248,7 @@ fn push_clipped(
 mod tests {
     use super::*;
     use crate::assembly::{JarAssembly, JarPart};
-    use crate::boundary::is_margin_shell;
+    use crate::boundary::{is_cap_shell, is_margin_shell, is_margin_shell_in_world};
     use std::collections::HashSet;
 
     fn brute_force_barriers(
@@ -247,7 +271,7 @@ mod tests {
         for x in x0..=x1 {
             for y in y0..=y1 {
                 for z in z0..=z1 {
-                    if is_margin_shell(geo, x, y, z) {
+                    if is_margin_shell_in_world(geo, x, y, z, min_y, max_y) {
                         set.insert((x, y, z));
                     }
                 }
@@ -372,12 +396,14 @@ mod tests {
             };
 
             let (cx0, cz0, cx1, cz1) = geo.shell_chunk_range();
-            // Exercise both full vertical coverage and clipped vertical windows across cases.
+            // Exercise both full vertical coverage and world-capped (Z7) windows across cases.
             let (min_y, max_y) = if case_idx % 3 == 0 {
-                (65, 64 + 3 * scale - 1)
+                (64, 64 + 3 * scale - 1)
             } else {
                 (63, 64 + 3 * scale)
             };
+            let (bmin, bmax) = geo.block_bounds();
+            let uncapped = min_y < bmin[1] && max_y > bmax[1];
 
             for cx in cx0..=cx1 {
                 for cz in cz0..=cz1 {
@@ -396,11 +422,20 @@ mod tests {
                         for x in f.min[0]..=f.max[0] {
                             for y in f.min[1]..=f.max[1] {
                                 for z in f.min[2]..=f.max[2] {
-                                    // Property (inv §6.2): no shell position lies inside any cell box.
-                                    assert!(
-                                        !geo.contains_block(x, y, z),
-                                        "case {case_idx}: shell fill overlapped room at ({x},{y},{z})"
-                                    );
+                                    // Property: no shell position lies inside any cell box unless
+                                    // it is a Z7 floor-cap / top-cap layer.
+                                    if uncapped {
+                                        assert!(
+                                            !geo.contains_block(x, y, z),
+                                            "case {case_idx}: uncapped shell fill overlapped room at ({x},{y},{z})"
+                                        );
+                                    } else {
+                                        assert!(
+                                            !geo.contains_block(x, y, z)
+                                                || is_cap_shell(&geo, x, y, z, min_y, max_y),
+                                            "case {case_idx}: shell fill overlapped non-cap room at ({x},{y},{z})"
+                                        );
+                                    }
                                     total_written += 1;
                                     actual.insert((x, y, z));
                                 }
@@ -424,7 +459,6 @@ mod tests {
             // Property (inv §6.2): every room block's 6 face neighbours are either room or shell.
             // Check every block for small scale (5) so it stays fast and exhaustive.
             if scale == 5 {
-                let (bmin, bmax) = geo.block_bounds();
                 for x in bmin[0]..=bmax[0] {
                     for y in bmin[1]..=bmax[1] {
                         for z in bmin[2]..=bmax[2] {
@@ -454,5 +488,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn top_cap_and_floor_cap_fills_match_world_shell_predicate() {
+        // Top-cap jar: height 8 * scale 32 from y=64 -> y1 = 319 (world_max_y).
+        let top_geo = CellGeo {
+            min: [0, 64, 0],
+            scale: 32,
+            assembly: JarAssembly::new(vec![JarPart::new(0, 0, 0, 1, 8, 1).unwrap()]).unwrap(),
+        };
+        let top_fills = shell_fills(&top_geo, 0, 0, -64, 319);
+        let mut actual = HashSet::new();
+        for f in &top_fills {
+            for x in f.min[0]..=f.max[0] {
+                for y in f.min[1]..=f.max[1] {
+                    for z in f.min[2]..=f.max[2] {
+                        actual.insert((x, y, z));
+                    }
+                }
+            }
+        }
+        assert_eq!(actual, brute_force_barriers(&top_geo, 0, 0, -64, 319));
+        assert!(actual.contains(&(5, 319, 5)), "top cap at y=319 must be filled");
+        assert!(actual.contains(&(5, 63, 5)), "normal margin floor at y=63");
+
+        // Floor-cap jar: base_y = -64, scale 8.
+        let floor_geo = CellGeo {
+            min: [0, -64, 0],
+            scale: 8,
+            assembly: JarAssembly::single(),
+        };
+        let floor_fills = shell_fills(&floor_geo, 0, 0, -64, 319);
+        let mut floor_actual = HashSet::new();
+        for f in &floor_fills {
+            for x in f.min[0]..=f.max[0] {
+                for y in f.min[1]..=f.max[1] {
+                    for z in f.min[2]..=f.max[2] {
+                        floor_actual.insert((x, y, z));
+                    }
+                }
+            }
+        }
+        assert_eq!(floor_actual, brute_force_barriers(&floor_geo, 0, 0, -64, 319));
+        assert!(floor_actual.contains(&(3, -64, 3)), "floor cap at y=-64 must be filled");
+        assert!(floor_actual.contains(&(3, -56, 3)), "normal margin ceiling at y=-56");
     }
 }

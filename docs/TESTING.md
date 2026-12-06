@@ -159,8 +159,9 @@ Test with an **op (level >= 2)** player:
 
 1. Run `/jar admin enter <jar id or name>` as an op player.
    - Expected chat message: green `Entered jar <name or id>.`.
-   - Expected position: lands on a barrier floor inside a closed barrier shell with `(scale - 2)³`
-     free interior space (default `scale = 32` → `30 × 30 × 30` open interior).
+   - Expected position: lands on the floor of a room of `scale³` free blocks (default `scale = 8`
+     → `8 × 8 × 8`) that is closed by a one-block barrier shell **outside** the room (one layer
+     below the floor, above the ceiling and beyond each wall).
    - Open F3 and confirm your current dimension/world is the interior world (`world_in_a_jar`).
 2. Walk against all four interior walls, jump against the ceiling (or fly in creative), and check
    the floor:
@@ -336,8 +337,8 @@ Test with an **op (level >= 2)** player:
 
 ### 3. Exiting
 
-1. Inside the jar, right-click the **inner wall on the door side** (the barrier wall behind your
-   arrival point): you are teleported out in front of the portal.
+1. Inside the jar, right-click the **wall on the door side** (the barrier layer just behind your
+   arrival point, outside the room): you are teleported out in front of the portal.
 2. Re-enter and use `/jar exit`: same result.
 3. Re-enter, then place a stone block in front of the portal from outside using a second player
    (or break out via `/jar admin exit`), then try both exits from inside:
@@ -1821,3 +1822,34 @@ applying to relayed voice, and that a Distant Horizons client stops drawing LODs
 3. Still on: a friend picks the jar up while you are inside; walk into the inner door wall.
    Expected: `You are now inside the player carrying this jar. Sneak to return.` and you see through
    your friend; you are **not** thrown out next to them. Sneak: back inside.
+
+## 1.2.0 — the barrier shell is outside the room (manual, real client, creative)
+
+1. Fresh server (or a new jar): enter a jar of the default scale 8. Walk from wall to wall, along
+   the floor and under the ceiling. Expected: the room is 8 blocks wide, long and high; you cannot
+   leave it; the walls, floor and ceiling you bump into are invisible barriers directly behind
+   the outermost blocks. Place a block in each corner of the room, on the floor and against the
+   ceiling: all work (before 1.2.0 the outermost layer was a wall of barriers).
+2. Hold a barrier item: the shell is one block thick, one layer outside the room on every outside
+   face, without the edges between faces. Try to break it in creative: `The glass boundary of a
+   jar cannot be broken.` Do this on the north and the west wall too.
+3. Right-click the wall behind your arrival point: you leave the jar. The same for a jar whose
+   door faces north and one whose door faces west.
+4. Look out through the glass: the floor glass is flush with the floor, the ground next to the jar
+   is level with it, and the outside world is not raised any more. From outside, the miniature
+   fills the whole glass up to its faces.
+5. A combined jar (2x1x1): the room is 16 x 8 x 8; the joint between the two cells is open; each
+   cell has its own glass per wall.
+6. **Upgrade from 1.1.x** (copy a 1.1.x server with jars that contain builds on the floor, against
+   the walls and in the corners): start it with 1.2.0. Enter a jar that was built before.
+   Expected: you are held for a moment, then released. The old floor layer is air (you stand 1
+   block below your builds), the old wall and ceiling layers are air, the blocks of your builds
+   are where they were, windows you built in the old walls are still there, containers keep their
+   contents, and the new shell stands outside the room (`/jar selftest shell` reports OK). Leave
+   and enter again: nothing came back, nothing disappeared. Enter a jar that nobody has visited
+   since the upgrade (and a combined jar that was never entered): the same result.
+7. Put a barrier block into the room (creative), leave, restart the server, enter: it is still
+   there (the old barrier layer is dropped only once, when a 1.1.x file is converted).
+
+Bot scenarios: `shell_margin` (new jar, all six sides, north and west exit walls) and
+`shell_migration` (a padding-era server fixture under `tools/wiaj-bot/scenarios/fixtures/padding-era`).

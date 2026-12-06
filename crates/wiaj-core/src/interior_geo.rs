@@ -141,6 +141,21 @@ impl CellGeo {
         crate::boundary::is_margin_shell(self, bx, by, bz)
     }
 
+    /// Returns whether interior block `(bx, by, bz)` lies on the barrier shell of this jar
+    /// assembly within inclusive world vertical bounds `[world_min_y, world_max_y]`, including Z7
+    /// top-cap / floor-cap layers.
+    #[must_use]
+    pub fn is_boundary_block_in_world(
+        &self,
+        bx: i32,
+        by: i32,
+        bz: i32,
+        world_min_y: i32,
+        world_max_y: i32,
+    ) -> bool {
+        crate::boundary::is_margin_shell_in_world(self, bx, by, bz, world_min_y, world_max_y)
+    }
+
     /// Returns whether exact interior-world position `(x, y, z)` lies inside the jar assembly's
     /// axis-aligned bounding box (`min <= coord < max` on all three axes).
     ///

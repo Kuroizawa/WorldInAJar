@@ -15,6 +15,10 @@
 #     `# file: <name>=<path>` header lines copy a fixture (path relative to the scenario's
 #     directory) to plugins/data/WorldInAJar/<name> before the server starts (e.g. a pre-seeded
 #     jars.json; the fixtures of plan 12 name the default bot, BOT_NAME=WiajBot).
+#     `# tree: <dest>=<dir>` header lines copy a whole fixture directory (path relative to the
+#     scenario's directory) to <dest>, a path relative to the throwaway server directory (e.g.
+#     `# tree: plugins/data/WorldInAJar/cells=fixtures/padding-era/cells`, or the region files of the
+#     interior world under `world/world_in_a_jar/...`): a server saved by an older version.
 #     `# plugins: path/to/extra.wasm` header lines (or $BOT_PLUGINS) copy additional plugins next to
 #     ours (`# plugins: gourdperms` builds GourdPerms from .reference/gourd-perms;
 #     `# plugins: voiceplugin` builds the PumpkinVoice fork ($PV_FORK, branch feat/addon-api) into
@@ -160,6 +164,18 @@ write_scenario_files() {
   done
 }
 
+# `# tree: dest=dir` header lines: whole fixture directories copied into the server directory.
+write_scenario_trees() {
+  local scn="$1" line dest src
+  { grep -E '^#[[:space:]]*tree:' "$scn" || true; } | sed -E 's/^#[[:space:]]*tree:[[:space:]]*//' | while IFS= read -r line; do
+    dest="$OUT/${line%%=*}"; src="$(dirname "$scn")/${line#*=}"
+    [ -d "$src" ] || { echo "scenario fixture directory not found: $src"; exit 2; }
+    mkdir -p "$dest"
+    cp -r "$src/." "$dest/"
+    echo "   scenario tree -> ${line%%=*} (from ${line#*=})"
+  done
+}
+
 # `# plugins: <path.wasm>[ <path.wasm>...]` header (or $BOT_PLUGINS, space separated): extra plugin
 # files copied next to ours before the server starts. A relative path is relative to the
 # repository root; a missing file is a loud failure. The word `gourdperms` stands for the
@@ -278,6 +294,7 @@ prepare_server() {
   copy_scenario_plugins "$1"
   write_scenario_config "$1"
   write_scenario_files "$1"
+  write_scenario_trees "$1"
   # Section-aware rewrite of run/pumpkin.toml.
   awk -v port="$PORT" '
     /^\[/ { sec=$0 }

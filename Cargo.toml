@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "world-in-a-jar"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2024"
 description = "Persistent, enterable miniature worlds inside craftable glass jars (Pumpkin MC port)."
 
