@@ -12,6 +12,8 @@
 #                                  (and a copy in release/pumpkin/versions/); both are git-ignored
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Keep the builder's home directory out of the binary (panic messages embed source paths).
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~"
 RUN="$ROOT/run"
 WASM="$ROOT/target/wasm32-wasip2/release/world_in_a_jar.wasm"
 HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
