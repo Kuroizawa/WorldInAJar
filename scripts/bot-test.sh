@@ -267,6 +267,7 @@ prepare_scenario_plugins() {
       voiceplugin) build_voiceplugin ;;
       dhplugin) build_dhplugin || return 1 ;;
       dhfixture) build_dhfixture ;;
+      */*) [ -f "$p" ] || [ -f "$ROOT/$p" ] || { echo "SKIP: scenario plugin file missing: $p (see the scenario's header)"; return 1; } ;;
     esac
   done
 }

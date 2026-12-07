@@ -1,0 +1,49 @@
+# Both optional integrations against builds that LOAD on this server but do not have the APIs this
+# plugin talks to (PumpkinVoice without the addon API, Distant Horizons support without the world
+# policy API): the plugin must not fail, it only switches the two integrations off (link=too-old,
+# one probe each, one INFO line), and a jar enter/exit works as without them.
+# (The official release files of both plugins are older still: the current server refuses to load
+# them at all, which is the `voice_absent` case.)
+# The two files are not in the repository. Build them once into target/no-api-builds/:
+#   PumpkinVoice at the commit "build: pin pumpkin-plugin-api to release tag 0.2.2+26.3-26.60"
+#     (cargo build --release --target wasm32-wasip2 --locked)
+#   pumpkin-plugins at branch fix/pumpkin-0.2.2-pins
+#     (pnpm install && pnpm turbo run build --filter=@pumpkin-plugins/distant-horizons-support-pumpkin...)
+# Without the files the scenario is skipped. Needs UDP 24454 free (the voice plugin binds it).
+# The bot looks north (-Z); the jar stands 2 blocks north of the anchor.
+# plugins: target/no-api-builds/pumpkin_voice.wasm target/no-api-builds/distant-horizons-support-pumpkin.wasm
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+mark
+console jar selftest voice
+expect_log "SELFTEST VOICE link=too-old generation=None zones=0 players=0 routes=0 messages=1 probes=1 builds=0"
+console jar selftest dh
+
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed. Right-click the side facing you to enter."
+wait 5t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 20t
+cmd jar exit
+mark
+console jar selftest voice
+expect_log "SELFTEST VOICE link=too-old generation=None zones=0 players=0 routes=0 messages=1 probes=1 builds=0"
+console jar selftest dh
+expect_log "SELFTEST DH link=too-old messages=1 probes=1 held=None"
+expect_no_log "ERROR"
+expect_connected 1s
