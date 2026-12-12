@@ -7,7 +7,8 @@
 use std::collections::HashMap;
 
 use pumpkin_plugin_api::common::GameMode as ApiGameMode;
-use pumpkin_plugin_api::{Player, Server};
+use pumpkin_plugin_api::{EntityType, Player, Server};
+use wiaj_core::carrier_index::Holder;
 use wiaj_core::ids::JarId;
 use wiaj_core::item_codec::JarClass;
 use wiaj_core::lore::{self as core_lore, Occupant};
@@ -139,7 +140,6 @@ pub async fn refresh_player(server: &Server, player: &Player) {
     }
 }
 
-// UPSTREAM I4: lore of ground items cannot be refreshed (v0.2 entity.set-item-stack)
 /// Tick phase: drains due occupant-lore refresh requests (≤ 1/jar/20 ticks) and scans at most 4
 /// online players per tick (Plan 05 G).
 ///
@@ -190,6 +190,8 @@ pub async fn tick_lore(server: &Server, budget: &mut Budget) {
         if batch_map.is_empty() {
             return;
         }
+        // Jar items lying on the ground (Java does it in the same refresh, spec01 §14.2 step 4).
+        refresh_ground_items(server, &batch_map).await;
         state::with_lore(|l| {
             l.active_batch = Some((batch_map, 0));
         });
@@ -273,6 +275,65 @@ async fn refresh_player_for_batch(player: &Player, batch: &HashMap<JarId, Vec<St
             }
             JarClass::Stale(jar_id) => items::purge_stale_ender_slot(player, slot, jar_id).await,
             JarClass::NotJar => {}
+        }
+    }
+}
+
+/// Half size of the box searched around a ground jar's last known position when its entity's uuid
+/// is not known (it may have been pushed or have fallen a little since it was seen).
+const GROUND_SEARCH_HALF: f64 = 4.0;
+
+// UPSTREAM I4 (replaced, plan 16 phase 4): `entity.get-item-stack` / `set-item-stack`
+/// Refreshes the occupant lore of the jar items of `batch` that lie on the ground. A jar item
+/// exists once (older copies are stale and purged), so its ground copy is the item entity of its
+/// last sighting: found by uuid when the plugin knows it, else among the item entities around the
+/// last position. A jar seen anywhere else, or in an unloaded chunk, is skipped; its lore is
+/// rebuilt when it is picked up, as before.
+async fn refresh_ground_items(server: &Server, batch: &HashMap<JarId, Vec<String>>) {
+    for (jar_id, names) in batch {
+        let holder = state::with_repo(|r| r.sighting(*jar_id).map(|s| s.holder.clone())).flatten();
+        let Some(Holder::ItemEntity { world, pos, entity }) = holder else {
+            continue;
+        };
+        if !pos.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let Some(w) = crate::worlds::by_key(server, &world) else {
+            continue;
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let (cx, cz) = ((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
+        if !w.is_chunk_loaded(cx, cz) {
+            continue;
+        }
+        let by_uuid = entity.and_then(|u| {
+            w.get_entity_by_uuid(pumpkin_plugin_api::uuid::Uuid {
+                high: (u >> 64) as u64,
+                low: u as u64,
+            })
+        });
+        let candidates = match by_uuid {
+            Some(e) => vec![e],
+            None => {
+                let h = GROUND_SEARCH_HALF;
+                w.get_entities_in_box((pos[0] - h, pos[1] - h, pos[2] - h), (pos[0] + h, pos[1] + h, pos[2] + h))
+                    .into_iter()
+                    .filter(|e| matches!(e.get_type(), EntityType::Item))
+                    .collect()
+            }
+        };
+        for e in candidates {
+            let Some(stack) = e.get_item_stack() else {
+                continue;
+            };
+            if !matches!(items::classify(&stack).await, JarClass::Fresh(id) if id == *jar_id) {
+                continue;
+            }
+            if items::update_occupants(&stack, names).await {
+                let applied = e.set_item_stack(stack).await;
+                tracing::debug!("ground item of jar {jar_id}: occupant lore refreshed (applied={applied})");
+            }
+            break;
         }
     }
 }

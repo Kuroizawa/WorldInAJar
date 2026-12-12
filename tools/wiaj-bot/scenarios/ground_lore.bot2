@@ -1,0 +1,13 @@
+# Plan 16 phase 4 I4 (two bots): B (WiajBot2) of ground_lore.scn. See there.
+wait 1s
+console tellraw @a "SYNC_B_READY"
+anchor
+expect_chat "SYNC_A_PLACED" 60s
+move ~0.5 ~ ~0.5
+wait 10t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+console tellraw @a "SYNC_B_INSIDE"
+expect_chat "SYNC_A_DROPPED" 60s
+disconnect

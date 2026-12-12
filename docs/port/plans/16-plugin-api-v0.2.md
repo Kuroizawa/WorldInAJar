@@ -268,6 +268,29 @@ Scenarios: every click scenario (`jar_lifecycle`, `jar_portal`, `jar_combine*`, 
 `build_limit`, `slot_insert`, `spectate_*`, `items_*`), plus a check that an off-hand click does not
 decide.
 
+### I4: occupant lore of jar items on the ground (`src/lore.rs`)
+
+Old route: none. The plugin could not read or write an item entity's stack, so the lore of a jar
+lying on the ground kept the occupants it had when it was dropped, until someone picked it up.
+Java rewrites every dropped jar item in every loaded world on each refresh (spec01 §14.2 step 4).
+Native route: `entity.get-item-stack` / `set-item-stack` (`world.wit:561-563`; the host replaces the
+stack and re-sends the entity data, `entity.rs:960`), `world.get-entity-by-uuid` and
+`get-entities-in-box` (`world.wit:1135-1138`).
+
+| Case | Decision |
+|---|---|
+| Which item entities | A jar item exists once (older copies are stale and purged), so its ground copy is the item entity of its last sighting in the location index (`Holder::ItemEntity`). Every live jar is covered, as in Java, without walking every entity of every world. |
+| Entity uuid known (plugin drops, portal transfers) | `get-entity-by-uuid`. |
+| Uuid unknown (a player threw it with Q: item events carry no entity, I3) | The item entities in a box of ±4 blocks around the last position; the first whose stack is this (fresh) jar. |
+| Moved further, picked up, merged, despawned | Not found: nothing is written. A pickup rebuilds the lore, as before. |
+| Chunk unloaded / world missing | Skipped (no load). |
+| Stale copy on the ground | `classify` is not `Fresh(id)`: not written (stale copies are purged elsewhere). |
+| Cost | Once per refresh batch (at most one per jar every 20 ticks), one lookup per jar of the batch whose last sighting is the ground. |
+| Lore unchanged | `update_occupants` returns false: no write. |
+
+Scenario `ground_lore` (two bots): B inside, A breaks and drops the jar. On the ground its lore says
+`Players inside (1)`; B quits and the ground item says `Players inside: None`.
+
 ## Edge cases to decide and write down (extend this list in phase 0)
 
 | Case | Question |

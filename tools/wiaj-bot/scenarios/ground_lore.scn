@@ -1,0 +1,50 @@
+# Plan 16 phase 4 I4 (two bots): the occupant lore of a jar item lying on the ground follows who is
+# inside, as in Java (spec01 §14.2 step 4; `entity.set-item-stack`). This is A (WiajBot); B
+# (WiajBot2) plays ground_lore.bot2.
+#   A places a jar, B enters it, A breaks the jar (B stays inside) and drops the item: on the ground
+#   its lore names one player inside. B quits: the lore on the ground becomes "Players inside: None"
+#   (1.2.0 could not touch an item entity; its lore was only rebuilt on pickup).
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+expect_chat "SYNC_B_READY" 30s
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed. Right-click the side facing you to enter."
+console tellraw @a "SYNC_A_PLACED"
+expect_chat "SYNC_B_INSIDE" 40s
+wait 10t
+
+# --- pick the jar up while B is inside, then drop it
+break ~0 ~ ~-2 south 12
+pickup 6 5s
+hotbar_find "World in a Jar"
+expect_held "Players inside (1)"
+look 0 10
+wait 3t
+drop stack
+wait 40t
+mark
+cmd data get entity @e[type=item,distance=..6,limit=1,sort=nearest]
+expect_chat "Players inside (1)" 5s
+
+# --- B quits: the item on the ground is rewritten
+console tellraw @a "SYNC_A_DROPPED"
+expect_log "WiajBot2 left the game" 40s
+wait 60t
+expect_log "occupant lore refreshed"
+mark
+cmd data get entity @e[type=item,distance=..6,limit=1,sort=nearest]
+expect_chat "Players inside: None" 5s
+expect_no_log "SELFTEST FAIL"
