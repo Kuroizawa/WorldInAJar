@@ -616,7 +616,8 @@ async fn apply_isolation_followups(
 }
 
 // UPSTREAM W4: game rules/spawn are shared by all worlds: per-player weather/time (missing)
-// UPSTREAM W5: set_player_time overflow hazard: offset kept in 0..24000 (missing)
+// UPSTREAM W5 (kept, plan 16 phase 4): set_player_time still adds unchecked
+// (`entity/player.rs:4686`, `:4721`): offset kept in 0..24000
 /// Applies clear weather and the outside world's relative time of day to `player` (Plan 03 C5).
 pub fn apply_environment(server: &Server, player: &Player, outside_world_name: &str) {
     player.set_player_weather(PlayerWeather::Clear);

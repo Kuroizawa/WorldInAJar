@@ -66,7 +66,8 @@ struct InteriorInfo {
     door: InteriorDoor,
 }
 
-// UPSTREAM V9: no cheap player move event: per-tick position polling (missing)
+// UPSTREAM V9 (kept, plan 16 phase 4: the move event is a blocking call per movement packet,
+// `entity/player/client_move.rs:255-271`; items and mobs are polled anyway): per-tick position polling
 /// Tick phase: polls walk-through candidates every tick.
 pub async fn tick_walkthrough(server: &Server, _budget: &mut Budget) {
     // `transfer.players` (default off, live): without it nobody is moved by touching a portal.

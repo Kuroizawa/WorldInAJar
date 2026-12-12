@@ -487,6 +487,43 @@ defaults (host `item_stack.rs:175-182`, `pumpkin-data/src/item_stack/mod.rs:149-
 Covered by the selftest `container_insert` (smoke) and the container scenarios (`items_hopper`,
 `items_portal`).
 
+### Checked and kept (no native route in 0.3.0, or nothing to replace)
+
+Each was checked against `.reference/pumpkin-0.3`; the proof is in the UPSTREAM row and in the
+source marker.
+
+| Id | Workaround | Why it stays |
+|---|---|---|
+| I7 | `§`-styled names and lore | Not a workaround any more: `items_styled` passes on 0.3.0. |
+| I8 | Stack factories | No site copies a live stack: factories build lazily, and persisted stacks are rebuilt from blobs. |
+| I11 | Slot scan for held jars | See its section above. |
+| E1 | Re-create mobs across worlds | `entity.teleport` refuses a cross-world teleport of a non-player (host `entity.rs:905-909`). |
+| E3 | Own mannequin metadata packet | No profile setter in `v0.2/entity.wit`. |
+| E5 | (entity-spawn type id) | Not used by the plugin. |
+| V2 | Registration order instead of priority | `get_priority` is never read (`plugin/mod.rs:2248-2296`). |
+| V8 | Spawn-location event + next-tick correction | Respawn world chosen by dimension (`world/mod.rs:5108`); respawn event is a notification (`:5180`); `set-respawn-location-full` would also overwrite the bed point. |
+| W3 | (dimension key) | `create-world` takes only the vanilla `dimension` (`server.wit:222-226`). |
+| W5 | Time offset kept in 0..24000 | Unchecked add still there (`entity/player.rs:4686`, `:4721`). |
+| K3 | Safe argument types only | `uuid` still unimplemented (host `commands/mod.rs:549`). |
+| P1 | Typed packets only in the preview | No feature waits on it; raw bytes go out untranslated (`net/java/mod.rs:609-620`). |
+| G5 | Sightings index for containers | Item entities are now searched natively (I2, I4); block entities still cannot be enumerated. |
+| C3, C11 | (chunk events, stale handles) | C1 tickets replace the waiting; the plugin keeps no handles. |
+| S1 | One repeating task | The leak is fixed in the v0.2 SDK; the single budgeted task stays the design. |
+| S2 | Tasks pause in `/tick freeze` | Tasks run in `tick_worlds`, skipped while frozen (`server/mod.rs:1535-1541`, `1582-1597`); unchanged from 1.2.0. |
+| I3 | Inventory re-scan after item events | The item events still carry no stack (`event.wit:596`, `:1059`, `:1903`). |
+| I9 | Knowledge-book / debug-stick stand-in for crafted jars | A plugin recipe's result is still id + count (host `recipe.rs:51-53, 86-88, 120-122`). |
+| I10 | Recipes re-registered on load | No unregister in `recipe.wit` (`:79-85`). |
+| G2 | Own slot writes after a cancelled click | The host write-back still nulls `clicked-item` and `cursor` (`events/player.rs:247-258`). Since G1 the click handlers write back only a new cancel. |
+| G3 | Per-player open-menu map | The click event names only the `window-type` (`event.wit:225-235`). |
+| G6 | Anvil rename polled | `prepare-anvil-event` has only `rename-text`, `repair-cost` (`event.wit:1910-1914`). |
+| G7 | Marker sweep after crafting | `recipe-id` is the clicked item's key (`entity/player.rs:7759-7763`). |
+| C6 | Per-block scans | No bulk block access outside the generator buffer (`world.wit:750-758`, `:965-971`, `:1239-1244`). |
+| V3 | Held item read for a place | The place event has no hand or item (`event.wit:295-302`). |
+| V7 | Redirect into a jar by cancel + teleport next tick | The teleport event's `to` is not applied (`entity/player.rs:5351`). The change-world event applies a rewritten world and position (`:5205-5208`), but the redirect target (the jar's anchor) is usually the player's current world, which the host would treat as leaving and re-entering it (`:5212-5225`). Plain cancels were already applied before the move in 1.2.0. |
+| V9 | Per-tick position polling for portals | The move event is a blocking call per movement packet (`entity/player/client_move.rs:255-271`) behind the plugin's single guest permit (S3); items and mobs have no move event and are polled in the same pass. |
+| E2, E4, E6, P2, V6, W1, W2, W4, K2 | (see UPSTREAM) | The proof is in each UPSTREAM row (no entity NBT, no natural-spawn event, players-only visibility, no typed metadata, events without fire sites, no world persistence, shared `level_info`, `require-with-handler-id` stub). |
+| D2 | Interior snapshots for the previews | Not replaced in this plan. A ticket could keep an interior loaded while it is previewed, but the previews read snapshots by design (budgeted per tick, D2/D4), not only because chunks could not be loaded; replacing them is an architecture change for its own plan. |
+
 ## Edge cases to decide and write down (extend this list in phase 0)
 
 | Case | Question |

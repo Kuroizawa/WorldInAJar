@@ -17,7 +17,8 @@ use pumpkin_plugin_api::{Context, Server};
 use crate::permissions::perm;
 use crate::text::{self, msg};
 
-// UPSTREAM K3: only safe ArgumentTypes (Uuid and others trap) (missing)
+// UPSTREAM K3 (kept, plan 16 phase 4): only safe ArgumentTypes (`uuid` and others still trap,
+// host `commands/mod.rs:549`)
 struct UsageHandler;
 
 impl CommandHandler for UsageHandler {

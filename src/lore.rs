@@ -79,7 +79,7 @@ pub fn visible_occupant_names(server: &Server, jar_id: JarId) -> Vec<String> {
     core_lore::visible_occupant_names(&snapshots)
 }
 
-// UPSTREAM G6: anvil rename detected by polling (missing)
+// UPSTREAM G6 (kept, plan 16 phase 4: `event.wit:1910-1914`): anvil rename detected by polling
 /// Refreshes occupant lore on all jar items carried in `player`'s inventory and ender chest
 /// (spec01 §14.2 `refreshPlayer`, called on player join).
 pub async fn refresh_player(server: &Server, player: &Player) {

@@ -39,7 +39,8 @@ pub fn register_events(context: &Context) -> Result<(), String> {
 
 struct JarPlaceHandler;
 
-// UPSTREAM V3: place event has no hand/item/against position (missing)
+// UPSTREAM V3 (kept, plan 16 phase 4: `event.wit:295-302`): place event has no hand/item/against
+// position
 impl EventHandler<BlockPlaceEvent> for JarPlaceHandler {
     async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, BlockPlaceEvent>) {
         let Ok(event) = wiaj_event.get() else { return };

@@ -72,7 +72,9 @@ pub fn register_events(context: &Context) -> Result<(), String> {
     Ok(())
 }
 
-// UPSTREAM V8: set-respawn-location is dead; spawn-location event fires on respawn only (missing)
+// UPSTREAM V8 (kept, plan 16 phase 4): the respawn world is chosen by dimension
+// (`world/mod.rs:5108`), which the interior shares with the overworld, and the respawn event is a
+// notification (`:5180`): spawn-location event + next-tick correction
 /// Called once from `on_load`: remembers the entity ids of players that are already online.
 pub fn init(server: &Server) {
     for player in server.get_all_players() {
@@ -142,7 +144,8 @@ impl EventHandler<PlayerChangeWorldEvent> for GuardHandler {
     }
 }
 
-// UPSTREAM V7: teleport event: `to` not applied, no world: cancel + corrective teleport (missing)
+// UPSTREAM V7 (kept, plan 16 phase 4: `to` is not applied, `entity/player.rs:5351`; a rewritten
+// change-world into the player's own world re-enters it, `:5212-5225`): cancel + corrective teleport
 impl EventHandler<PlayerTeleportEvent> for GuardHandler {
     async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerTeleportEvent>) {
         let Ok(mut event) = wiaj_event.get() else { return };

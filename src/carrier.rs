@@ -327,7 +327,8 @@ pub async fn run_scan_job(server: &Server, pid: PlayerId, hint: &ScanHint) {
     }
 }
 
-// UPSTREAM G5: containers and item entities cannot be enumerated: sightings index (partial in v0.2)
+// UPSTREAM G5 (partly used, plan 16 phase 4): item entities are searched natively (I2, I4); block
+// entities still cannot be enumerated: sightings index
 /// Tick phase: every 20 ticks scans the next 4 online players round-robin (inventory, offhand
 /// and armor; ender chest on every 5th visit).
 ///

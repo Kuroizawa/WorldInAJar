@@ -34,14 +34,16 @@ enum MarkerKind {
     PortalSide,
 }
 
-// UPSTREAM I10: plugin recipes cannot be unregistered, /reload wipes them (missing)
+// UPSTREAM I10 (kept, plan 16 phase 4: `recipe.wit:79-85` has no unregister): plugin recipes
+// cannot be unregistered, /reload wipes them
 /// Returns whether recipe registration succeeded during `on_load` (used by selftest).
 #[must_use]
 pub fn recipes_registered() -> bool {
     RECIPES_REGISTERED.load(Ordering::Relaxed)
 }
 
-// UPSTREAM I9: recipe output loses components: marker items + sweep (missing)
+// UPSTREAM I9 (kept, plan 16 phase 4: host `recipe.rs:51-53` keeps id + count only): recipe
+// output loses components: marker items + sweep
 /// Registers both shaped crafting recipes in `on_load` (Plan H1).
 pub async fn register_recipes(server: &Server) -> Result<(), String> {
     let manager = server.get_recipe_manager();
@@ -151,7 +153,8 @@ async fn is_protected_opt(stack: Option<&ItemStack>) -> bool {
 
 struct CraftMarkerTrigger;
 
-// UPSTREAM G7: CraftItemEvent.recipe_id is the clicked item key (missing)
+// UPSTREAM G7 (kept, plan 16 phase 4: `entity/player.rs:7759-7763`): CraftItemEvent.recipe_id is
+// the clicked item key
 impl EventHandler<CraftItemEvent> for CraftMarkerTrigger {
     async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, CraftItemEvent>) {
         let Ok(event) = wiaj_event.get() else { return };

@@ -136,7 +136,8 @@ async fn named_item(key: &str, name: &str) -> ItemStack {
     stack
 }
 
-// UPSTREAM G3: no GUI identity in click events: per-player open-menu map (missing)
+// UPSTREAM G3 (kept, plan 16 phase 4: `event.wit:225-235`): no GUI identity in click events:
+// per-player open-menu map
 /// Opens page `page` of the menu for `jars` (the whole sorted, non-empty list) and remembers it. A
 /// page past the end shows the last one.
 async fn show(player: &Player, pid: PlayerId, jars: &[JarRecord], page: usize) {
@@ -188,7 +189,8 @@ fn slot_u32(slot: usize) -> u32 {
 
 struct BackClick;
 
-// UPSTREAM G2: click events apply only `cancelled` (missing)
+// UPSTREAM G2 (kept, plan 16 phase 4: `events/player.rs:247-258`): click events apply only
+// `cancelled`
 impl EventHandler<InventoryClickEvent> for BackClick {
     async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, InventoryClickEvent>) {
         let Ok(mut event) = wiaj_event.get() else { return };

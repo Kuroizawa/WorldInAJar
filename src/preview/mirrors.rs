@@ -1511,7 +1511,7 @@ async fn refresh_props(server: &Server, acts: &[Activity], now: u64, cap_calls: 
 // Skins (per-viewer metadata packets)
 // ---------------------------------------------------------------------------------------------
 
-// UPSTREAM E3: mannequin skin: own metadata packet (core now has a profile; command route untested)
+// UPSTREAM E3 (kept, plan 16 phase 4): no profile setter in v0.2: own metadata packet
 async fn send_profile(java: &JavaPlayer, entity_id: u32, name: &str, player: PlayerId, skin: &Skin) -> bool {
     let Ok(id) = i32::try_from(entity_id) else {
         return false;

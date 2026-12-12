@@ -139,7 +139,8 @@ pub fn meta_packet(id: i32, data: &EntityData, variant: u8) -> ClientboundPacket
     })
 }
 
-// UPSTREAM P1: teleport/attributes/equipment packets are dropped by the host (v0.2 send-raw-packet)
+// UPSTREAM P1 (kept, plan 16 phase 4): teleport/attributes/equipment packets are dropped by the host;
+// `send-raw-packet` sends untranslated bytes (`net/java/mod.rs:609-620`): typed packets only
 async fn send(java: &JavaPlayer, packet: ClientboundPacket) {
     java.send_packet(packet).await;
 }

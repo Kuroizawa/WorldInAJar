@@ -173,7 +173,8 @@ impl Budget {
     }
 }
 
-// UPSTREAM S2: tasks do not run during /tick freeze (missing)
+// UPSTREAM S2 (kept, plan 16 phase 4): tasks do not run during /tick freeze
+// (`server/mod.rs:1535-1541`, `1582-1597`)
 /// Names of the ordered tick phases executed on every server tick (Plan C2), for the timing table.
 ///
 /// Order = priority: cheap latency-sensitive work (queued jobs, session sync, walk-through
@@ -381,7 +382,8 @@ pub fn cached_players(server: &Server) -> Vec<PlayerSnapshot> {
     snaps
 }
 
-// UPSTREAM S1: every schedule_* leaks its closure: one repeating task (fixed only in the v0.2 SDK)
+// UPSTREAM S1 (no change, plan 16 phase 4): the v0.2 SDK no longer leaks; one repeating task stays
+// the design (budgeted phases, S3)
 /// Set while a tick runs. The tick awaits host calls; should the host ever start the next run of
 /// the repeating task before the previous one finished, that run is skipped instead of
 /// interleaving with it (R2: the plugin state is not designed for two ticks at once).

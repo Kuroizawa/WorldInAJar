@@ -272,7 +272,8 @@ const QUIET_STEP_TICKS: u64 = 10;
 /// Longest wait between two round-robin passes of a quiet interior (2 s).
 const QUIET_MAX_DELAY_TICKS: u64 = 40;
 
-// UPSTREAM C6: no bulk block read: per-block get_block_state_id scans (missing)
+// UPSTREAM C6 (kept, plan 16 phase 4: `world.wit:750-758`, bulk only for generators): no bulk
+// block read: per-block get_block_state_id scans
 /// Tick phase: incrementally scans occupied jar interiors into their snapshots under the shared
 /// wall-clock budget (Plan 04 D1–D7, Workflow R4).
 ///
