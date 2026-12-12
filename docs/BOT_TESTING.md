@@ -46,9 +46,10 @@ the server-log check.
   `target/` dirs are not used, so a build in progress elsewhere is not disturbed.
 - **Bot.** `tools/wiaj-bot/` is a small Rust client (own workspace, host target, built into
   `target/bot-build/`). It depends on `pumpkin-protocol`, `pumpkin-data`, `pumpkin-util` and
-  `pumpkin-nbt` from git at commit `f8a6960` — the same source as `.reference/pumpkin-master` and the
-  `run/pumpkin` nightly — so packet ids and layouts always match the server (protocol 777). The
-  first build downloads the vanilla 26.3 server jar once (pumpkin-data's build script, into the
+  `pumpkin-nbt` from git at tag `0.3.0+26.4-26.70` — the same source as `.reference/pumpkin-0.3`
+  and the `run/pumpkin` 0.3.0 server (1.3.0; 1.2.0 used commit `f8a6960`) — so packet ids and
+  layouts always match the server (protocol 778). The first build downloads the vanilla 26.4
+  server jar once (pumpkin-data's build script, into the
   cargo git checkout) and takes about a minute; later builds take seconds.
 
 ### What Pumpkin's own `tools/pumpkin-headless-client-bot` provides (f8a6960), and what was added

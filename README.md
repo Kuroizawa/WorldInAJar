@@ -8,16 +8,15 @@ through its portal to build, store items and share the space at full size, then 
 without losing anything inside. This is the Rust/WebAssembly port of the Paper plugin of the same
 name for [Pumpkin MC](https://github.com/Pumpkin-MC/Pumpkin).
 
-Version **1.2.0**.
+Version **1.3.0**.
 
 ## Requirements
 
-- A Pumpkin server built from **commit `baf84cb` or newer** (current `master` / nightly builds;
-  the version string reads `0.2.2+26.3-26.63` or later). The plugin is compiled against the
-  plugin API of tag `0.2.2+26.3-26.60` (WIT v0.1, `wasm32-wasip2`), which such a server loads.
-  Older builds crash the server when a client presses TAB on a plugin command, and lack the item
-  and chunk fixes the plugin relies on.
-- Minecraft Java Edition 26.3 clients (protocol 777). Bedrock players can play, but see no
+- Pumpkin **0.3.0** (`0.3.0+26.4-26.70`) or a newer build that still loads plugin API v0.2.
+  The plugin is compiled against the plugin API of that tag (WIT `pumpkin:plugin@0.2.0`,
+  `wasm32-wasip3`). Pumpkin 0.3.0 no longer loads v0.1 plugins such as 1.2.0; 1.3.0 is built
+  and tested against 0.3.0 only, so keep 1.2.0 on an older server.
+- Minecraft Java Edition 26.4 clients (protocol 778). Bedrock players can play, but see no
   previews (the previews are Java packets).
 - No other plugin is required. [GourdPerms](https://codeberg.org/stormyyy/GourdPerms) is
   optional (see *Permissions*), and so are PumpkinVoice and the Distant Horizons support plugin
@@ -26,7 +25,7 @@ Version **1.2.0**.
 ## Install
 
 1. Stop the server.
-2. Copy `world_in_a_jar-1.2.0.wasm` into the server's `plugins/` folder.
+2. Copy `world_in_a_jar-1.3.0.wasm` into the server's `plugins/` folder.
 3. Start the server. The plugin approves its two file permissions (`fs.read.data`,
    `fs.write.data`) when `ask_permission_confirmation = false` in `pumpkin.toml` (the default
    setup), or asks once. On the first start it creates `plugins/data/WorldInAJar/config.toml`,
@@ -35,6 +34,29 @@ Version **1.2.0**.
 **Back up `plugins/data/WorldInAJar/` and the interior world (`world/world_in_a_jar/`) together**
 while the server is stopped. The cell numbers in `jars.json` say where each jar's interior lives,
 so never keep only one of the two. Do not edit `jars.json` while the server runs.
+
+## Upgrading from 1.2.0
+
+1.2.0 ran on Pumpkin 0.2.2 (Minecraft 26.3), 1.3.0 needs Pumpkin 0.3.0 (Minecraft 26.4). The
+plugin's own data (`plugins/data/WorldInAJar/`: `jars.json`, the interior snapshots, the queues)
+is stored by name and loads unchanged. The **worlds** need one step: Pumpkin's default chunk
+format `pump` stores raw block-state ids, and Minecraft 26.4 changed them, so a `pump` world saved
+by the old server shows wrong blocks on 0.3.0. Convert the worlds to Anvil (stored by name) with
+the old server first:
+
+1. Stop the old server and back up the whole server folder.
+2. With the **old** Pumpkin binary, in the server folder: `./pumpkin --convert-world anvil`. It
+   converts `world/` and its dimensions, then exits.
+3. The interior world is not part of that: set `default_level_name = "world/world_in_a_jar"` in
+   `pumpkin.toml`, run `./pumpkin --convert-world anvil` once more, and set it back to `"world"`.
+4. Install Pumpkin 0.3.0 and replace `world_in_a_jar-1.2.0.wasm` with
+   `world_in_a_jar-1.3.0.wasm` in `plugins/`.
+5. Start the server. Pumpkin 0.3.0 converts the Anvil worlds back to its configured format as it
+   loads them.
+
+A server whose `[world.chunk] type` is already `"anvil"` can skip steps 2 and 3. Jars, carried jar
+items, players inside jars and queued work survive the upgrade; nothing in the plugin's
+configuration changes.
 
 ## Quick start
 
@@ -104,7 +126,8 @@ own permission store is used.
 
 [GourdPerms](https://codeberg.org/stormyyy/GourdPerms) only forwards its settings to Pumpkin, so
 it works without the plugin knowing about it (verified by the `gourd_perms` bot scenario, which
-runs a non-op player against a real GourdPerms 1.4.1). GourdPerms' command takes the node as a
+runs a non-op player against a real GourdPerms 1.4.1 on Pumpkin 0.2.2; GourdPerms 1.4.1 is built for
+the old plugin API and is refused by Pumpkin 0.3.0, so on 0.3.0 this needs a GourdPerms build for API v0.2). GourdPerms' command takes the node as a
 *quotable* argument, so **put the node in double quotes** (a colon is not allowed in a bare word):
 
 ```
@@ -188,6 +211,10 @@ seconds while nobody answers, logs one info line when the state changes (for exa
 `… has no addon API (an older release): …`), and does no work per tick while the other side is not
 connected.
 
+On Pumpkin 0.3.0 the other plugin must be a build for plugin API v0.2. The server refuses a build
+for the old API (such as the PumpkinVoice 1.2.0 fork below), and World in a Jar then runs without
+it, as if it were not installed.
+
 ### PumpkinVoice (Simple Voice Chat)
 
 Voice crosses the glass of a jar: the people inside a carried jar are heard by the carrier, quiet
@@ -234,7 +261,8 @@ What a player or admin will notice (details and the reasons are in
 - **Permission names**: `WorldInAJar:enter` instead of `worldinajar.enter`, and so on.
 - **Crafting** shows a stand-in item (knowledge book / debug stick) for a moment before it turns
   into the jar / portal side: Pumpkin recipes cannot output custom items.
-- **Carried-jar insertion with the cursor** is replaced by hovering the jar and pressing 1–9 or F.
+- **Carried-jar insertion**: as in Java, a click on a carried jar with a stack on the cursor sends
+  the stack inside. Hovering the jar and pressing 1–9 or F (the 1.2.0 gesture) also still works.
 - **Mobs through portals** are re-created on the other side with everything the API exposes
   (name, health, equipment, age, colours, owner, profession); villager trades, wolf/cat variants,
   potion effects and the UUID are lost. Players and items cross unchanged.
@@ -245,8 +273,6 @@ What a player or admin will notice (details and the reasons are in
 - **Interior weather and mob spawning**: Pumpkin shares game rules, spawn point and weather rules
   between worlds, so the interior has per-player clear weather instead of a world rule, and
   `interior.mob-spawning = false` applies to chunks generated afterwards.
-- **Explosions and pistons** do not tell the plugin which blocks they touch: jar glass is
-  repaired by a periodic integrity sweep instead of being protected up front.
 - **Teleport / respawn isolation** works by undoing a teleport on the next tick (and a corrective
   teleport after a respawn) instead of cancelling it before it happens.
 - **Walking through portals** is detected by polling positions once per tick (no move events).
@@ -267,10 +293,12 @@ What a player or admin will notice (details and the reasons are in
 - Things that need a real client were checked with a headless test client only: the look of the
   miniature, the skins of mannequins, the camera lock of spectating, and every Distant Horizons
   interaction. See `docs/TESTING.md` for the manual checklists.
-- The lore of jar items lying in a chest or on the ground is refreshed when the item is picked
-  up or enters an inventory (Pumpkin's inventory-open event does not say which inventory opens).
-- Pumpkin cannot load chunks for a plugin: work on a jar nobody is near waits until its chunks are
-  loaded (it is queued and survives restarts).
+- The lore of jar items lying in a chest is refreshed when the item enters an inventory (Pumpkin
+  cannot list the containers of a world). Jar items on the ground are refreshed where they lie.
+- Work on a jar nobody is near (placing or clearing blocks, cleaning a chest, dropping a stack)
+  loads the chunk for a moment and is done at once. Mobs that come out of a jar and entities to be
+  removed wait until a player comes near: Pumpkin loads a chunk's saved entities only for players.
+  Queued work survives restarts.
 - A trapped plugin (a bug) is unloaded by Pumpkin until the next restart; the plugin is written
   without panics to avoid this.
 - No `/reload` support for plugin recipes (Pumpkin wipes them); restart instead.
@@ -281,22 +309,24 @@ What a player or admin will notice (details and the reasons are in
 
 ```
 scripts/dev.sh test       # unit tests of the pure crate (crates/wiaj-core)
-scripts/dev.sh build      # release wasm: target/wasm32-wasip2/release/world_in_a_jar.wasm
+scripts/dev.sh build      # release wasm: target/wasm32-wasip3/release/world_in_a_jar.wasm
 scripts/dev.sh release    # tests + build + release/world_in_a_jar-<version>.wasm
 ```
 
-Needs Rust ≥ 1.99 with the `wasm32-wasip2` target. The plugin crate pins the Pumpkin plugin API
-(git tag `0.2.2+26.3-26.60`); `.cargo/config.toml` sets the target. Always build with `--release`
+Needs Rust ≥ 1.100 with the `wasm32-wasip3` target. The plugin crate pins the Pumpkin plugin API
+(git tag `0.3.0+26.4-26.70`); `.cargo/config.toml` sets the target. Always build with `--release`
 (the scripts do).
 
 ## Testing
 
-- `scripts/dev.sh test` – 531 unit tests of the pure logic.
-- `SMOKE_COMMANDS=$'jar selftest' scripts/dev.sh smoke 15` – boots `run/pumpkin` headless, runs the
-  console selftest (host calls that need no player) and fails on any plugin error.
-- `scripts/bot-test.sh` – plays 39 in-game scenarios (38 with the default tools; `dh_real` is skipped without the real support plugin) with a headless bot client against a
+- `scripts/dev.sh test` – 555 unit tests of the pure logic.
+- `SMOKE_COMMANDS=$'jar selftest' scripts/dev.sh smoke 25` – boots `run/pumpkin` headless, runs the
+  console selftest (85 checks of host calls that need no player) and fails on any plugin error.
+- `scripts/bot-test.sh` – plays 57 in-game scenarios with a headless bot client against a
   throwaway server (join, place, enter, combine, break, walk through portals, spectate, recall,
   relog, GourdPerms…); see [`docs/BOT_TESTING.md`](docs/BOT_TESTING.md).
+  On Pumpkin 0.3.0, 47 run (1 250 checks); the 10 that need PumpkinVoice, the Distant Horizons
+  plugins or GourdPerms are skipped loudly until those have builds for plugin API v0.2.
 - `docs/TESTING.md` – the manual checklists for what the bot cannot see.
 - `docs/PERFORMANCE.md` – measured per-tick cost of the plugin.
 
