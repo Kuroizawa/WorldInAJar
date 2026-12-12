@@ -309,6 +309,15 @@ when none. Native route: `player-inventory.give-item(item, drop-leftover = false
 Scenario `give_full`: first empty slot with another slot selected; an occupied hotbar slot is
 skipped; 36 full stacks refuse both commands; one free main slot takes the jar.
 
+### I11: which jars a player holds (`src/carrier.rs` `scan_player`): kept
+
+`count-matching` / `contains-at-least` / `first-matching` need the exact stack, components
+included (`inventory.wit:80-91`, host `inventory.rs:687-706`): they answer "how many of this
+jar", but the scan has to find out *which* jars a player holds. `all-slots-by-id` filters by item
+id only (`inventory.rs:314-329`): narrowing the scan to glass slots would miss jar data on another
+item (reachable with commands) that the scan sees and purges today. No feature may be lost, so the
+scan keeps reading every slot. Kept with proof.
+
 ## Edge cases to decide and write down (extend this list in phase 0)
 
 | Case | Question |

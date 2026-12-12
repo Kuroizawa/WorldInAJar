@@ -192,7 +192,10 @@ struct ScanResult {
     ender_scanned: bool,
 }
 
-// UPSTREAM I11: count/contains match the item id only: own slot scans (v0.2 count-matching)
+// UPSTREAM I11 (kept, plan 16 phase 4): `count-matching` / `contains-at-least` need the exact stack
+// (`inventory.wit:88-91`, host `inventory.rs:687-706`), so they cannot discover which jars a player
+// holds; `all-slots-by-id` filters by item id only (`inventory.rs:314-329`) and would miss jar data
+// on another item. The scan reads every slot and classifies it.
 /// Reads `player`'s inventory (slots `0..41`) and, when asked, the ender chest. Each stack that
 /// is a jar clears the doomed flag and feeds the anvil-rename sync.
 async fn scan_player(player: &Player, include_ender: bool) -> ScanResult {

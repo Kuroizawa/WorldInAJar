@@ -63,7 +63,7 @@ Status values:
 | I8 | `ItemStack` cannot be cloned (fresh-stack factories) | `src/items.rs` factories | v0.2 ONLY: `item-stack.clone` | after migration (optional) |
 | I9 | Recipe output loses components (D6) | marker items + conversion sweep: `src/recipes.rs`, `crates/wiaj-core/src/workstation.rs` | STILL MISSING (both) | no |
 | I10 | Plugin recipes cannot be unregistered; `/reload` wipes them | re-register on load: `src/recipes.rs` | STILL MISSING (both) | no |
-| I11 | `count_item` / `contains_item` match the id only | own slot scans with custom-data checks: `src/carrier.rs`, `src/doomed.rs` | v0.2 ONLY: `count-matching`, `first-matching`, `contains-at-least` (component-aware) | after migration |
+| I11 | `count_item` / `contains_item` match the id only | own slot scans with custom-data checks: `src/carrier.rs`, `src/doomed.rs` | v0.2 ONLY: `count-matching`, `first-matching`, `contains-at-least` (component-aware) | **kept** (plan 16 phase 4): those need the exact stack and cannot tell which jars a player holds; `all-slots-by-id` filters by item id only and would miss jar data on another item (`inventory.wit:80-91`, host `inventory.rs:314-329`, `687-706`) |
 | **Inventories / GUI** |||||
 | G1 | Cursor item cannot be written (D7, carried-jar insertion) | "hover + hotbar key / F" gesture: `src/listener/attach.rs`, `src/listener/mod.rs` | v0.2 ONLY: `player-inventory.get-cursor-item` / `set-cursor-item` | after migration |
 | G2 | `inventory-click-event` applies only `cancelled` | cancel + own slot writes | STILL MISSING (both; the v0.2 host also discards `clicked-item`/`cursor`) | no |
