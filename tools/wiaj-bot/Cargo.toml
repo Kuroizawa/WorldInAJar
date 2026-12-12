@@ -1,9 +1,9 @@
-# Scripted headless Minecraft (Java, protocol 777) client used by scripts/bot-test.sh.
-# It reuses Pumpkin's own protocol crates at the commit of the nightly server we run
-# (f8a6960, the same source as .reference/pumpkin-master), so packet ids and layouts always
+# Scripted headless Minecraft (Java, protocol 778, Minecraft 26.4) client used by scripts/bot-test.sh.
+# It reuses Pumpkin's own protocol crates at the tag of the server we run
+# (0.3.0+26.4-26.70, the same source as .reference/pumpkin-0.3), so packet ids and layouts always
 # match the server. Build it for the host, never for wasm:
 #   cargo build --release --manifest-path tools/wiaj-bot/Cargo.toml --target <host triple>
-# (the repo's .cargo/config.toml defaults to wasm32-wasip2; scripts/bot-test.sh passes the host).
+# (the repo's .cargo/config.toml defaults to wasm32-wasip3; scripts/bot-test.sh passes the host).
 [package]
 name = "wiaj-bot"
 version = "0.1.0"
@@ -16,10 +16,10 @@ description = "Headless scripted Minecraft client for World in a Jar integration
 [workspace]
 
 [dependencies]
-pumpkin-protocol = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "f8a69604b4b18fcd9fab3e5cf47e0484785a6b22" }
-pumpkin-data = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "f8a69604b4b18fcd9fab3e5cf47e0484785a6b22" }
-pumpkin-util = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "f8a69604b4b18fcd9fab3e5cf47e0484785a6b22" }
-pumpkin-nbt = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "f8a69604b4b18fcd9fab3e5cf47e0484785a6b22" }
+pumpkin-protocol = { git = "https://github.com/Pumpkin-MC/Pumpkin", tag = "0.3.0+26.4-26.70" }
+pumpkin-data = { git = "https://github.com/Pumpkin-MC/Pumpkin", tag = "0.3.0+26.4-26.70" }
+pumpkin-util = { git = "https://github.com/Pumpkin-MC/Pumpkin", tag = "0.3.0+26.4-26.70" }
+pumpkin-nbt = { git = "https://github.com/Pumpkin-MC/Pumpkin", tag = "0.3.0+26.4-26.70" }
 tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync", "fs"] }
 bytes = "1.12"
 uuid = { version = "1.29", features = ["v3", "v4"] }

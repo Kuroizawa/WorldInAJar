@@ -338,7 +338,10 @@ impl Bot {
         send(&writer, &SLoginStart { name: name.into(), uuid }).await?;
         transcript.log(&format!("connecting as {name} (protocol {})", CURRENT_MC_VERSION.protocol_version()));
 
-        // Login state.
+        // Login state. Since 26.4 (protocol 778) the server announces compression with
+        // `CSetCompression` but keeps both directions uncompressed until our
+        // `SLoginAcknowledged` (server `login_acknowledged.rs:19-21`, `encryption_response.rs:226-236`).
+        let mut pending_threshold: Option<usize> = None;
         loop {
             let pkt = next(&mut reader, t).await?;
             if pkt.id == id_of::<CSetCompression>() {
@@ -346,22 +349,25 @@ impl Bot {
                 let c = CSetCompression::read(&mut s, &CURRENT_MC_VERSION)
                     .map_err(|e| format!("set compression: {e}"))?;
                 let threshold = usize::try_from(c.threshold.0).unwrap_or(0);
-                reader.set_compression(threshold);
-                if let Some(w) = writer.lock().await.as_mut() {
-                    w.set_compression((threshold, 4));
-                }
-                transcript.log(&format!("compression threshold {threshold}"));
+                pending_threshold = Some(threshold);
+                transcript.log(&format!("compression threshold {threshold} (on after login acknowledged)"));
             } else if pkt.id == id_of::<CLoginSuccess>() {
                 break;
             } else if pkt.id == clientbound::login::LOGIN_DISCONNECT.to_id(CURRENT_MC_VERSION) {
                 let mut s = &pkt.payload[..];
                 let reason = s.get_str().map(|b| b.to_string()).unwrap_or_default();
                 return Err(format!("login refused: {reason}"));
-            } else if pkt.id == clientbound::login::HELLO.to_id(CURRENT_MC_VERSION) {
+            } else if pkt.id == clientbound::login::KEY.to_id(CURRENT_MC_VERSION) {
                 return Err("server requested encryption (online mode); set online_mode = false and encryption = false".into());
             }
         }
         send(&writer, &SLoginAcknowledged).await?;
+        if let Some(threshold) = pending_threshold {
+            reader.set_compression(threshold);
+            if let Some(w) = writer.lock().await.as_mut() {
+                w.set_compression((threshold, 4));
+            }
+        }
 
         // Configuration state.
         send(&writer, &SClientInformationConfig {

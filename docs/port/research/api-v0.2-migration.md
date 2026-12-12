@@ -482,6 +482,8 @@ Source references are to the 0.3.0 tag (`.reference/pumpkin-0.3`).
 | D7 | barrel/bat drop, helper pickup, hotbar gesture | see I1, I2, G1 | **yes** |
 | D8 | ray trace + dedupe | see V1, V10 | partial |
 | D12 | persistent deferred queue | see C1, C4: force-load and async chunk load exist | **yes**, to design |
+| E7 | an entity found by id or uuid by walking `world.get-entities()` (`carrier.rs` item position, `recall.rs` item removal, `preview/mirrors.rs` removal by id) | `world.get-entity-by-id` / `get-entity-by-uuid` (`world.wit:1132-1135`, host `world.rs:1249-1278`) | **yes** |
+| E8 | entities in a box by walking `get-entities()` and filtering by position (`preview/mirrors.rs` nearby scan) | `world.get-entities-in-box` (`world.wit:1138`, host `world.rs:1280+`) | **yes** (verify the box test matches: the host uses the bounding box, the plugin the position) |
 
 
 `execute_command`: the plugin has no call to it (`grep -rn execute_command src` is empty), so there
@@ -502,7 +504,7 @@ own edge-case matrix before any code.
 | Re-entrancy | A host import that fires one of our handlers runs it nested on the same chain (`executor.rs:705-716`); the outer call is suspended at its `.await`. Same as v0.1. Our state mutex is never held across an `.await`, so no self-deadlock; the `BUSY` flags of v0.1 keep working. |
 | Await while locked | `with_state` closures are synchronous, so they cannot await. The port must not introduce `let g = STATE.lock(); ... .await`. Checked by grep in phase 1 (`lock()` spans). |
 | Unload during work | `on_unload` is a root call: it waits for the running tick to finish (admission). It flushes previews, interiors and storage as before; `cancel_task` stops later runs (`scheduler.rs` `cancel_task`). |
-| Old world on new server | 26.3 chunks are in the supported data-version range; palettes are by name. Verified in phase 2 with a 1.2.0 copy. |
+| Old world on new server | **Correction (phase 3):** only Anvil worlds store palettes by name. Pumpkin's default chunk format `pump` stores raw block-state ids (`pumpkin-world/src/chunk/palette.rs:1077-1102`, read back without a DataVersion check, `chunk/format/mod.rs:1068`), and 26.4 shifted the ids, so a pump world written by the 26.3 server shows wrong blocks on 0.3.0 (a 1.2.0 test world: the old padding barriers came back as other blocks, `cleared=0`, about 5 800 foreign blocks per jar; the bot fixture: a barrier came back as `dark_oak_stairs`). Upgrade path, verified with a 1.2.0 copy (14 interiors `missing=0`, 6 miniatures shown, padding migrated `cleared=1442`): run the **old** server once with `--convert-world anvil` (it exits after converting; `converter.rs:336-368` covers `world/`, `DIM-1`, `DIM1`, `dimensions/*/*` but not `world/world_in_a_jar`, so run it a second time with `default_level_name = "world/world_in_a_jar"`), then start 0.3.0, which converts Anvil back to the configured format on load (`level.rs:267-285`). Plugin data (JSON, `WJS2` snapshots) is by name and loads unchanged. |
 | Stored block states | By name (section 7); no remap table needed. |
 | Players inside a jar during the upgrade | Sessions file and interior world unchanged; first join re-creates the world and returns/keeps the player as on 1.2.0. |
 | Carried jar items | Item components unchanged for custom data/lore/name; to check by bot scenario (inventory survives a restart). |

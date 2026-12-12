@@ -35,7 +35,8 @@ the server-log check.
   `online_mode = false`, `encryption = false`, authentication, Bedrock, query, management and LAN
   broadcast off, `allow_flight = true` (the bot has no gravity, see Limitations),
   `spawn_protection = 0`, `use_tty = false`, no log file. The world and `plugins/data` start empty.
-  `RUST_LOG=info,pumpkin_wasm_host_common=debug` makes the plugin's `debug!` lines visible
+  `RUST_LOG=info,pumpkin_wasm_host::logging=debug` makes the plugin's `debug!` lines visible (the
+  host re-emits plugin logs under that module since Pumpkin 0.3.0; `pumpkin_wasm_host_common` before)
   (override with `BOT_RUST_LOG`). Console commands go through a FIFO (`target/bot-server/console`).
   The script refuses to start when the port is taken, and a `trap` stops the server and the bot on
   any exit (also Ctrl-C). It never touches `run/` (beyond reading two files), `playtest/` or ports
@@ -265,7 +266,7 @@ iteration of the plugin API, the scenario is **SKIPPED, loudly** (a `SKIP` line,
 | `jar_scale8` | the lifecycle of `jar_lifecycle` with the real default `jar.scale = 8` (every other scenario runs on the harness base `jar.scale = 32`, which `scripts/bot-test.sh` writes unless the scenario names its own) |
 | `dh_disabled` | `distant-horizons.enabled=false`: no message at all |
 | `shell_margin` | plan 15 stage A: the barrier shell is outside the room: all six slabs of a jar at local `-1` / `S`, none on the edges, creative breaks refused (also on the west and north walls, outside the cell's pitch square), blocks placeable on the outermost room layers, the north and west exit walls leave the jar |
-| `shell_migration` | plan 15 stage B: a server saved by the padding-era plugin (fixture `scenarios/fixtures/padding-era`: commit `26ba11f`, scale 8, made by `fixtures/padding-era/make_padding_fixture.scn`) is started with the margin version. A visited jar is migrated in place (frozen, `kind=Migrate` for the column with the old barriers, `kind=FullWithClear` for the void columns next to it, the old `.wjm` file deleted), the old floor/wall/ceiling layers are air, the margin shell stands, every build is unchanged, nothing comes back after leaving and entering again, a barrier placed into the room survives the next load (a `WJS2` snapshot is never stripped); a combined jar that nobody ever visited is generated from its stripped snapshot |
+| `shell_migration` | plan 15 stage B: a server saved by the padding-era plugin (fixture `scenarios/fixtures/padding-era`: commit `26ba11f`, scale 8, made by `fixtures/padding-era/make_padding_fixture.scn`; its region files were moved to Minecraft 26.4 block ids for Pumpkin 0.3.0 by the upgrade path of the README: `--convert-world anvil` on the old server, then `--convert-world pump` on 0.3.0) is started with the margin version. A visited jar is migrated in place (frozen, `kind=Migrate` for the column with the old barriers, `kind=FullWithClear` for the void columns next to it, the old `.wjm` file deleted), the old floor/wall/ceiling layers are air, the margin shell stands, every build is unchanged, nothing comes back after leaving and entering again, a barrier placed into the room survives the next load (a `WJS2` snapshot is never stripped); a combined jar that nobody ever visited is generated from its stripped snapshot |
 
 Selftest commands used: `jar selftest voice`, `jar selftest dh` (the `SELFTEST VOICE …` / `SELFTEST DH …` lines), `jar selftest containment_ring_safe`.
 

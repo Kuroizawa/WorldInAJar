@@ -3,6 +3,11 @@
 wait 1s
 console op {bot}
 expect_chat "Made {bot} a server operator"
+# Pumpkin 0.3.0 spawns animals with new chunks and over time (natural_spawner.rs:630, both under the
+# spawn_mobs game rule): no wild animal may be taken for the summoned one
+console gamerule spawn_mobs false
+console kill @e[type=!player]
+wait 5t
 cmd gamemode survival
 anchor
 cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
@@ -21,9 +26,9 @@ wait 5t
 cmd summon villager ~0.5 ~ ~-0.9 {NoAI:1b}
 wait 5t
 mark
-cmd execute as @e[type=villager,limit=1] at @s run tp @s ~ ~ ~-0.05
+cmd execute as @e[type=villager,limit=1,sort=nearest] at @s run tp @s ~ ~ ~-0.05
 wait 3t
-cmd execute as @e[type=villager,limit=1] at @s run tp @s ~ ~ ~-0.05
+cmd execute as @e[type=villager,limit=1,sort=nearest] at @s run tp @s ~ ~ ~-0.05
 wait 10t
 expect_no_log "went through a portal"
 console kill @e[type=villager]
@@ -32,11 +37,11 @@ wait 5t
 cmd summon cow ~0.5 ~ ~-0.9 {NoAI:1b,CustomName:'"Bessie"',CustomNameVisible:1b}
 wait 5t
 mark
-cmd execute as @e[type=cow,limit=1] at @s run tp @s ~ ~ ~-0.05
+cmd execute as @e[type=cow,name=Bessie,limit=1] at @s run tp @s ~ ~ ~-0.05
 wait 3t
-cmd execute as @e[type=cow,limit=1] at @s run tp @s ~ ~ ~-0.05
+cmd execute as @e[type=cow,name=Bessie,limit=1] at @s run tp @s ~ ~ ~-0.05
 wait 3t
-cmd execute as @e[type=cow,limit=1] at @s run tp @s ~ ~ ~-0.05
+cmd execute as @e[type=cow,name=Bessie,limit=1] at @s run tp @s ~ ~ ~-0.05
 expect_log "went through a portal"
 wait 5t
 echo "the cow crossed; the interior is unloaded, so it is queued"
@@ -46,18 +51,18 @@ expect_world_change
 wait 20t
 # the cow is spawned (from the persisted queue) when the interior chunks load: poll for it
 mark
-console data get entity @e[type=cow,limit=1] CustomName
+console data get entity @e[type=cow,name=Bessie,limit=1] CustomName
 wait 4t
-console data get entity @e[type=cow,limit=1] CustomName
+console data get entity @e[type=cow,name=Bessie,limit=1] CustomName
 wait 4t
-console data get entity @e[type=cow,limit=1] CustomName
+console data get entity @e[type=cow,name=Bessie,limit=1] CustomName
 wait 4t
-console data get entity @e[type=cow,limit=1] CustomName
+console data get entity @e[type=cow,name=Bessie,limit=1] CustomName
 wait 4t
-console data get entity @e[type=cow,limit=1] CustomName
+console data get entity @e[type=cow,name=Bessie,limit=1] CustomName
 wait 4t
-console data get entity @e[type=cow,limit=1] CustomName
+console data get entity @e[type=cow,name=Bessie,limit=1] CustomName
 wait 4t
-console data get entity @e[type=cow,limit=1] CustomName
+console data get entity @e[type=cow,name=Bessie,limit=1] CustomName
 expect_log "Bessie"
 echo "the cow kept its name"

@@ -24,12 +24,12 @@
 #     `# plugins: voiceplugin` builds the PumpkinVoice fork ($PV_FORK, branch feat/addon-api) into
 #     target/voice-plugin/; `# plugins: dhplugin` builds the Distant Horizons support fork
 #     ($DH_FORK, branch feat/dh-world-policy-api) with its own toolchain (pnpm) and keeps the wasm in
-#     target/dh-plugin/; when that toolchain is missing, or the server refuses the plugin because it
-#     was built for another iteration of the plugin API, the scenario is SKIPPED, loudly;
+#     target/dh-plugin/; when that toolchain is missing, or the server refuses any of these plugins
+#     because it was built for another plugin API, the scenario is SKIPPED, loudly;
 #     `# plugins: dhfixture` builds tools/wiaj-bot/fixtures/dh-fixture into target/dh-fixture/: a
 #     tiny plugin named DistantHorizonsSupportPumpkin that answers the documented messages).
 #   env: BOT_PORT (default 25600), BOT_NAME (default WiajBot), BOT_RUST_LOG (server log filter,
-#        default "info,pumpkin_wasm_host_common=debug" so the plugin's debug lines are visible)
+#        default "info,pumpkin_wasm_host::logging=debug,pumpkin_wasm_host_common=debug" so the plugin's debug lines are visible)
 #
 # For every scenario: copies the working tree to target/bot-src, builds the plugin there with a
 # private target dir (target/bot-plugin), builds the bot (target/bot-build), creates a fresh
@@ -48,10 +48,12 @@ BOT_TARGET="$ROOT/target/bot-build"
 SCN_DIR="$ROOT/tools/wiaj-bot/scenarios"
 PORT="${BOT_PORT:-25600}"
 NAME="${BOT_NAME:-WiajBot}"
-SERVER_RUST_LOG="${BOT_RUST_LOG:-info,pumpkin_wasm_host_common=debug}"
+# Plugin log lines are re-emitted by the host under its own module: `pumpkin_wasm_host` from
+# Pumpkin 0.3.0 (`pumpkin-wasm-host/src/logging.rs`), `pumpkin_wasm_host_common` before.
+SERVER_RUST_LOG="${BOT_RUST_LOG:-info,pumpkin_wasm_host::logging=debug,pumpkin_wasm_host_common=debug}"
 HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
 BOT_BIN="$BOT_TARGET/$HOST_TRIPLE/release/wiaj-bot"
-WASM="$PLUGIN_TARGET/wasm32-wasip2/release/world_in_a_jar.wasm"
+WASM="$PLUGIN_TARGET/wasm32-wasip3/release/world_in_a_jar.wasm"
 
 build=1; verbose=(); scenarios=()
 for a in "$@"; do
@@ -350,8 +352,12 @@ for scn in "${scenarios[@]}"; do
   if port_busy "$PORT"; then echo "FAIL port $PORT is already in use (another bot-test run?)"; total_fail=1; break; fi
   prepare_server "$scn"
   if ! start_server; then total_fail=1; stop_server; continue; fi
-  if grep -q 'Failed to load plugin from .*distant-horizons.*different iteration of the API' "$OUT/server.log"; then
-    echo "SKIP: the server refuses the Distant Horizons plugin (built for another iteration of the plugin API: $(grep -m1 'distant-horizons.*different iteration' "$OUT/server.log" | cut -c1-200))"
+  # A third-party plugin of the scenario built for another plugin API (Pumpkin 0.3.0: "unsupported
+  # version of the API: 0.1.0"; earlier nightlies: "different iteration of the API"). Our own plugin
+  # is never skipped this way.
+  refused="$({ grep -E 'Failed to load plugin from .*(different iteration of the API|unsupported version of the API)' "$OUT/server.log" || true; } | { grep -v 'world_in_a_jar' || true; } | head -1)"
+  if [ -n "$refused" ]; then
+    echo "SKIP: the server refuses a plugin this scenario needs (built for another plugin API: $(printf '%s' "$refused" | cut -c1-200))"
     echo "== $base: SKIPPED"
     skipped=$((skipped + 1))
     stop_server

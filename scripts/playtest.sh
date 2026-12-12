@@ -38,7 +38,7 @@ start_server() {
   # after a start from an agent's shell).
   # Plugin debug lines (click decisions, spectator starts, guard verdicts) are kept: a report from
   # a real client can then be traced in server.log.
-  local log="${PLAYTEST_RUST_LOG:-info,pumpkin_wasm_host_common=debug}"
+  local log="${PLAYTEST_RUST_LOG:-info,pumpkin_wasm_host::logging=debug,pumpkin_wasm_host_common=debug}"
   local run="while true; do cat console; done | RUST_LOG='$log' ./wiaj-playtest > server.log 2>&1"
   if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     # The console feeder loop outlives a stopped server: end the old unit first.
