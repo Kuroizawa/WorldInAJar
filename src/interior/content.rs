@@ -538,7 +538,7 @@ pub fn generate(
     _jar_id: JarId,
     chunk_x: i32,
     chunk_z: i32,
-    buffer: &mut ChunkBuffer,
+    buffer: &ChunkBuffer,
 ) {
     if geo.scale <= 0 {
         return;

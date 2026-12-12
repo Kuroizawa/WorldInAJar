@@ -40,7 +40,7 @@ use std::collections::HashSet;
 
 use pumpkin_plugin_api::common::{ClickType, GameMode as ApiGameMode};
 use pumpkin_plugin_api::events::{
-    EventData, EventHandler, EventPriority, InventoryClickEvent, PlayerToggleSneakEvent,
+    EventHandler, EventPriority, InventoryClickEvent, PlayerToggleSneakEvent,
 };
 use pumpkin_plugin_api::{Context, Player, Server};
 use tracing::{debug, warn};
@@ -175,8 +175,8 @@ fn ensure_built(jar: JarId) -> bool {
 
 /// Sets `mode` and verifies it took effect (`set_gamemode` is `false` when nothing changed or a
 /// handler cancelled the change).
-fn set_mode(player: &Player, mode: GameMode) -> bool {
-    player.set_gamemode(api_mode(mode));
+async fn set_mode(player: &Player, mode: GameMode) -> bool {
+    player.set_gamemode(api_mode(mode)).await;
     core_mode(player.get_gamemode()) == mode
 }
 
@@ -237,10 +237,10 @@ pub fn on_load(server: &Server) {
 
 /// Whether `player`'s inventory (main, armor, off hand; not the cursor, not the ender chest)
 /// holds the jar item `jar` (Java `contains(player, jarId)`).
-fn inventory_has_jar(player: &Player, jar: JarId) -> bool {
+async fn inventory_has_jar(player: &Player, jar: JarId) -> bool {
     for slot in 0..PLAYER_SLOTS {
         if let Some(stack) = player.get_inventory_item(slot)
-            && items::jar_id(&stack) == Some(jar)
+            && items::jar_id(&stack).await == Some(jar)
         {
             return true;
         }
@@ -253,7 +253,7 @@ fn inventory_has_jar(player: &Player, jar: JarId) -> bool {
 ///
 /// Runs on a player's click (rare); each player is pre-filtered with one `contains_item(glass)`
 /// call so only holders of glass pay for the slot scan.
-fn find_carrier(server: &Server, jar: JarId, spectator: PlayerId) -> Option<PlayerId> {
+async fn find_carrier(server: &Server, jar: JarId, spectator: PlayerId) -> Option<PlayerId> {
     let material = item_codec::JAR_MATERIAL
         .strip_prefix("minecraft:")
         .unwrap_or(item_codec::JAR_MATERIAL);
@@ -265,7 +265,7 @@ fn find_carrier(server: &Server, jar: JarId, spectator: PlayerId) -> Option<Play
         }
         let maybe = p.get_inventory().as_inventory().contains_item(material)
             || p.get_inventory_item(OFFHAND_SLOT).is_some();
-        if maybe && inventory_has_jar(&p, jar) {
+        if maybe && inventory_has_jar(&p, jar).await {
             holders.push(id);
         }
     }
@@ -328,7 +328,7 @@ fn clear_runtime(pid: PlayerId) {
 // ---------------------------------------------------------------------------------------------
 
 /// `tryStart(player, jar)` (spec03 §C.3, steps 1-12).
-pub fn try_start(server: &Server, player: &Player, jar: &JarRecord) -> SpectatorStart {
+pub async fn try_start(server: &Server, player: &Player, jar: &JarRecord) -> SpectatorStart {
     let pid = pid_of(player);
     // 1.
     if jar.placed()
@@ -338,7 +338,7 @@ pub fn try_start(server: &Server, player: &Player, jar: &JarRecord) -> Spectator
         return SpectatorStart::Unavailable;
     }
     // 2.
-    let Some(carrier_id) = find_carrier(server, jar.id(), pid) else {
+    let Some(carrier_id) = find_carrier(server, jar.id(), pid).await else {
         return SpectatorStart::NoCarrier;
     };
     let Some(carrier_player) = player_by_id(server, carrier_id) else {
@@ -384,11 +384,11 @@ pub fn try_start(server: &Server, player: &Player, jar: &JarRecord) -> Spectator
         s.eids.insert(pid, (own_eid, carrier_eid));
     });
     // 7. The sleeping stand-in marks the body.
-    mirrors::sleep_inside(server, pid, &player.get_name(), jar.id(), [pos.0, pos.1, pos.2], yaw);
+    mirrors::sleep_inside(server, pid, &player.get_name(), jar.id(), [pos.0, pos.1, pos.2], yaw).await;
     // 8.
-    if !set_mode(player, GameMode::Spectator) {
+    if !set_mode(player, GameMode::Spectator).await {
         warn!("could not switch {} to spectator mode; the follow session is cancelled", player.get_name());
-        restore_player(server, pid);
+        restore_player(server, pid).await;
         return SpectatorStart::Unavailable;
     }
     // 9.
@@ -401,8 +401,8 @@ pub fn try_start(server: &Server, player: &Player, jar: &JarRecord) -> Spectator
         [cpos.0, cpos.1, cpos.2],
         carrier_player.get_yaw(),
         carrier_player.get_pitch(),
-    ) {
-        restore_player(server, pid);
+    ).await {
+        restore_player(server, pid).await;
         return SpectatorStart::Unavailable;
     }
     leave_session(server, player, pid);
@@ -446,7 +446,7 @@ pub fn run_latch(server: &Server, pid: PlayerId) {
 // ---------------------------------------------------------------------------------------------
 
 /// `inspect(player, jar)` (spec03 §C.4, steps 1-12).
-pub fn inspect(server: &Server, player: &Player, jar: &JarRecord) -> SpectatorStart {
+pub async fn inspect(server: &Server, player: &Player, jar: &JarRecord) -> SpectatorStart {
     let pid = pid_of(player);
     // 1.
     if jar.placed()
@@ -456,7 +456,7 @@ pub fn inspect(server: &Server, player: &Player, jar: &JarRecord) -> SpectatorSt
         return SpectatorStart::Unavailable;
     }
     // 2.
-    if !inventory_has_jar(player, jar.id()) {
+    if !inventory_has_jar(player, jar.id()).await {
         return SpectatorStart::NoCarrier;
     }
     // 3.
@@ -497,18 +497,18 @@ pub fn inspect(server: &Server, player: &Player, jar: &JarRecord) -> SpectatorSt
         s.validation_after.insert(pid, now.saturating_add(INSPECT_GRACE_TICKS));
     });
     // 7.
-    mirrors::sleep_outside(server, pid, &player.get_name(), &body_world, [body.0, body.1, body.2], yaw);
+    mirrors::sleep_outside(server, pid, &player.get_name(), &body_world, [body.0, body.1, body.2], yaw).await;
     // 8.
-    if !set_mode(player, GameMode::Spectator) {
+    if !set_mode(player, GameMode::Spectator).await {
         warn!("could not switch {} to spectator mode; the inspection is cancelled", player.get_name());
-        restore_player(server, pid);
+        restore_player(server, pid).await;
         return SpectatorStart::Unavailable;
     }
     // 9.
     let geo = geo_of(jar);
     let entry = geo.entry_location(DoorInfo::from_record(jar), yaw, pitch);
     if !geo.contains_assembly_bounds(entry[0], entry[1], entry[2]) {
-        restore_player(server, pid);
+        restore_player(server, pid).await;
         return SpectatorStart::Unavailable;
     }
     let entry_pos = [entry[0], entry[1], entry[2]];
@@ -520,8 +520,8 @@ pub fn inspect(server: &Server, player: &Player, jar: &JarRecord) -> SpectatorSt
         entry_pos,
         entry[3] as f32,
         entry[4] as f32,
-    ) {
-        restore_player(server, pid);
+    ).await {
+        restore_player(server, pid).await;
         return SpectatorStart::Unavailable;
     }
     // 10. `setSpectatorTarget(null)`.
@@ -534,7 +534,7 @@ pub fn inspect(server: &Server, player: &Player, jar: &JarRecord) -> SpectatorSt
 
 /// The trigger of §A.26 step 3: a shift-right click on a jar item in the player's own inventory.
 /// Returns `true` when the click was consumed (the caller cancels it).
-pub fn on_inventory_click(event: &EventData<InventoryClickEvent>) -> bool {
+pub async fn on_inventory_click(event: &InventoryClickEvent) -> bool {
     if !matches!(event.click_type, ClickType::ShiftRight) || event.window_type.is_some() {
         return false;
     }
@@ -543,18 +543,14 @@ pub fn on_inventory_click(event: &EventData<InventoryClickEvent>) -> bool {
     };
     // `clicked_item` is `None` when the host reports the click through its out-of-sync path.
     let id = match event.clicked_item.as_ref() {
-        Some(stack) => items::jar_id(stack),
-        None => event
-            .player
-            .get_inventory_item(hover)
-            .as_ref()
-            .and_then(items::jar_id),
+        Some(stack) => items::jar_id(stack).await,
+        None => items::jar_id_opt(event.player.get_inventory_item(hover).as_ref()).await,
     };
     let Some(id) = id else {
         return false;
     };
     // 3.1 cancel (by the caller); 3.2 the permission.
-    if !permissions::has(&event.player, perm::ENTER) {
+    if !permissions::has(&event.player, perm::ENTER).await {
         text::send_player(&event.player, msg::NO_SPECTATE_PERMISSION);
         return true;
     }
@@ -570,12 +566,12 @@ pub fn on_inventory_click(event: &EventData<InventoryClickEvent>) -> bool {
 }
 
 /// `Job::SpectatorInspect` (§A.26 step 3.3): re-reads the record and starts the inspection.
-pub fn run_inspect(server: &Server, pid: PlayerId, jar: JarId) {
+pub async fn run_inspect(server: &Server, pid: PlayerId, jar: JarId) {
     let Some(player) = player_by_id(server, pid) else {
         return;
     };
     let result = match jar_of(jar) {
-        Some(record) => inspect(server, &player, &record),
+        Some(record) => inspect(server, &player, &record).await,
         None => SpectatorStart::Unavailable,
     };
     if result != SpectatorStart::Started {
@@ -597,16 +593,16 @@ struct Destination {
 
 /// `restore(player)` (spec03 §C.2): `false` when the player has no recovery (or the restore did
 /// not complete: the recovery then stays and is retried).
-pub fn restore_player(server: &Server, pid: PlayerId) -> bool {
+pub async fn restore_player(server: &Server, pid: PlayerId) -> bool {
     let Some(recovery) = state::with_spectators(|s| s.recoveries.get(&pid).cloned()).flatten() else {
         return false;
     };
-    restore_with(server, pid, &recovery)
+    restore_with(server, pid, &recovery).await
 }
 
 /// `restore(player, recovery)` (spec03 §C.13). Idempotent: every step may be repeated; the
 /// recovery is removed only at the end, after the return teleport succeeded.
-pub fn restore_with(server: &Server, pid: PlayerId, recovery: &SpectatorRecovery) -> bool {
+pub async fn restore_with(server: &Server, pid: PlayerId, recovery: &SpectatorRecovery) -> bool {
     let Some(player) = player_by_id(server, pid) else {
         return false;
     };
@@ -663,13 +659,13 @@ pub fn restore_with(server: &Server, pid: PlayerId, recovery: &SpectatorRecovery
         destination.pos,
         destination.yaw,
         destination.pitch,
-    ) {
+    ).await {
         retarget_carrier(server, pid, recovery);
         return false;
     }
     // 5. The saved mode is restored as Java does (unconditionally); a mode that could not be set
     // keeps the entry so the next attempt (tick / join / `/jar exit`) tries again.
-    if !set_mode(&player, recovery.game_mode()) {
+    if !set_mode(&player, recovery.game_mode()).await {
         warn!(
             "could not restore the game mode of {} ({:?}); the return point is kept",
             player.get_name(),
@@ -737,7 +733,7 @@ pub const STEADY_CALLS_LIMIT: u64 = 4;
 
 /// Tick phase `spectators` (spec03 §C.5). One `is_empty` check and no host call while nobody is
 /// spectating; at most 4 host calls per active spectator per tick.
-pub fn tick(server: &Server, _budget: &mut Budget) {
+pub async fn tick(server: &Server, _budget: &mut Budget) {
     let work = state::with_spectators(|s| {
         if s.active.is_empty() && s.restoring.is_empty() {
             return None;
@@ -758,7 +754,7 @@ pub fn tick(server: &Server, _budget: &mut Budget) {
     // Players that must be restored: joined with a recovery, or a failed restore (§C.5 step 2).
     for (pid, retry) in restoring {
         if retry_due(retry.attempts, retry.last, now) {
-            run_pending_restore(server, pid, retry, now, &mut cost);
+            run_pending_restore(server, pid, retry, now, &mut cost).await;
         }
     }
 
@@ -768,7 +764,7 @@ pub fn tick(server: &Server, _budget: &mut Budget) {
         if is_active(pid) {
             let before = cost.calls;
             cost.heavy = false;
-            tick_active(server, pid, now, &mut cost, &mut carriers);
+            tick_active(server, pid, now, &mut cost, &mut carriers).await;
             if !cost.heavy {
                 steady_max = steady_max.max(cost.calls.saturating_sub(before));
             }
@@ -786,7 +782,7 @@ pub fn tick(server: &Server, _budget: &mut Budget) {
     }
 }
 
-fn run_pending_restore(server: &Server, pid: PlayerId, retry: RestoreRetry, now: u64, cost: &mut Cost) {
+async fn run_pending_restore(server: &Server, pid: PlayerId, retry: RestoreRetry, now: u64, cost: &mut Cost) {
     cost.calls += 1;
     let Some(recovery) = state::with_spectators(|s| s.recoveries.get(&pid).cloned()).flatten() else {
         state::with_spectators(|s| {
@@ -801,7 +797,7 @@ fn run_pending_restore(server: &Server, pid: PlayerId, retry: RestoreRetry, now:
         });
         return;
     }
-    if restore_with(server, pid, &recovery) {
+    if restore_with(server, pid, &recovery).await {
         return; // `restore_with` cleared the runtime state
     }
     state::with_spectators(|s| {
@@ -819,7 +815,7 @@ fn run_pending_restore(server: &Server, pid: PlayerId, retry: RestoreRetry, now:
     });
 }
 
-fn tick_active(server: &Server, pid: PlayerId, now: u64, cost: &mut Cost, carriers: &mut HashSet<PlayerId>) {
+async fn tick_active(server: &Server, pid: PlayerId, now: u64, cost: &mut Cost, carriers: &mut HashSet<PlayerId>) {
     let Some((recovery, validation, sneaking)) = state::with_spectators(|s| {
         s.recoveries
             .get(&pid)
@@ -839,7 +835,7 @@ fn tick_active(server: &Server, pid: PlayerId, now: u64, cost: &mut Cost, carrie
     match tick_gate(recovery.kind(), usable, now, validation) {
         TickGate::Restore => {
             cost.heavy = true;
-            restore_with(server, pid, &recovery);
+            restore_with(server, pid, &recovery).await;
         }
         TickGate::InspectGrace => {
             // Step 4: no bounds check yet; only keep the mode.
@@ -850,7 +846,7 @@ fn tick_active(server: &Server, pid: PlayerId, now: u64, cost: &mut Cost, carrie
             if core_mode(player.get_gamemode()) != GameMode::Spectator {
                 cost.calls += 1;
                 cost.heavy = true;
-                player.set_gamemode(ApiGameMode::Spectator);
+                player.set_gamemode(ApiGameMode::Spectator).await;
             }
         }
         TickGate::InspectBounds => {
@@ -867,22 +863,22 @@ fn tick_active(server: &Server, pid: PlayerId, now: u64, cost: &mut Cost, carrie
                 let waited_until = validation.unwrap_or(0).saturating_add(INSPECT_ENTRY_WAIT_TICKS);
                 if now >= waited_until {
                     cost.heavy = true;
-                    restore_with(server, pid, &recovery);
+                    restore_with(server, pid, &recovery).await;
                 }
                 return;
             }
             let p = player.get_position();
             if !geo_of(&jar).contains_assembly_bounds(p.0, p.1, p.2) {
                 cost.heavy = true;
-                restore_with(server, pid, &recovery);
+                restore_with(server, pid, &recovery).await;
             }
         }
-        TickGate::Follow => follow_tick(server, pid, &recovery, now, cost, carriers),
+        TickGate::Follow => follow_tick(server, pid, &recovery, now, cost, carriers).await,
     }
 }
 
 /// §C.5 steps 6-10 for a `FOLLOW_CARRIER` spectator.
-fn follow_tick(
+async fn follow_tick(
     server: &Server,
     pid: PlayerId,
     recovery: &SpectatorRecovery,
@@ -892,7 +888,7 @@ fn follow_tick(
 ) {
     let Some(carrier_id) = recovery.carrier_id() else {
         cost.heavy = true;
-        restore_with(server, pid, recovery);
+        restore_with(server, pid, recovery).await;
         return;
     };
     if now.is_multiple_of(CARRIER_CHECK_TICKS) {
@@ -906,11 +902,11 @@ fn follow_tick(
     if core_mode(player.get_gamemode()) != GameMode::Spectator {
         cost.calls += 1;
         cost.heavy = true;
-        player.set_gamemode(ApiGameMode::Spectator);
+        player.set_gamemode(ApiGameMode::Spectator).await;
     }
     let eids = state::with_spectators(|s| s.eids.get(&pid).copied()).flatten();
     let Some((own, carrier_eid)) = eids else {
-        repair(server, &player, pid, recovery, now, cost);
+        repair(server, &player, pid, recovery, now, cost).await;
         return;
     };
     // Steps 8-10.
@@ -918,21 +914,21 @@ fn follow_tick(
     match classify_camera(player.get_camera_entity_id(), own, carrier_eid) {
         CameraState::Foreign => {
             cost.heavy = true;
-            restore_with(server, pid, recovery);
+            restore_with(server, pid, recovery).await;
         }
         CameraState::Carrier => {
             // `lockCamera`: re-sent every tick (the client detaches silently).
             cost.calls += 1;
             player.set_camera_entity_id(carrier_eid);
         }
-        CameraState::Own => repair(server, &player, pid, recovery, now, cost),
+        CameraState::Own => repair(server, &player, pid, recovery, now, cost).await,
     }
 }
 
 /// The camera is not on the carrier: the host reset it because the carrier is in another world
 /// (it only follows targets of the spectator's own world), or it was never latched. Brings the
 /// spectator to the carrier's world, then latches. Rate limited (a few host calls).
-fn repair(server: &Server, player: &Player, pid: PlayerId, recovery: &SpectatorRecovery, now: u64, cost: &mut Cost) {
+async fn repair(server: &Server, player: &Player, pid: PlayerId, recovery: &SpectatorRecovery, now: u64, cost: &mut Cost) {
     cost.heavy = true;
     let due = state::with_spectators(|s| {
         let last = s.last_repair.get(&pid).copied();
@@ -953,7 +949,7 @@ fn repair(server: &Server, player: &Player, pid: PlayerId, recovery: &SpectatorR
     cost.calls += 1;
     let Some(carrier_player) = player_by_id(server, carrier_id) else {
         // The carrier is gone (offline): back inside the jar.
-        restore_with(server, pid, recovery);
+        restore_with(server, pid, recovery).await;
         return;
     };
     cost.calls += 4;
@@ -967,7 +963,7 @@ fn repair(server: &Server, player: &Player, pid: PlayerId, recovery: &SpectatorR
             [p.0, p.1, p.2],
             carrier_player.get_yaw(),
             carrier_player.get_pitch(),
-        );
+        ).await;
         tick::run_later(2, Job::SpectatorLatch(pid));
         return;
     }
@@ -983,7 +979,7 @@ fn repair(server: &Server, player: &Player, pid: PlayerId, recovery: &SpectatorR
 /// The carrier scan of `carrier` found `jars` in its inventory: every follower of a jar that is
 /// missing is returned (spec03 §C.5 step 6: "the carrier's main inventory no longer contains the
 /// jar").
-pub fn on_carrier_scanned(server: &Server, carrier: PlayerId, jars: &HashSet<JarId>) {
+pub async fn on_carrier_scanned(server: &Server, carrier: PlayerId, jars: &HashSet<JarId>) {
     let lost: Vec<PlayerId> = state::with_spectators(|s| {
         if s.active.is_empty() {
             return Vec::new();
@@ -1003,7 +999,7 @@ pub fn on_carrier_scanned(server: &Server, carrier: PlayerId, jars: &HashSet<Jar
     .unwrap_or_default();
     for pid in lost {
         debug!("{carrier} no longer holds the jar of follower {pid}");
-        restore_player(server, pid);
+        restore_player(server, pid).await;
     }
 }
 
@@ -1015,9 +1011,8 @@ pub fn on_carrier_scanned(server: &Server, carrier: PlayerId, jars: &HashSet<Jar
 /// `transfer::slot`).
 pub fn register_events(context: &Context) -> Result<(), String> {
     context
-        .register_event_handler::<PlayerToggleSneakEvent, _>(SneakHandler, EventPriority::Highest, true)
-        .map(|_| ())
-        .map_err(|err| format!("Failed to register PlayerToggleSneakEvent: {err}"))
+        .register_event_handler::<PlayerToggleSneakEvent, _>(SneakHandler, EventPriority::Highest, true);
+    Ok(())
 }
 
 /// §A.10: sneaking returns a `FOLLOW_CARRIER` spectator. Event based: the host fires
@@ -1028,7 +1023,9 @@ pub fn register_events(context: &Context) -> Result<(), String> {
 struct SneakHandler;
 
 impl EventHandler<PlayerToggleSneakEvent> for SneakHandler {
-    fn handle(&self, _server: Server, mut event: EventData<PlayerToggleSneakEvent>) -> EventData<PlayerToggleSneakEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerToggleSneakEvent>) {
+        let Ok(mut event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerToggleSneakEvent = async move {
         // Sneaking is a hot event: no host call unless somebody has a recovery.
         if !event.is_sneaking || event.cancelled || state::with_spectators(|s| s.recoveries.is_empty()).unwrap_or(true) {
             return event;
@@ -1044,14 +1041,17 @@ impl EventHandler<PlayerToggleSneakEvent> for SneakHandler {
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 /// `Job::SpectatorRestore`: the restore a sneak asked for. A failed restore is retried.
-pub fn run_restore_job(server: &Server, pid: PlayerId) {
+pub async fn run_restore_job(server: &Server, pid: PlayerId) {
     state::with_spectators(|s| {
         s.sneak_pending.remove(&pid);
     });
-    if has_recovery(pid) && !restore_player(server, pid) {
+    if has_recovery(pid) && !restore_player(server, pid).await {
         let now = state::current_tick();
         state::with_spectators(|s| {
             s.restoring.insert(pid, RestoreRetry { attempts: 0, last: now });
@@ -1083,7 +1083,7 @@ pub fn on_join(pid: PlayerId) {
 
 /// `onQuit(player)` (spec03 §C.7): the quitting player's own recovery stays (memory and disk);
 /// everybody who follows them is returned at once.
-pub fn on_quit(server: &Server, pid: PlayerId) {
+pub async fn on_quit(server: &Server, pid: PlayerId) {
     let followers: Vec<(PlayerId, SpectatorRecovery)> = state::with_spectators(|s| {
         s.active.remove(&pid);
         s.validation_after.remove(&pid);
@@ -1101,14 +1101,14 @@ pub fn on_quit(server: &Server, pid: PlayerId) {
     })
     .unwrap_or_default();
     for (spectator, recovery) in followers {
-        restore_with(server, spectator, &recovery);
+        restore_with(server, spectator, &recovery).await;
     }
     // Java saves here; every change of the recoveries is already persisted when it happens.
 }
 
 /// `carrierDropped(carrier, jarId)` (spec03 §C.8): anyone following `carrier` through `jar` is
 /// returned at once.
-pub fn carrier_dropped(server: &Server, carrier: PlayerId, jar: JarId) {
+pub async fn carrier_dropped(server: &Server, carrier: PlayerId, jar: JarId) {
     let followers: Vec<(PlayerId, SpectatorRecovery)> = state::with_spectators(|s| {
         s.active
             .iter()
@@ -1120,14 +1120,14 @@ pub fn carrier_dropped(server: &Server, carrier: PlayerId, jar: JarId) {
     })
     .unwrap_or_default();
     for (spectator, recovery) in followers {
-        restore_with(server, spectator, &recovery);
+        restore_with(server, spectator, &recovery).await;
     }
 }
 
 /// The carrier died: its inventory is on the ground (or kept), but a corpse is nobody to follow.
 /// Java had no such hook (the tick noticed the empty inventory); returning the followers now
 /// avoids a window of up to a second.
-pub fn carrier_died(server: &Server, carrier: PlayerId) {
+pub async fn carrier_died(server: &Server, carrier: PlayerId) {
     let followers: Vec<(PlayerId, SpectatorRecovery)> = state::with_spectators(|s| {
         s.active
             .iter()
@@ -1139,13 +1139,13 @@ pub fn carrier_died(server: &Server, carrier: PlayerId) {
     })
     .unwrap_or_default();
     for (spectator, recovery) in followers {
-        restore_with(server, spectator, &recovery);
+        restore_with(server, spectator, &recovery).await;
     }
 }
 
 /// `placed(jar)` (spec03 §C.9): everybody whose recovery points at the jar is restored (online
 /// players only; offline ones are restored when they join).
-pub fn placed(server: &Server, jar: JarId) {
+pub async fn placed(server: &Server, jar: JarId) {
     let affected: Vec<(PlayerId, SpectatorRecovery)> = state::with_spectators(|s| {
         s.recoveries
             .iter()
@@ -1155,14 +1155,14 @@ pub fn placed(server: &Server, jar: JarId) {
     })
     .unwrap_or_default();
     for (pid, recovery) in affected {
-        restore_with(server, pid, &recovery);
+        restore_with(server, pid, &recovery).await;
     }
 }
 
 /// `prepareAttachment(source, combined, offsets)` (spec03 §C.10): remaps the recoveries of the
 /// source jar onto the combined jar before the source record disappears. Offsets are in
 /// assembly cells.
-pub fn prepare_attachment(server: &Server, source: &JarRecord, combined: &JarRecord, offset: [i32; 3]) {
+pub async fn prepare_attachment(server: &Server, source: &JarRecord, combined: &JarRecord, offset: [i32; 3]) {
     let affected: Vec<(PlayerId, SpectatorRecovery)> = state::with_spectators(|s| {
         s.recoveries
             .iter()
@@ -1208,7 +1208,7 @@ pub fn prepare_attachment(server: &Server, source: &JarRecord, combined: &JarRec
                 [remapped.relative_x(), remapped.relative_y(), remapped.relative_z()],
                 combined_geo.min,
             );
-            mirrors::move_sleeper(server, pid, &player.get_name(), &world::world_name(), abs, remapped.yaw());
+            mirrors::move_sleeper(server, pid, &player.get_name(), &world::world_name(), abs, remapped.yaw()).await;
         }
     }
     save();
@@ -1216,7 +1216,7 @@ pub fn prepare_attachment(server: &Server, source: &JarRecord, combined: &JarRec
 
 /// `deleted(jar)` (spec03 §C.11): every recovery of the jar becomes a plain fallback return and
 /// its owner is restored when online.
-pub fn deleted(server: &Server, jar: &JarRecord) {
+pub async fn deleted(server: &Server, jar: &JarRecord) {
     let affected: Vec<(PlayerId, SpectatorRecovery)> = state::with_spectators(|s| {
         s.recoveries
             .iter()
@@ -1246,7 +1246,7 @@ pub fn deleted(server: &Server, jar: &JarRecord) {
         });
         crate::voice::mark_dirty();
         mirrors::wake(server, pid);
-        restore_with(server, pid, &updated);
+        restore_with(server, pid, &updated).await;
     }
     save();
 }

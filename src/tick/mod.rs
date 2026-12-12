@@ -4,8 +4,8 @@
 use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
-use pumpkin_plugin_api::scheduler::{self, SchedulerExt};
-use pumpkin_plugin_api::{Context, Server};
+use pumpkin_plugin_api::scheduler;
+use pumpkin_plugin_api::Server;
 use tracing::warn;
 use wiaj_core::ids::{JarId, PlayerId};
 
@@ -177,54 +177,74 @@ impl Budget {
 }
 
 // UPSTREAM S2: tasks do not run during /tick freeze (missing)
-/// One tick phase: a name (for the timing table) and its entry point.
-type Phase = (&'static str, fn(&Server, &mut Budget));
-
-/// Ordered tick phases executed on every server tick (Plan C2).
+/// Names of the ordered tick phases executed on every server tick (Plan C2), for the timing table.
 ///
 /// Order = priority: cheap latency-sensitive work (queued jobs, session sync, walk-through
 /// detection) runs before bulk background work (scanner, probes, integrity sweep, carrier scan,
 /// lore), which only gets what is left of the shared [`Budget`]. Later plans append one entry
-/// here instead of registering additional scheduled tasks.
-const PHASES: &[Phase] = &[
-    // Cheap, latency-sensitive: world readiness, teleport marks, walk-through detection (every
-    // tick), session sync (every 5th tick), queued jobs (restore, redirects, after-transition).
-    ("ensure_world", interior::tick_ensure_world),
-    ("policy_expire", interior::policy::tick_expire),
-    ("walkthrough", transfer::players::tick_walkthrough),
-    // Spectators: the camera lock / bounds check (one is_empty check while nobody spectates).
-    ("spectators", spectator::tick),
-    ("sync_sessions", interior::sync_sessions_tick),
-    ("items", transfer::items::tick),
-    ("mobs", transfer::mobs::tick),
-    // Mirrors follow their sources every tick (smooth movement); idle without viewers.
-    ("mirrors", preview::mirrors::tick),
-    ("jobs", phase_delayed_jobs),
-    // Bulk background work, in the order of how soon its result is needed. It only gets what is
-    // left of the shared budget.
-    // Cell materialization first: the scanner must not read a chunk before it was written, and
-    // an arriving player is frozen until their chunks are done (priority slice).
-    ("materialize", interior::materialize::tick),
-    ("scanner", interior::scanner::tick_scan),
-    ("preview_viewers", preview::tick_viewers),
-    ("preview_sample", preview::tick_sample),
-    ("interior_viewers", preview::interior::tick_viewers),
-    ("interior_sample", preview::interior::tick_sample),
-    // The persisted outside cache: captures of unviewed jars, dirty writes (idle: two checks).
-    ("outside_capture", preview::outside::tick),
-    ("preview_send", preview::tick_send),
-    ("integrity", listener::protect::tick_integrity_sweep),
-    ("carrier", carrier::tick_scan),
-    ("lore", lore::tick_lore),
-    ("probe", deferred::tick_probe),
-    ("doomed", doomed::tick_doomed),
-    // Soft integrations: a cheap probe every 200 ticks while the other plugin is absent, nothing
-    // else (plan 14 B / C).
-    ("voice", crate::voice::tick),
-    ("dh", crate::dh::tick),
-    ("content_flush", interior::content::tick_flush),
-    ("storage_flush", storage::tick_flush),
+/// here and one arm in [`run_phase`] instead of registering additional scheduled tasks.
+const PHASES: &[&str] = &[
+    "ensure_world",
+    "policy_expire",
+    "walkthrough",
+    "spectators",
+    "sync_sessions",
+    "items",
+    "mobs",
+    "mirrors",
+    "jobs",
+    "materialize",
+    "scanner",
+    "preview_viewers",
+    "preview_sample",
+    "interior_viewers",
+    "interior_sample",
+    "outside_capture",
+    "preview_send",
+    "integrity",
+    "carrier",
+    "lore",
+    "probe",
+    "doomed",
+    "voice",
+    "dh",
+    "content_flush",
+    "storage_flush",
 ];
+
+/// Runs tick phase `index` (the index into [`PHASES`]). Plugin API v0.2 made most phases async,
+/// so the table of function pointers became this dispatch.
+async fn run_phase(index: usize, server: &Server, budget: &mut Budget) {
+    match index {
+        0 => interior::tick_ensure_world(server, budget).await,
+        1 => interior::policy::tick_expire(server, budget),
+        2 => transfer::players::tick_walkthrough(server, budget).await,
+        3 => spectator::tick(server, budget).await,
+        4 => interior::sync_sessions_tick(server, budget).await,
+        5 => transfer::items::tick(server, budget).await,
+        6 => transfer::mobs::tick(server, budget).await,
+        7 => preview::mirrors::tick(server, budget).await,
+        8 => phase_delayed_jobs(server, budget).await,
+        9 => interior::materialize::tick(server, budget).await,
+        10 => interior::scanner::tick_scan(server, budget),
+        11 => preview::tick_viewers(server, budget),
+        12 => preview::tick_sample(server, budget),
+        13 => preview::interior::tick_viewers(server, budget),
+        14 => preview::interior::tick_sample(server, budget),
+        15 => preview::outside::tick(server, budget),
+        16 => preview::tick_send(server, budget).await,
+        17 => listener::protect::tick_integrity_sweep(server, budget).await,
+        18 => carrier::tick_scan(server, budget).await,
+        19 => lore::tick_lore(server, budget).await,
+        20 => deferred::tick_probe(server, budget).await,
+        21 => doomed::tick_doomed(server, budget).await,
+        22 => crate::voice::tick(server, budget).await,
+        23 => crate::dh::tick(server, budget).await,
+        24 => interior::content::tick_flush(server, budget),
+        25 => storage::tick_flush(server, budget),
+        _ => {}
+    }
+}
 
 /// Number of tick phases (size of the timing table).
 pub const PHASE_COUNT: usize = PHASES.len();
@@ -267,7 +287,7 @@ pub fn log_phase_times() {
     spectator::log_stats();
     preview::outside::log_summary();
     interior::materialize::log_stats();
-    let names: Vec<&str> = PHASES.iter().map(|&(name, _)| name).collect();
+    let names: Vec<&str> = PHASES.to_vec();
     let lines = state::with_tick(|t| t.phase_times.take_report(&names));
     if let Some([avg, max]) = lines {
         tracing::info!("SELFTEST INFO phase_times: {avg}");
@@ -291,8 +311,8 @@ pub fn log_phase_times() {
 
 // UPSTREAM S3: handlers stall the tick, one global guest permit, no threads: budgeted queues (missing)
 /// Starts the single repeating 1-tick task for the entire plugin (Plan C1).
-pub fn start(context: &Context) {
-    let task_id = context.schedule_repeating_task(1, 1, on_tick);
+pub fn start() {
+    let task_id = scheduler::schedule_repeating_task(1, 1, on_tick);
     state::with_tick(|t| {
         t.task_id = Some(task_id);
     });
@@ -365,7 +385,24 @@ pub fn cached_players(server: &Server) -> Vec<PlayerSnapshot> {
 }
 
 // UPSTREAM S1: every schedule_* leaks its closure: one repeating task (fixed only in the v0.2 SDK)
-fn on_tick(server: Server) {
+/// Set while a tick runs. The tick awaits host calls; should the host ever start the next run of
+/// the repeating task before the previous one finished, that run is skipped instead of
+/// interleaving with it (R2: the plugin state is not designed for two ticks at once).
+static TICK_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TICK_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+async fn on_tick(server: Server) {
+    use std::sync::atomic::Ordering;
+    if TICK_RUNNING.swap(true, Ordering::Acquire) {
+        let skipped = TICK_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::debug!("tick: previous run still in progress, skipped ({skipped} so far)");
+        return;
+    }
+    tick_body(server).await;
+    TICK_RUNNING.store(false, Ordering::Release);
+}
+
+async fn tick_body(server: Server) {
     let start = Instant::now();
     let tick = state::increment_tick();
     state::with_tick(|t| t.exempt_ns = 0);
@@ -378,8 +415,8 @@ fn on_tick(server: Server) {
     // Per-phase wall-clock accounting: two clock reads per phase, one lock per tick.
     let mut phase_ns = [0u64; PHASE_COUNT];
     let mut phase_start = start;
-    for (&(_, phase), slot) in PHASES.iter().zip(phase_ns.iter_mut()) {
-        phase(&server, &mut budget);
+    for (index, slot) in phase_ns.iter_mut().enumerate() {
+        run_phase(index, &server, &mut budget).await;
         let phase_end = Instant::now();
         *slot = u64::try_from(phase_end.duration_since(phase_start).as_nanos()).unwrap_or(u64::MAX);
         phase_start = phase_end;
@@ -424,7 +461,7 @@ fn on_tick(server: Server) {
     }
 }
 
-fn phase_delayed_jobs(server: &Server, budget: &mut Budget) {
+async fn phase_delayed_jobs(server: &Server, budget: &mut Budget) {
     let now = state::current_tick();
     let mut executed = 0usize;
     // Jobs are popped one at a time so the budget is checked between them; whatever is still
@@ -440,27 +477,27 @@ fn phase_delayed_jobs(server: &Server, budget: &mut Budget) {
             break;
         };
         executed += 1;
-        run_job(server, budget, job);
+        run_job(server, budget, job).await;
     }
 }
 
-fn run_job(server: &Server, budget: &mut Budget, job: Job) {
+async fn run_job(server: &Server, budget: &mut Budget, job: Job) {
     match job {
             Job::ConvertMarkers(player_id) => {
                 if let Some(player) =
                     server.get_player_by_uuid(state::uuid_from_player_id(player_id))
                 {
-                    let _ = recipes::convert_markers(&player);
+                    let _ = recipes::convert_markers(&player).await;
                 }
             }
             Job::RestoreSession { player, attempt } => {
-                interior::restore_session(server, player, attempt);
+                interior::restore_session(server, player, attempt).await;
             }
             Job::Compose => {
                 interior::content::step_compose(server, budget);
             }
             Job::ComposeDone { target_cell, token } => {
-                if !combine::on_compose_done(server, target_cell, token) {
+                if !combine::on_compose_done(server, target_cell, token).await {
                     interior::content::on_compose_done(server, target_cell, token);
                 }
             }
@@ -474,25 +511,25 @@ fn run_job(server: &Server, budget: &mut Budget, job: Job) {
                 detach,
                 attempt,
             } => {
-                listener::break_::after_break(server, jar, pos, player, detach, attempt);
+                listener::break_::after_break(server, jar, pos, player, detach, attempt).await;
             }
             Job::IntegrityJar(jar) => {
-                listener::protect::integrity_jar(server, jar);
+                listener::protect::integrity_jar(server, jar).await;
             }
             Job::IntegrityNear { pos } => {
-                listener::protect::integrity_near(server, pos);
+                listener::protect::integrity_near(server, pos).await;
             }
             Job::CheckDeleted(id) => {
-                doomed::check_deleted(server, id);
+                doomed::check_deleted(server, id).await;
             }
             Job::EndRelocation { cell, op } => {
-                combine::end_relocation(server, cell, op);
+                combine::end_relocation(server, cell, op).await;
             }
             Job::ScanPlayer { player, hint } => {
-                carrier::run_scan_job(server, player, &hint);
+                carrier::run_scan_job(server, player, &hint).await;
             }
             Job::RespawnInsideJar { player, jar } => {
-                listener::isolation::run_respawn_inside_jar(server, player, jar);
+                listener::isolation::run_respawn_inside_jar(server, player, jar).await;
             }
             Job::AfterTransition { player, jars } => {
                 listener::isolation::run_after_transition(server, player, &jars);
@@ -506,22 +543,22 @@ fn run_job(server: &Server, budget: &mut Budget, job: Job) {
                 yaw_bits,
                 pitch_bits,
             } => {
-                listener::isolation::run_redirect(server, player, jar, yaw_bits, pitch_bits);
+                listener::isolation::run_redirect(server, player, jar, yaw_bits, pitch_bits).await;
             }
             Job::SpectatorLatch(player) => {
                 spectator::run_latch(server, player);
             }
             Job::SpectatorRestore(player) => {
-                spectator::run_restore_job(server, player);
+                spectator::run_restore_job(server, player).await;
             }
             Job::SpectatorInspect { player, jar } => {
-                spectator::run_inspect(server, player, jar);
+                spectator::run_inspect(server, player, jar).await;
             }
             Job::Back { player, action } => {
-                crate::back::run_action(server, player, action);
+                crate::back::run_action(server, player, action).await;
             }
             Job::PurgeStale { player, jar, container } => {
-                crate::back::run_purge(server, player, jar, container);
+                crate::back::run_purge(server, player, jar, container).await;
             }
             Job::VoiceDirty => crate::voice::mark_dirty(),
     }

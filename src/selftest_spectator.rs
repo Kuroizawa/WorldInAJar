@@ -123,7 +123,7 @@ fn real_file_roundtrip(
 /// jar (relative position + offset x scale), `deleted` turns it into a plain fallback with no
 /// jar and no carrier, and neither touches an offline player. Only runs while no live recovery
 /// exists (it persists through the real file, which the check leaves empty).
-pub fn check_hooks(server: &Server) -> Result<(), String> {
+pub async fn check_hooks(server: &Server) -> Result<(), String> {
     use wiaj_core::assembly::JarAssembly;
     let live = state::with_spectators(|s| !s.recoveries.is_empty() || !s.active.is_empty() || !s.restoring.is_empty())
         .unwrap_or(true);
@@ -160,8 +160,8 @@ pub fn check_hooks(server: &Server) -> Result<(), String> {
     state::with_spectators(|s| {
         s.recoveries.insert(ghost, recovery);
     });
-    let outcome = (|| {
-        spectator::prepare_attachment(server, &source, &combined, [2, 0, -1]);
+    let outcome : Result<(), String> = async {
+        spectator::prepare_attachment(server, &source, &combined, [2, 0, -1]).await;
         let remapped = state::with_spectators(|s| s.recoveries.get(&ghost).cloned())
             .flatten()
             .ok_or("the recovery vanished")?;
@@ -174,7 +174,7 @@ pub fn check_hooks(server: &Server) -> Result<(), String> {
         {
             return Err(format!("remap is wrong: {remapped:?}"));
         }
-        spectator::deleted(server, &combined);
+        spectator::deleted(server, &combined).await;
         let fallback = state::with_spectators(|s| s.recoveries.get(&ghost).cloned())
             .flatten()
             .ok_or("the recovery vanished after delete")?;
@@ -182,11 +182,12 @@ pub fn check_hooks(server: &Server) -> Result<(), String> {
             return Err(format!("delete left a jar or a carrier: {fallback:?}"));
         }
         // The player is offline: the recovery is applied when they join, never lost.
-        if spectator::restore_player(server, ghost) || !spectator::has_recovery(ghost) {
+        if spectator::restore_player(server, ghost).await || !spectator::has_recovery(ghost) {
             return Err("an offline player's recovery was consumed".into());
         }
         Ok(())
-    })();
+    }
+    .await;
     state::with_spectators(|s| {
         s.recoveries.clear();
     });
@@ -197,7 +198,7 @@ pub fn check_hooks(server: &Server) -> Result<(), String> {
 /// `spectator_idle`: with nobody spectating the tick phase makes zero host calls (it returns after
 /// one `is_empty` check), and a restore of a player that is not online changes nothing (the
 /// recovery stays, so it can be applied when the player joins; the restore is idempotent).
-pub fn check_idle(server: &Server) -> Result<(), String> {
+pub async fn check_idle(server: &Server) -> Result<(), String> {
     let busy = state::with_spectators(|s| !s.recoveries.is_empty() || !s.active.is_empty() || !s.restoring.is_empty())
         .unwrap_or(true);
     if busy {
@@ -209,7 +210,7 @@ pub fn check_idle(server: &Server) -> Result<(), String> {
     const ROUNDS: u32 = 200;
     for _ in 0..ROUNDS {
         let mut budget = Budget::new(Instant::now() + Duration::from_millis(5), u32::MAX);
-        spectator::tick(server, &mut budget);
+        spectator::tick(server, &mut budget).await;
     }
     let per_call_ns = started.elapsed().as_nanos() / u128::from(ROUNDS);
     let calls_after = state::with_spectators(|s| s.host_calls).unwrap_or(0);
@@ -226,8 +227,8 @@ pub fn check_idle(server: &Server) -> Result<(), String> {
     state::with_spectators(|s| {
         s.recoveries.insert(ghost, recovery);
     });
-    let first = spectator::restore_player(server, ghost);
-    let second = spectator::restore_player(server, ghost);
+    let first = spectator::restore_player(server, ghost).await;
+    let second = spectator::restore_player(server, ghost).await;
     let kept = spectator::has_recovery(ghost);
     state::with_spectators(|s| {
         s.recoveries.remove(&ghost);

@@ -39,18 +39,18 @@ pub fn saw(id: JarId) {
 /// entities and containers in loaded chunks cannot be enumerated and are covered by the doomed
 /// grace period instead).
 #[must_use]
-pub fn item_exists(server: &Server, id: JarId) -> bool {
+pub async fn item_exists(server: &Server, id: JarId) -> bool {
     for player in server.get_all_players() {
         for slot in 0..PLAYER_SLOTS {
             if let Some(stack) = player.get_inventory_item(slot)
-                && items::jar_id(&stack) == Some(id)
+                && items::jar_id(&stack).await == Some(id)
             {
                 return true;
             }
         }
         for slot in 0..ENDER_SLOTS {
             if let Some(stack) = player.get_ender_chest_item(slot)
-                && items::jar_id(&stack) == Some(id)
+                && items::jar_id(&stack).await == Some(id)
             {
                 return true;
             }
@@ -61,7 +61,7 @@ pub fn item_exists(server: &Server, id: JarId) -> bool {
 
 /// `Job::CheckDeleted(id)` (spec03 §A.33): if the id is not reserved again, the record exists,
 /// is not placed and no item is found, the jar goes on the doomed list.
-pub fn check_deleted(server: &Server, id: JarId) {
+pub async fn check_deleted(server: &Server, id: JarId) {
     if hooks::is_reserved(id) {
         return;
     }
@@ -71,7 +71,7 @@ pub fn check_deleted(server: &Server, id: JarId) {
     if rec.placed() {
         return;
     }
-    if item_exists(server, id) {
+    if item_exists(server, id).await {
         debug!("jar {id}: item found in an online inventory; not doomed");
         saw(id);
         return;
@@ -86,14 +86,14 @@ pub fn check_deleted(server: &Server, id: JarId) {
 
 /// `deleteJar(id)` (spec03 §A.34), steps in order: record lookup, spectator hook, repository
 /// removal, preview hook, interior destruction (occupants are ejected), log line.
-pub fn delete_jar(server: &Server, id: JarId) {
+pub async fn delete_jar(server: &Server, id: JarId) {
     let Some(jar) = state::with_repo(|r| r.by_id(id).cloned()).flatten() else {
         return;
     };
-    hooks::spectator::deleted(server, &jar);
+    hooks::spectator::deleted(server, &jar).await;
     let _ = state::with_repo(|r| r.remove(id));
     hooks::preview::remove(id);
-    interior::destroy(server, &jar);
+    interior::destroy(server, &jar).await;
     info!("Deleted jar world {id}.");
 }
 
@@ -101,7 +101,7 @@ pub fn delete_jar(server: &Server, id: JarId) {
 /// searched for one last time and deleted when nobody saw it.
 ///
 /// Costs one repository lock per 20 ticks when nothing is doomed.
-pub fn tick_doomed(server: &Server, _budget: &mut Budget) {
+pub async fn tick_doomed(server: &Server, _budget: &mut Budget) {
     if !state::current_tick().is_multiple_of(TICK_INTERVAL) {
         return;
     }
@@ -112,10 +112,10 @@ pub fn tick_doomed(server: &Server, _budget: &mut Budget) {
         if !still_orphan || hooks::is_reserved(id) {
             continue;
         }
-        if item_exists(server, id) {
+        if item_exists(server, id).await {
             info!("jar {id}: item found at the end of the grace period; kept");
             continue;
         }
-        delete_jar(server, id);
+        delete_jar(server, id).await;
     }
 }

@@ -11,7 +11,7 @@ use crate::text::{self, msg};
 pub struct CreateHandler;
 
 impl CommandHandler for CreateHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: Server,
@@ -22,11 +22,11 @@ impl CommandHandler for CreateHandler {
             text::send_sender(&sender, msg::PLAYERS_ONLY);
             return Ok(1);
         };
-        if !permissions::has(&player, perm::CREATE) {
+        if !permissions::has(&player, perm::CREATE).await {
             text::send_player(&player, msg::NO_PERMISSION);
             return Ok(1);
         }
-        if !items::give(&player, items::make_blank_jar) {
+        if !items::give(&player, items::make_blank_jar).await {
             text::send_player(&player, msg::INVENTORY_FULL);
             return Ok(1);
         }

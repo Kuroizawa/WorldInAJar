@@ -3,7 +3,7 @@
 //! them to `JavaPlayer::send_packet`.
 //!
 //! One wrong index or serializer id disconnects the client, so every constant below cites the
-//! source of the **running** server (`.reference/pumpkin-master`, protocol 777):
+//! source of the **running** server (Pumpkin `0.3.0+26.4-26.70`, protocol 778; unchanged from 777):
 //!
 //! | Constant | Value | Source |
 //! |---|---|---|
@@ -24,20 +24,21 @@
 //! are written by `pumpkin-protocol/src/java/client/play/entity_metadata.rs` (`Metadata::write`
 //! `:119-170`, `bool` `:212`, `f32` `:332`, `Vector3<f32>` `:419-427`). The host copies the bytes of
 //! `CSetEntityMetadata` verbatim after the entity id
-//! (`pumpkin-wasm-host-v0_1/src/generated_packets.rs:361-364`).
+//! (`pumpkin-wasm-host/src/generated_packets.rs:387-392` at 0.3.0).
 
 /// `CSpawnEntity.r_type` of a `block_display` (protocol id, **not** the WIT enum index).
 pub const R_BLOCK_DISPLAY: i32 = 15;
 
 /// Plan 10 C3: the skin of a mannequin mirror is sent per viewer as a *Set Entity Data* packet for
 /// the mirror's **real** entity id. Every constant and layout below is the one the running server
-/// writes for any mannequin that carries a profile (`.reference/pumpkin-master`, protocol 777):
+/// writes for any mannequin that carries a profile (Pumpkin `0.3.0+26.4-26.70`, protocol 778):
 ///
 /// | Fact | Value | Source |
 /// |---|---|---|
-/// | profile index | 17 (`mannequin::DATA_PROFILE`) | `pumpkin-data/src/generated/tracked_data.rs:11553-11556` |
+/// | entity type id | 86 (was 84 at 26.3) | `pumpkin-data/src/generated/entity_type.rs:7252-7253` |
+/// | profile index | 17 (`mannequin::DATA_PROFILE`) | `pumpkin-data/src/generated/tracked_data.rs:11749-11750` |
 /// | profile serializer | 41 (`RESOLVABLE_PROFILE`) | `pumpkin-data/src/generated/meta_data_type.rs:41` |
-/// | description index | 19 (`mannequin::DATA_DESCRIPTION`, optional component = 6) | `tracked_data.rs:11513-11516`, `meta_data_type.rs:30` |
+/// | description index | 19 (`mannequin::DATA_DESCRIPTION`, optional component = 6) | `tracked_data.rs:11709-11710`, `meta_data_type.rs:30` |
 /// | entry framing | `u8 index`, `VarInt type`, value | `pumpkin-protocol/.../play/entity_metadata.rs:119-135` |
 /// | value codec | `ProfileImpl::serialize` (`MetadataSerializer for ProfileImpl`) | `entity_metadata.rs:517-526`, `pumpkin-protocol/src/codec/data_component.rs:2915-2970` |
 /// | partial-profile golden (test "the wire form vanilla expects") | `0, 1 len name, 0, 1, 8 "textures", len value, 0, 0,0,0,0` | `data_component.rs:3649-3680` |
@@ -46,7 +47,7 @@ pub const R_BLOCK_DISPLAY: i32 = 15;
 ///
 /// Indices and type ids do not depend on the protocol version
 /// (`TrackedId::get` / `MetaDataType::id` ignore it).
-pub const R_MANNEQUIN: i32 = 84;
+pub const R_MANNEQUIN: i32 = 86;
 
 /// Serializer type ids (`meta_data_type.rs`).
 pub mod ty {

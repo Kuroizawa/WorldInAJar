@@ -45,7 +45,7 @@ pub fn check_interior_idle(server: &Server) -> Result<(), String> {
 
 /// `mirrors_idle`: with no viewer anywhere the mirror phase makes zero host calls and holds no
 /// mirror.
-pub fn check_mirrors_idle(server: &Server) -> Result<(), String> {
+pub async fn check_mirrors_idle(server: &Server) -> Result<(), String> {
     let (calls0, alive0, _, _) = mirrors::counters();
     let viewers = state::with_preview(|p| {
         p.scenes.values().any(|s| !s.viewers.is_empty()) || p.interior.scenes.values().any(|s| !s.viewers.is_empty())
@@ -55,7 +55,7 @@ pub fn check_mirrors_idle(server: &Server) -> Result<(), String> {
         return Ok(());
     }
     for _ in 0..3 {
-        mirrors::tick(server, &mut budget());
+        mirrors::tick(server, &mut budget()).await;
     }
     let (calls1, alive1, _, _) = mirrors::counters();
     if calls1 != calls0 || alive1 != 0 {
@@ -263,8 +263,8 @@ pub fn check_interior_incremental() -> Result<(), String> {
 }
 
 /// `mirror_cycle`: a mirror of a mob is created, read back, moved and removed through the real code.
-pub fn check_mirror_cycle(server: &Server) -> Result<(), String> {
-    let (move_calls, remove_calls) = mirrors::selftest_cycle(server)?;
+pub async fn check_mirror_cycle(server: &Server) -> Result<(), String> {
+    let (move_calls, remove_calls) = mirrors::selftest_cycle(server).await?;
     info!(
         "SELFTEST INFO mirror_cycle: move = {move_calls} counted host calls (world scan path, no anchor player), removal = {remove_calls}"
     );
@@ -273,19 +273,19 @@ pub fn check_mirror_cycle(server: &Server) -> Result<(), String> {
 
 /// `sleeper_flow`: a sleeping body is created, registered, replaced by a move and removed by a
 /// wake; nothing stays registered.
-pub fn check_sleeper_flow(server: &Server) -> Result<(), String> {
+pub async fn check_sleeper_flow(server: &Server) -> Result<(), String> {
     if crate::worlds::by_key(server, "world|minecraft:overworld").is_none() {
         return Ok(());
     }
     let who = PlayerId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_00a1);
     let pos = [4096.5, 200.0, 4096.5];
-    if !mirrors::sleep_outside(server, who, "SleepyBot", "world|minecraft:overworld", pos, 90.0) {
+    if !mirrors::sleep_outside(server, who, "SleepyBot", "world|minecraft:overworld", pos, 90.0).await {
         return Err("sleep_outside failed".into());
     }
     if mirrors::sleeper_count() != 1 {
         return Err(format!("{} sleepers after sleep_outside", mirrors::sleeper_count()));
     }
-    if !mirrors::move_sleeper(server, who, "SleepyBot", "world|minecraft:overworld", [4100.5, 200.0, 4096.5], 0.0) || mirrors::sleeper_count() != 1 {
+    if !mirrors::move_sleeper(server, who, "SleepyBot", "world|minecraft:overworld", [4100.5, 200.0, 4096.5], 0.0).await || mirrors::sleeper_count() != 1 {
         return Err("move_sleeper did not replace the body".into());
     }
     mirrors::wake(server, who);
@@ -294,7 +294,7 @@ pub fn check_sleeper_flow(server: &Server) -> Result<(), String> {
     }
     // The interior flavour: a body in the interior world, then woken again.
     let jar = wiaj_core::ids::JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_00a2);
-    if !mirrors::sleep_inside(server, who, "SleepyBot", jar, [5000.5, 40.0, 5000.5], 0.0) || mirrors::sleeper_count() != 1 {
+    if !mirrors::sleep_inside(server, who, "SleepyBot", jar, [5000.5, 40.0, 5000.5], 0.0).await || mirrors::sleeper_count() != 1 {
         return Err("sleep_inside failed".into());
     }
     mirrors::wake(server, who);

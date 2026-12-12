@@ -14,7 +14,7 @@
 //!   `EntityExplodeEvent` is registered (non-blocking) and it schedules an integrity check.
 
 use pumpkin_plugin_api::events::{
-    BlockPistonExtendEvent, BlockPistonRetractEvent, EntityExplodeEvent, EventData, EventHandler,
+    BlockPistonExtendEvent, BlockPistonRetractEvent, EntityExplodeEvent, EventHandler,
     EventPriority,
 };
 use pumpkin_plugin_api::world::BlockPos;
@@ -41,14 +41,11 @@ const EXPLOSION_MAX_JARS_PER_WORLD: usize = 64;
 /// Registers piston (blocking) and explosion (non-blocking) handlers.
 pub fn register_events(context: &Context) -> Result<(), String> {
     context
-        .register_event_handler::<BlockPistonExtendEvent, _>(PistonHandler, EventPriority::Highest, true)
-        .map_err(|e| format!("Failed to register piston extend handler: {e}"))?;
+        .register_event_handler::<BlockPistonExtendEvent, _>(PistonHandler, EventPriority::Highest, true);
     context
-        .register_event_handler::<BlockPistonRetractEvent, _>(PistonHandler, EventPriority::Highest, true)
-        .map_err(|e| format!("Failed to register piston retract handler: {e}"))?;
+        .register_event_handler::<BlockPistonRetractEvent, _>(PistonHandler, EventPriority::Highest, true);
     context
-        .register_event_handler::<EntityExplodeEvent, _>(ExplosionHandler, EventPriority::Highest, false)
-        .map_err(|e| format!("Failed to register explosion handler: {e}"))?;
+        .register_event_handler::<EntityExplodeEvent, _>(ExplosionHandler, EventPriority::Highest, false);
     Ok(())
 }
 
@@ -70,11 +67,9 @@ pub fn piston_blocked(piston: [i32; 3], direction: &str) -> bool {
 struct PistonHandler;
 
 impl EventHandler<BlockPistonExtendEvent> for PistonHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        mut event: EventData<BlockPistonExtendEvent>,
-    ) -> EventData<BlockPistonExtendEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, BlockPistonExtendEvent>) {
+        let Ok(mut event) = wiaj_event.get() else { return };
+        let wiaj_out: BlockPistonExtendEvent = async move {
         if !event.cancelled
             && piston_blocked(
                 [event.block_pos.x, event.block_pos.y, event.block_pos.z],
@@ -85,14 +80,15 @@ impl EventHandler<BlockPistonExtendEvent> for PistonHandler {
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 impl EventHandler<BlockPistonRetractEvent> for PistonHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        mut event: EventData<BlockPistonRetractEvent>,
-    ) -> EventData<BlockPistonRetractEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, BlockPistonRetractEvent>) {
+        let Ok(mut event) = wiaj_event.get() else { return };
+        let wiaj_out: BlockPistonRetractEvent = async move {
         if !event.cancelled
             && piston_blocked(
                 [event.block_pos.x, event.block_pos.y, event.block_pos.z],
@@ -102,17 +98,18 @@ impl EventHandler<BlockPistonRetractEvent> for PistonHandler {
             event.cancelled = true;
         }
         event
+    }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
     }
 }
 
 struct ExplosionHandler;
 
 impl EventHandler<EntityExplodeEvent> for ExplosionHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        event: EventData<EntityExplodeEvent>,
-    ) -> EventData<EntityExplodeEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, EntityExplodeEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: EntityExplodeEvent = async move {
         let has_jars = state::with_repo(|r| r.has_placed_jars()).unwrap_or(false);
         if has_jars && !event.cancelled {
             let (x, y, z) = event.position;
@@ -121,6 +118,9 @@ impl EventHandler<EntityExplodeEvent> for ExplosionHandler {
             }
         }
         event
+    }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
     }
 }
 
@@ -137,20 +137,20 @@ fn floor_i32(v: f64) -> Option<i32> {
 }
 
 /// `Job::IntegrityNear`: repairs every jar with a footprint block near `pos`.
-pub fn integrity_near(server: &Server, pos: [i32; 3]) {
+pub async fn integrity_near(server: &Server, pos: [i32; 3]) {
     let ids = state::with_repo(|r| {
         r.placed_near_any_world(pos, EXPLOSION_RADIUS, EXPLOSION_MAX_JARS_PER_WORLD)
     })
     .unwrap_or_default();
     for id in ids {
-        integrity_jar(server, id);
+        integrity_jar(server, id).await;
     }
 }
 
 // UPSTREAM V5: explosion/piston events carry no block list or world: integrity sweep (missing)
 /// Verifies the glass footprint of `jar_id` and sets missing glass back (R3: loaded chunks only).
 /// Returns the number of repaired blocks.
-pub fn integrity_jar(server: &Server, jar_id: JarId) -> u32 {
+pub async fn integrity_jar(server: &Server, jar_id: JarId) -> u32 {
     let Some(rec) = state::with_repo(|r| r.by_id(jar_id).cloned()).flatten() else {
         return 0;
     };
@@ -199,7 +199,7 @@ pub fn integrity_jar(server: &Server, jar_id: JarId) -> u32 {
         };
         if world.get_block_state_id(bp) != glass {
             debug!("integrity restores glass at {pos:?} of jar {jar_id} (tick {})", state::current_tick());
-            world.set_block_state(bp, glass, no_physics_flags());
+            world.set_block_state(bp, glass, no_physics_flags()).await;
             hooks::preview::transport_block(rec.world(), pos);
             repaired = repaired.saturating_add(1);
         }
@@ -212,7 +212,7 @@ pub fn integrity_jar(server: &Server, jar_id: JarId) -> u32 {
 
 /// Tick phase: verifies [`SWEEP_JARS_PER_TICK`] placed jars per tick, round-robin (Plan 05 F3).
 /// Makes no host call when no jar is placed.
-pub fn tick_integrity_sweep(server: &Server, budget: &mut Budget) {
+pub async fn tick_integrity_sweep(server: &Server, budget: &mut Budget) {
     if !state::with_repo(|r| r.has_placed_jars()).unwrap_or(false) {
         return;
     }
@@ -229,7 +229,7 @@ pub fn tick_integrity_sweep(server: &Server, budget: &mut Budget) {
         if !budget.time_left() {
             break;
         }
-        integrity_jar(server, id);
+        integrity_jar(server, id).await;
     }
 }
 

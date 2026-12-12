@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 #![deny(
+    unused_must_use,
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
@@ -64,25 +65,28 @@ impl Plugin for WorldInAJar {
             authors: vec!["Kuroizawa".into()],
             description: env!("CARGO_PKG_DESCRIPTION").into(),
             dependencies: vec![],
-            permissions: vec!["fs.read.data".into(), "fs.write.data".into()],
+            permissions: vec![
+                pumpkin_plugin_api::permissions::FS_READ_DATA.into(),
+                pumpkin_plugin_api::permissions::FS_WRITE_DATA.into(),
+            ],
         }
     }
 
-    fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
-        if let Err(err) = load_inner(&context) {
+    async fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
+        if let Err(err) = load_inner(&context).await {
             error!("WorldInAJar failed to load: {err}");
             return Err(err);
         }
         Ok(())
     }
 
-    fn on_unload(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_unload(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
         tick::stop();
         preview::mirrors::on_unload(&context.get_server());
-        preview::flush_all(&context.get_server());
+        preview::flush_all(&context.get_server()).await;
         spectator::on_unload();
-        voice::on_unload();
-        dh::on_unload();
+        voice::on_unload().await;
+        dh::on_unload().await;
         interior::materialize::on_unload(&context.get_server());
         storage::force_save();
         info!("WorldInAJar {} unloaded", env!("CARGO_PKG_VERSION"));
@@ -91,7 +95,7 @@ impl Plugin for WorldInAJar {
 }
 
 // UPSTREAM S4: a trap kills the plugin until reload: panic-free code, no auto-restart (missing)
-fn load_inner(context: &Context) -> Result<(), String> {
+async fn load_inner(context: &Context) -> Result<(), String> {
     // Lifecycle order (Plan 02 K + Plan 03 B1 + Plan 04 C1/E5):
     // 1 init STATE (data folder) -> 2 config -> 3 repository, sessions, cells dir, deferred queue
     // -> 4 interior world & generator (before events/commands) -> 5 permissions -> 6 recipes
@@ -113,7 +117,7 @@ fn load_inner(context: &Context) -> Result<(), String> {
     interior::materialize::init();
     // Plan 10 C5: mirrors of a crashed run are orphans (needs the deferred queue).
     preview::mirrors::init();
-    interior::init(&server);
+    interior::init(&server).await;
     interior::materialize::warn_view_reach(&server);
     // Plan 11: the spectator return points (the first world's name is the default fallback).
     let default_world = worlds::default_key(&server);
@@ -136,7 +140,7 @@ fn load_inner(context: &Context) -> Result<(), String> {
         }
     });
     permissions::register_all(context)?;
-    recipes::register_recipes(&server)?;
+    recipes::register_recipes(&server).await?;
     // The back menu's click handler goes first: it cancels every click of a player with a menu
     // open before any other handler of the same event looks at it.
     back::register_events(context)?;
@@ -147,10 +151,10 @@ fn load_inner(context: &Context) -> Result<(), String> {
     transfer::slot::register_events(context)?;
     spectator::register_events(context)?;
     listener::isolation::init(&server);
-    commands::register_all(context)?;
-    tick::start(context);
+    commands::register_all(context).await?;
+    tick::start();
     // Plan 07 F: finish structural operations a crash interrupted (needs the tick scheduler).
-    let _ = combine::recover(&server);
+    let _ = combine::recover(&server).await;
 
     let jar_count = state::with_repo(|repo| repo.len()).unwrap_or(0);
     info!(

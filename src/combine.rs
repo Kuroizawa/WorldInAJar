@@ -189,7 +189,7 @@ fn abort_keep_journal(op_id: u64) -> Option<PendingOp> {
 
 /// Handles `Job::ComposeDone`. Returns `true` when `token` belonged to a combination /
 /// detachment (completed or aborted), `false` when it is somebody else's (selftest).
-pub fn on_compose_done(server: &Server, target_cell: i32, token: u64) -> bool {
+pub async fn on_compose_done(server: &Server, target_cell: i32, token: u64) -> bool {
     enum Step {
         Foreign,
         Aborted,
@@ -225,16 +225,16 @@ pub fn on_compose_done(server: &Server, target_cell: i32, token: u64) -> bool {
         }
         Step::Waiting => true,
         Step::Done(op) => {
-            finish(server, &op);
+            finish(server, &op).await;
             true
         }
     }
 }
 
 /// Completion of an operation (all compose jobs done).
-fn finish(server: &Server, op: &PendingOp) {
+async fn finish(server: &Server, op: &PendingOp) {
     // C1: occupants first; the old cells are only forgotten afterwards.
-    relocate_occupants(server, op);
+    relocate_occupants(server, op).await;
     match &op.kind {
         OpKind::Attach {
             target,
@@ -245,10 +245,10 @@ fn finish(server: &Server, op: &PendingOp) {
             interior::destroy_cell(target.cell());
             // 11.2: spectators, repository, previews, source interior.
             if let Some(src) = source {
-                hooks::spectator::placed(server, combined.id());
+                hooks::spectator::placed(server, combined.id()).await;
                 let _ = state::with_repo(|r| r.remove(src.id()));
                 hooks::preview::remove(src.id());
-                interior::destroy(server, src);
+                interior::destroy(server, src).await;
             }
             // 11.3
             hooks::release(target.id(), source.as_ref().map(JarRecord::id));
@@ -304,7 +304,7 @@ fn finish(server: &Server, op: &PendingOp) {
 
 /// C1: moves every session (online or persisted) of the old cells to the new cell(s):
 /// `new = old_local + offset_cells * scale + new_cell_min`.
-fn relocate_occupants(server: &Server, op: &PendingOp) {
+async fn relocate_occupants(server: &Server, op: &PendingOp) {
     let interior_world = interior::world_name();
     let now = state::current_tick();
     let mut refresh: Vec<Option<JarId>> = Vec::new();
@@ -320,7 +320,7 @@ fn relocate_occupants(server: &Server, op: &PendingOp) {
     .flatten();
 
     for old in &op.old_cells {
-        entities::relocate_cell(server, old);
+        entities::relocate_cell(server, old).await;
         let rows: Vec<(PlayerId, Session)> = state::with_sessions(|s| {
             s.iter()
                 .filter(|(_, sess)| sess.jar == old.old_jar)
@@ -377,7 +377,7 @@ fn relocate_occupants(server: &Server, op: &PendingOp) {
                 );
             });
             if let Some(p) = player.as_ref() {
-                if policy::teleport(server, p, &interior_world, new_pos, new_yaw, new_pitch) {
+                if policy::teleport(server, p, &interior_world, new_pos, new_yaw, new_pitch).await {
                     // The new cell was written while nobody was near it and its chunks reach the
                     // client only now: the occupant stays frozen until the blocks around them
                     // were sent again, so they cannot fall through a floor their client lacks.
@@ -401,7 +401,7 @@ fn relocate_occupants(server: &Server, op: &PendingOp) {
 
 /// `Job::EndRelocation`: drops the relocating guard of `cell` (if still owned by `op`) after
 /// teleporting any player still standing in the abandoned cell to their session position.
-pub fn end_relocation(server: &Server, cell: i32, op: u64) {
+pub async fn end_relocation(server: &Server, cell: i32, op: u64) {
     let owned = state::with_combine(|c| c.relocating.get(&cell) == Some(&op)).unwrap_or(false);
     if !owned {
         return;
@@ -429,13 +429,13 @@ pub fn end_relocation(server: &Server, cell: i32, op: u64) {
         match session {
             Some(sess) => {
                 warn!("player {} was still in abandoned cell {cell}; teleporting again", snap.id);
-                if policy::teleport(server, &player, &interior_world, sess.pos, sess.yaw, sess.pitch) {
+                if policy::teleport(server, &player, &interior_world, sess.pos, sess.yaw, sess.pitch).await {
                     interior::materialize::note_forced_arrival(snap.id, sess.pos);
                 }
             }
             None => {
                 if let Some((world, p, yaw, pitch)) = interior::service::default_world_spawn(server) {
-                    let _ = policy::teleport(server, &player, &world, p, yaw, pitch);
+                    let _ = policy::teleport(server, &player, &world, p, yaw, pitch).await;
                 }
             }
         }
@@ -521,14 +521,14 @@ pub struct RecoverySummary {
 ///   snapshot only the completion steps run (relocation of persisted sessions, forgetting the
 ///   old cells, removing the source record).
 /// * A poisoned repository skips recovery entirely (the journal is kept).
-pub fn recover(server: &Server) -> RecoverySummary {
+pub async fn recover(server: &Server) -> RecoverySummary {
     let journal = state::with_combine(|c| c.journal.clone()).unwrap_or_default();
-    recover_ops(server, journal.ops())
+    recover_ops(server, journal.ops()).await
 }
 
 /// [`recover`] for an explicit list of journaled operations (the selftest must not touch
 /// operations that are genuinely in flight).
-pub fn recover_ops(server: &Server, ops: &[PendingOpRecord]) -> RecoverySummary {
+pub async fn recover_ops(server: &Server, ops: &[PendingOpRecord]) -> RecoverySummary {
     let mut summary = RecoverySummary {
         found: ops.len(),
         ..RecoverySummary::default()
@@ -550,7 +550,7 @@ pub fn recover_ops(server: &Server, ops: &[PendingOpRecord]) -> RecoverySummary 
         c.next_op = c.next_op.max(max);
     });
     for rec in ops {
-        recover_one(server, rec, &mut summary);
+        recover_one(server, rec, &mut summary).await;
     }
     info!(
         "pending operation recovery: {} found, {} discarded, {} recomposed, {} completed, {} failed",
@@ -559,7 +559,7 @@ pub fn recover_ops(server: &Server, ops: &[PendingOpRecord]) -> RecoverySummary 
     summary
 }
 
-fn recover_one(server: &Server, rec: &PendingOpRecord, summary: &mut RecoverySummary) {
+async fn recover_one(server: &Server, rec: &PendingOpRecord, summary: &mut RecoverySummary) {
     // Did the new records reach `jars.json`?
     let switched: Vec<(JarId, i32)> = state::with_repo(|r| {
         rec.new_records()
@@ -598,7 +598,7 @@ fn recover_one(server: &Server, rec: &PendingOpRecord, summary: &mut RecoverySum
     if missing.is_empty() {
         let done = state::with_combine(|c| c.ops.remove(&op_id)).flatten();
         if let Some(op) = done {
-            finish(server, &op);
+            finish(server, &op).await;
             summary.completed += 1;
         }
         return;

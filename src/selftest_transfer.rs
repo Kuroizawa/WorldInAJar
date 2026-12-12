@@ -297,13 +297,13 @@ pub(crate) fn snapshot(id: PlayerId, world: &str, pos: [f64; 3]) -> PlayerSnapsh
 
 /// `walkthrough_idle`: the phase makes no host call beyond the shared player cache when nobody is
 /// near a portal or inside a jar, nor for an idle occupant; the count at the door is logged.
-pub fn check_walkthrough_idle(server: &Server) -> Result<(), String> {
+pub async fn check_walkthrough_idle(server: &Server) -> Result<(), String> {
     let now = state::current_tick();
     let far = [
         snapshot(PlayerId::from_u128(PLAYER_A), "world|minecraft:overworld", [5_000_000.5, 70.0, 5_000_000.5]),
         snapshot(PlayerId::from_u128(PLAYER_B), "world|minecraft:overworld", [-5_000_000.5, 70.0, 12.5]),
     ];
-    let a = players::run_phase(server, &far, now);
+    let a = players::run_phase(server, &far, now).await;
     if a.host_calls != 0 || a.candidates != 0 || a.transfers != 0 {
         return Err(format!("nobody near a portal: {a:?}"));
     }
@@ -328,21 +328,21 @@ pub fn check_walkthrough_idle(server: &Server) -> Result<(), String> {
             },
         )
     });
-    let result = (|| {
+    let result : Result<(), String> = async {
         let min = geo.min;
         let s = f64::from(SCALE);
         let middle = [f64::from(min[0]) + s / 2.0, f64::from(min[1]) + 2.0, f64::from(min[2]) + s / 2.0];
-        let idle = players::run_phase(server, &[snapshot(walker, &interior_world, middle)], now);
+        let idle = players::run_phase(server, &[snapshot(walker, &interior_world, middle)], now).await;
         if idle.host_calls != 0 || idle.candidates != 0 {
             return Err(format!("idle occupant: {idle:?}"));
         }
         // Next to the north wall (z = min + 0.5), moving toward it: the position delta decides,
         // so the only host call is the player lookup of the transfer itself (offline test player).
         let door = [f64::from(min[0]) + s / 2.0, f64::from(min[1]) + 2.0, f64::from(min[2]) + 0.5];
-        let at_door = players::run_phase(server, &[snapshot(walker, &interior_world, door)], now);
+        let at_door = players::run_phase(server, &[snapshot(walker, &interior_world, door)], now).await;
         // First sighting at the door (no previous position): the velocity is needed first.
         players::forget_player(walker);
-        let first = players::run_phase(server, &[snapshot(walker, &interior_world, door)], now);
+        let first = players::run_phase(server, &[snapshot(walker, &interior_world, door)], now).await;
         info!(
             "SELFTEST INFO walkthrough_idle: nobody near a portal = {} host calls; idle occupant = {} host calls; \
              occupant at the door (offline test player) = {} host call(s) with a known previous position, \
@@ -353,7 +353,8 @@ pub fn check_walkthrough_idle(server: &Server) -> Result<(), String> {
             return Err(format!("occupant at the door was not a candidate: {at_door:?}"));
         }
         Ok(())
-    })();
+    }
+    .await;
     state::with_sessions(|s| s.remove(walker));
     state::with_repo(|r| r.remove(jar));
     for id in [PlayerId::from_u128(PLAYER_A), PlayerId::from_u128(PLAYER_B), walker] {
@@ -399,7 +400,7 @@ fn journal_file_ops() -> Result<usize, String> {
 
 /// `pending_op_discard`: an operation whose records never reached the repository is dropped and
 /// the journal file ends up empty.
-pub fn check_pending_op_discard(server: &Server) -> Result<(), String> {
+pub async fn check_pending_op_discard(server: &Server) -> Result<(), String> {
     let (mut rec, _, _) = attach_record(OP_DISCARD, false)?;
     // `combined` is NOT in the global repository: the operation never took effect.
     if let OpData::Attach { combined, .. } = &mut rec.data {
@@ -412,7 +413,7 @@ pub fn check_pending_op_discard(server: &Server) -> Result<(), String> {
     if journal_file_ops()? != before.saturating_add(1) {
         return Err("the journal file does not contain the persisted operation".to_owned());
     }
-    let summary = combine::recover_ops(server, &[rec]);
+    let summary = combine::recover_ops(server, &[rec]).await;
     if summary.discarded != 1 || summary.recomposed != 0 || summary.completed != 0 {
         return Err(format!("unexpected summary {summary:?}"));
     }
@@ -425,7 +426,7 @@ pub fn check_pending_op_discard(server: &Server) -> Result<(), String> {
 /// Starts `pending_op_recovery`: persists a fake attach operation whose new records are in the
 /// repository but whose target snapshot is missing, runs the recovery routine and returns the
 /// operation id to poll. [`verify_recovery`] checks the result.
-pub fn start_pending_op_recovery(server: &Server) -> Result<u64, String> {
+pub async fn start_pending_op_recovery(server: &Server) -> Result<u64, String> {
     use pumpkin_plugin_api::world::resolve_block_state;
     let stone = resolve_block_state("minecraft:stone", &[]).ok_or("no stone state")?;
     let dirt = resolve_block_state("minecraft:dirt", &[]).ok_or("no dirt state")?;
@@ -475,7 +476,7 @@ pub fn start_pending_op_recovery(server: &Server) -> Result<u64, String> {
     if journal_file_ops().is_err_and(|_| true) {
         return Err("could not persist the fake operation".to_owned());
     }
-    let summary = combine::recover_ops(server, &[rec]);
+    let summary = combine::recover_ops(server, &[rec]).await;
     if summary.recomposed != 1 {
         return Err(format!("expected one recomposed operation, got {summary:?}"));
     }

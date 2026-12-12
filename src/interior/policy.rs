@@ -19,7 +19,7 @@ const ARRIVAL_CLEAR_MIN_AGE_TICKS: u64 = 3;
 /// Marks the player in `in_flight_teleports` before teleporting so later isolation guards can
 /// allow the move, and clears the marker either when arrival is observed or 40 ticks later.
 /// Returns `false` if `world_name` is not loaded.
-pub fn teleport(
+pub async fn teleport(
     server: &Server,
     player: &Player,
     world_name: &str,
@@ -44,7 +44,7 @@ pub fn teleport(
     }
 
     // Detached teleport — lock is NOT held across this host call.
-    player.teleport((pos[0], pos[1], pos[2]), Some(yaw), Some(pitch), target_world);
+    player.teleport((pos[0], pos[1], pos[2]), Some(yaw), Some(pitch), target_world).await;
     true
 }
 

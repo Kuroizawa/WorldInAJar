@@ -4,7 +4,7 @@
 //! from the breaking player. Non-player breaks (`player == None`: fluids, pistons, `/setblock`,
 //! `/fill destroy`) of a placed jar's glass are cancelled and the jar gets an integrity check.
 
-use pumpkin_plugin_api::events::{BlockBreakEvent, EventData, EventHandler, EventPriority};
+use pumpkin_plugin_api::events::{BlockBreakEvent, EventHandler, EventPriority};
 use pumpkin_plugin_api::world::BlockPos;
 use pumpkin_plugin_api::{Context, Player, Server, World};
 use tracing::{debug, warn};
@@ -26,20 +26,17 @@ pub fn register_events(context: &Context) -> Result<(), String> {
             JarBreakHandler,
             EventPriority::Lowest,
             true,
-        )
-        .map(|_| ())
-        .map_err(|err| format!("Failed to register JarBreakHandler: {err}"))
+        );
+    Ok(())
 }
 
 struct JarBreakHandler;
 
 // UPSTREAM V4: break event has no world, non-player breaks are world-blind (missing)
 impl EventHandler<BlockBreakEvent> for JarBreakHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        mut event: EventData<BlockBreakEvent>,
-    ) -> EventData<BlockBreakEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, BlockBreakEvent>) {
+        let Ok(mut event) = wiaj_event.get() else { return };
+        let wiaj_out: BlockBreakEvent = async move {
         let pos = [event.block_pos.x, event.block_pos.y, event.block_pos.z];
         // Step 1.
         if event.cancelled {
@@ -137,6 +134,9 @@ impl EventHandler<BlockBreakEvent> for JarBreakHandler {
         hooks::preview::transport_block(&world_name, pos);
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 /// `Job::AfterBreak` (spec03 §A.4 step 7): detach a part or pick the whole jar up.
@@ -146,7 +146,7 @@ impl EventHandler<BlockBreakEvent> for JarBreakHandler {
 /// the two. A job that still sees glass therefore looks again on the next tick (up to
 /// `BREAK_LOOKS` looks, `attempt` counts them) and keeps the "break pending" shield of the
 /// integrity sweep up meanwhile; only a block that stays glass counts as cancelled.
-pub fn after_break(
+pub async fn after_break(
     server: &Server,
     jar_id: JarId,
     pos: [i32; 3],
@@ -155,7 +155,7 @@ pub fn after_break(
     attempt: u8,
 ) {
     debug!("AfterBreak {pos:?} tick={} attempt={attempt} detach={detach_requested}", state::current_tick());
-    if after_break_step(server, jar_id, pos, player, detach_requested, attempt) {
+    if after_break_step(server, jar_id, pos, player, detach_requested, attempt).await {
         tick::run_later(
             1,
             Job::AfterBreak {
@@ -175,7 +175,7 @@ pub fn after_break(
 
 /// One look of [`after_break`]. Returns `true` when the broken block is still glass and the
 /// host may yet remove it (look again next tick).
-fn after_break_step(
+async fn after_break_step(
     server: &Server,
     jar_id: JarId,
     pos: [i32; 3],
@@ -221,26 +221,26 @@ fn after_break_step(
 
     // 7.3: detach granularity is a part (spec03 §A.4 step 7.3, Plan 06 B).
     if detach_requested && current.parts().len() > 1 {
-        detach::detach_part(server, player_handle.as_ref(), &current, pos);
+        detach::detach_part(server, player_handle.as_ref(), &current, pos).await;
         return false;
     }
 
     // The jar may have been reserved by a combination between the break and this tick (Plan 06 F):
     // the block is already gone, so put it back and tell the breaker.
     if hooks::is_reserved(jar_id) {
-        restore_glass(&world, pos);
+        restore_glass(&world, pos).await;
         if let Some(p) = player_handle.as_ref() {
             text::send_player(p, msg::JAR_STILL_BEING_CHANGED);
         }
         return false;
     }
 
-    pick_up(server, &world, &current, pos, player_handle.as_ref());
+    pick_up(server, &world, &current, pos, player_handle.as_ref()).await;
     false
 }
 
 /// Whole pickup (spec03 §A.4 step 7.4): record, hooks, footprint -> air, item drop.
-fn pick_up(
+async fn pick_up(
     server: &Server,
     world: &World,
     current: &JarRecord,
@@ -249,7 +249,7 @@ fn pick_up(
 ) {
     let Ok(carried) = current.picked_up() else {
         warn!("jar {} could not be marked picked up; restoring glass", current.id());
-        restore_glass(world, broken);
+        restore_glass(world, broken).await;
         return;
     };
     // R9: persist the new state first; refuse (and restore the block) when storage is poisoned.
@@ -263,7 +263,7 @@ fn pick_up(
     })
     .unwrap_or(false);
     if !stored {
-        restore_glass(world, broken);
+        restore_glass(world, broken).await;
         if let Some(p) = player {
             text::send_player(p, msg::STORAGE_UNAVAILABLE);
         }
@@ -271,7 +271,7 @@ fn pick_up(
     }
     hooks::preview::seal(carried.id());
 
-    clear_footprint(world, current);
+    clear_footprint(world, current).await;
 
     // Item: id, shape, scale, occupant lore and the persisted name.
     let names = lore::visible_occupant_names(server, current.id());
@@ -284,21 +284,21 @@ fn pick_up(
         f64::from(broken[1]) + 0.5,
         f64::from(broken[2]) + 0.5,
     ];
-    drop::drop_or_fallback(server, player, current.world(), drop_pos, true, move || {
-        items::make_jar(Some(id), &assembly, scale, &names, name.as_deref())
-    });
+    drop::drop_or_fallback(server, player, current.world(), drop_pos, true, async move || {
+        items::make_jar(Some(id), &assembly, scale, &names, name.as_deref()).await
+    }).await;
     lore::request_refresh(id);
 }
 
 /// Sets every footprint block that is still glass to air (spec03 §A.28 `placeFootprint(AIR)`).
 /// Blocks in unloaded chunks are cleared later through the deferred queue (D12, R3).
-fn clear_footprint(world: &World, jar: &JarRecord) {
-    clear_glass_positions(world, jar.world(), footprint_cells(jar.outside_origin(), jar.assembly()));
+async fn clear_footprint(world: &World, jar: &JarRecord) {
+    clear_glass_positions(world, jar.world(), footprint_cells(jar.outside_origin(), jar.assembly())).await;
 }
 
 /// Sets every position of `positions` that is still glass to air (no physics); positions in
 /// unloaded chunks are pushed to the deferred queue (D12, R3). Notifies the preview hook for each.
-pub(crate) fn clear_glass_positions(
+pub(crate) async fn clear_glass_positions(
     world: &World,
     world_name: &str,
     positions: impl Iterator<Item = [i32; 3]>,
@@ -315,7 +315,7 @@ pub(crate) fn clear_glass_positions(
                 z: pos[2],
             };
             if glass == Some(world.get_block_state_id(bp)) {
-                world.set_block_state(bp, 0, no_physics_flags());
+                world.set_block_state(bp, 0, no_physics_flags()).await;
             }
         } else {
             deferred_by_chunk.entry(chunk).or_default().push(pos);
@@ -334,7 +334,7 @@ pub(crate) fn clear_glass_positions(
 }
 
 /// Puts the glass block back at `pos` (loaded chunks only).
-pub(crate) fn restore_glass(world: &World, pos: [i32; 3]) {
+pub(crate) async fn restore_glass(world: &World, pos: [i32; 3]) {
     if let Some(id) = palette::glass_state_id()
         && world.get_chunk(pos[0] >> 4, pos[2] >> 4).is_some()
     {
@@ -346,6 +346,6 @@ pub(crate) fn restore_glass(world: &World, pos: [i32; 3]) {
             },
             id,
             no_physics_flags(),
-        );
+        ).await;
     }
 }

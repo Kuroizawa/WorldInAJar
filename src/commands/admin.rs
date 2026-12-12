@@ -20,13 +20,13 @@ const MAX_ENTER_SUGGESTIONS: usize = 50;
 pub struct AdminUsageHandler;
 
 impl CommandHandler for AdminUsageHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
-        server: Server,
+        _server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
@@ -38,13 +38,13 @@ impl CommandHandler for AdminUsageHandler {
 pub struct AdminInfoHandler;
 
 impl CommandHandler for AdminInfoHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
@@ -101,13 +101,13 @@ impl CommandHandler for AdminInfoHandler {
 pub struct AdminEnterUsageHandler;
 
 impl CommandHandler for AdminEnterUsageHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
-        server: Server,
+        _server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
@@ -123,13 +123,13 @@ impl CommandHandler for AdminEnterUsageHandler {
 pub struct AdminEnterHandler;
 
 impl CommandHandler for AdminEnterHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
@@ -156,7 +156,7 @@ impl CommandHandler for AdminEnterHandler {
             return Ok(1);
         }
 
-        if !interior::force_enter(&server, &player, &jar) {
+        if !interior::force_enter(&server, &player, &jar).await {
             text::send_player(&player, msg::JAR_NOT_READY);
             return Ok(1);
         }
@@ -169,13 +169,13 @@ impl CommandHandler for AdminEnterHandler {
 pub struct AdminExitHandler;
 
 impl CommandHandler for AdminExitHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
@@ -187,7 +187,7 @@ impl CommandHandler for AdminExitHandler {
         // §C.2 / JarCommand: a spectator return point is restored before anything else.
         let pid = state::player_id_from_uuid(player.get_id());
         if crate::spectator::has_recovery(pid) {
-            crate::spectator::restore_player(&server, pid);
+            crate::spectator::restore_player(&server, pid).await;
             return Ok(1);
         }
         if crate::worlds::key_of(&player.get_world()) != interior::world_name() {
@@ -216,7 +216,7 @@ impl CommandHandler for AdminExitHandler {
             return Ok(1);
         };
 
-        if !policy::teleport(&server, &player, &dest_world, dest_pos, dest_yaw, dest_pitch) {
+        if !policy::teleport(&server, &player, &dest_world, dest_pos, dest_yaw, dest_pitch).await {
             text::send_player(&player, msg::COULD_NOT_TELEPORT_OUT);
             return Ok(1);
         }
@@ -233,13 +233,13 @@ impl CommandHandler for AdminExitHandler {
 pub struct JarTargetSuggester;
 
 impl CommandSuggestionHandler for JarTargetSuggester {
-    fn suggest(
+    async fn suggest(
         &self,
         sender: CommandSender,
-        server: Server,
+        _server: Server,
         request: SuggestionRequest,
     ) -> CommandSuggestions {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             return CommandSuggestions {
                 start: request.start,
                 length: request.remaining.len() as u32,

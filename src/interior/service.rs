@@ -50,11 +50,11 @@ pub enum ExitResult {
 /// Silently returns `false` if `jar` has no portal, the interior world is not ready, the
 /// repository is poisoned, or the teleport cannot be initiated.
 #[allow(dead_code)]
-pub fn enter(server: &Server, player: &Player, jar: &JarRecord) -> bool {
+pub async fn enter(server: &Server, player: &Player, jar: &JarRecord) -> bool {
     if !jar.has_portal() {
         return false;
     }
-    enter_inner(server, player, jar)
+    enter_inner(server, player, jar).await
 }
 
 /// The jar's last anchor in the real world: the spot in front of its door, or (a jar without a
@@ -74,11 +74,11 @@ fn note_fallback(sessions: &mut Sessions, player: PlayerId, jar: &JarRecord) {
 
 /// Admin entry into `jar`, working without a portal and regardless of clogging (spec02 §3.9.2,
 /// Plan 03 C2).
-pub fn force_enter(server: &Server, player: &Player, jar: &JarRecord) -> bool {
-    enter_inner(server, player, jar)
+pub async fn force_enter(server: &Server, player: &Player, jar: &JarRecord) -> bool {
+    enter_inner(server, player, jar).await
 }
 
-fn enter_inner(server: &Server, player: &Player, jar: &JarRecord) -> bool {
+async fn enter_inner(server: &Server, player: &Player, jar: &JarRecord) -> bool {
     if !world::ready() || crate::hooks::is_reserved(jar.id()) {
         return false;
     }
@@ -133,7 +133,7 @@ fn enter_inner(server: &Server, player: &Player, jar: &JarRecord) -> bool {
         target_pos,
         target_yaw,
         target_pitch,
-    ) {
+    ).await {
         state::with_sessions(|sessions| {
             sessions.remove(player_id);
         });
@@ -145,7 +145,7 @@ fn enter_inner(server: &Server, player: &Player, jar: &JarRecord) -> bool {
 }
 
 /// Attempts a normal exit from the jar `player` is currently inside (spec02 §3.9.4, Plan 03 C3).
-pub fn exit(server: &Server, player: &Player) -> ExitResult {
+pub async fn exit(server: &Server, player: &Player) -> ExitResult {
     if player_busy(player) {
         return ExitResult::NotReady;
     }
@@ -166,7 +166,7 @@ pub fn exit(server: &Server, player: &Player) -> ExitResult {
         [dest[0], dest[1], dest[2]],
         0.0,
         0.0,
-    ) {
+    ).await {
         // Leave session in place on teleport failure, matching spec02 §3.9.4 step 4.
         return ExitResult::NotInside;
     }
@@ -345,7 +345,7 @@ pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
 /// Tick phase (every 5 ticks, budgeted): polls online players via the shared per-tick
 /// `TickState.players` cache and reconciles sessions, scanner occupancy, and per-player
 /// environment (Plan 03 C4–C5, Plan 04 D1/D5).
-pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
+pub async fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
     let now = state::current_tick();
     if !now.is_multiple_of(SESSION_SYNC_INTERVAL_TICKS) {
         return;
@@ -485,7 +485,7 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
             continue;
         };
         warn!("player {id} fell out of their jar at the bottom; putting them back at {pos:?}");
-        if policy::teleport(server, &player, &interior_world, pos, yaw, pitch) {
+        if policy::teleport(server, &player, &interior_world, pos, yaw, pitch).await {
             crate::interior::materialize::note_forced_arrival(id, pos);
             player.set_velocity((0.0, 0.0, 0.0));
         }
@@ -499,7 +499,7 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
         &left_ids,
         foreign_arrivals,
         illegal_exits,
-    );
+    ).await;
 
     if completed_all_players {
         scanner::reconcile_occupied(server, &currently_occupied);
@@ -526,7 +526,7 @@ pub fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
 /// Plan 07 D1 fallback and E, run after the session loop: corrective teleports for moves the
 /// guard did not see, and the return of players stranded in the interior world outside every
 /// jar. Does nothing (no host call) when no player needs attention.
-fn apply_isolation_followups(
+async fn apply_isolation_followups(
     server: &Server,
     now: u64,
     inside_ids: &[PlayerId],
@@ -564,11 +564,11 @@ fn apply_isolation_followups(
     });
     for (id, sess) in to_correct {
         if !policy::is_permitted(id) {
-            crate::listener::isolation::correct_illegal_exit(server, id, sess.jar, sess.pos, sess.yaw, sess.pitch);
+            crate::listener::isolation::correct_illegal_exit(server, id, sess.jar, sess.pos, sess.yaw, sess.pitch).await;
         }
     }
     for (id, jar) in foreign_arrivals {
-        crate::listener::isolation::correct_foreign_arrival(server, id, jar);
+        crate::listener::isolation::correct_foreign_arrival(server, id, jar).await;
     }
 
     // E: more than 40 consecutive ticks inside the interior world but in no jar.
@@ -601,7 +601,7 @@ fn apply_isolation_followups(
         let exempt = matches!(
             player.get_gamemode(),
             pumpkin_plugin_api::common::GameMode::Creative | pumpkin_plugin_api::common::GameMode::Spectator
-        ) && crate::permissions::has(&player, crate::permissions::perm::ADMIN);
+        ) && crate::permissions::has(&player, crate::permissions::perm::ADMIN).await;
         if exempt {
             state::with_isolation(|i| {
                 i.outside.insert(id, OutsideState::Exempt);
@@ -611,7 +611,7 @@ fn apply_isolation_followups(
         state::with_isolation(|i| {
             i.outside.remove(&id);
         });
-        crate::listener::isolation::return_stray(server, id);
+        crate::listener::isolation::return_stray(server, id).await;
     }
 }
 
@@ -660,15 +660,13 @@ pub fn register_events(context: &Context) -> Result<(), String> {
             InteriorJoinHandler,
             EventPriority::Normal,
             false,
-        )
-        .map_err(|err| format!("Failed to register PlayerJoinEvent handler: {err}"))?;
+        );
     context
         .register_event_handler::<PlayerLeaveEvent, _>(
             InteriorLeaveHandler,
             EventPriority::Normal,
             false,
-        )
-        .map_err(|err| format!("Failed to register PlayerLeaveEvent handler: {err}"))?;
+        );
     scanner::register_events(context)?;
     Ok(())
 }
@@ -676,12 +674,10 @@ pub fn register_events(context: &Context) -> Result<(), String> {
 struct InteriorJoinHandler;
 
 impl EventHandler<PlayerJoinEvent> for InteriorJoinHandler {
-    fn handle(
-        &self,
-        server: Server,
-        event: pumpkin_plugin_api::events::EventData<PlayerJoinEvent>,
-    ) -> pumpkin_plugin_api::events::EventData<PlayerJoinEvent> {
-        crate::lore::refresh_player(&server, &event.player);
+    async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerJoinEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerJoinEvent = async move {
+        crate::lore::refresh_player(&server, &event.player).await;
         crate::voice::mark_dirty_soon();
         let player_id = state::player_id_from_uuid(event.player.get_id());
         // §A.9 step 2: a player with a spectator recovery skips the session restore; the
@@ -721,16 +717,17 @@ impl EventHandler<PlayerJoinEvent> for InteriorJoinHandler {
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 struct InteriorLeaveHandler;
 
 impl EventHandler<PlayerLeaveEvent> for InteriorLeaveHandler {
-    fn handle(
-        &self,
-        server: Server,
-        event: pumpkin_plugin_api::events::EventData<PlayerLeaveEvent>,
-    ) -> pumpkin_plugin_api::events::EventData<PlayerLeaveEvent> {
+    async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerLeaveEvent = async move {
         crate::voice::mark_dirty_soon();
         let player_id = state::player_id_from_uuid(event.player.get_id());
         let interior_world = world::world_name();
@@ -807,13 +804,16 @@ impl EventHandler<PlayerLeaveEvent> for InteriorLeaveHandler {
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 /// Takes `player` out of a session that cannot be restored: their stored fallback (the jar's last
 /// anchor, when its world still exists), else the default world's spawn; removes the session,
 /// resets the environment and sends `message`. The teleport is detached; nothing is moved when
 /// even the spawn is unknown (the player stays where the server put them).
-fn strand_to_fallback(server: &Server, player: &Player, player_id: PlayerId, message: &str) {
+async fn strand_to_fallback(server: &Server, player: &Player, player_id: PlayerId, message: &str) {
     let fallback = state::with_sessions(|sessions| {
         let fb = sessions.fallback(player_id).cloned();
         sessions.remove(player_id);
@@ -825,7 +825,7 @@ fn strand_to_fallback(server: &Server, player: &Player, player_id: PlayerId, mes
         .map(|fb| (fb.world, fb.pos, 0.0f32, 0.0f32))
         .or_else(|| default_world_spawn(server));
     if let Some((world_key, pos, yaw, pitch)) = anchor {
-        let _ = policy::teleport(server, player, &world_key, pos, yaw, pitch);
+        let _ = policy::teleport(server, player, &world_key, pos, yaw, pitch).await;
     }
     clear_env_throttle(player_id);
     reset_environment(player);
@@ -834,8 +834,8 @@ fn strand_to_fallback(server: &Server, player: &Player, player_id: PlayerId, mes
 
 /// The restore of `player`'s session gave up after its retries: never leave them at interior
 /// coordinates of the main world (plan 13 D5) — fallback location, `msg::RESTORE_FAILED`.
-pub fn give_up_restore(server: &Server, player: &Player, player_id: PlayerId) {
-    strand_to_fallback(server, player, player_id, msg::RESTORE_FAILED);
+pub async fn give_up_restore(server: &Server, player: &Player, player_id: PlayerId) {
+    strand_to_fallback(server, player, player_id, msg::RESTORE_FAILED).await;
 }
 
 // UPSTREAM W2: players rejoin in the default world: persisted sessions + restore teleport (missing)
@@ -845,14 +845,14 @@ pub fn give_up_restore(server: &Server, player: &Player, player_id: PlayerId) {
 /// same coordinates, so until this job's teleport lands the player stands in the main world. The
 /// session stays protected meanwhile (offline mark, then a pending window that every attempt
 /// re-arms) and the walk-through phase ignores such players.
-pub fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) {
+pub async fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) {
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(player_id)) else {
         return;
     };
     let Some(session) = state::with_sessions(|s| s.get(player_id).cloned()).flatten() else {
         return;
     };
-    let retry = |reason: &str| {
+    let retry = async |reason: &str| {
         if attempt < REJOIN_MAX_ATTEMPTS {
             // Keep the session pending until the retry runs.
             let now = state::current_tick();
@@ -879,12 +879,12 @@ pub fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) {
             warn!(
                 "Could not restore interior session for {player_id} after {REJOIN_MAX_ATTEMPTS} retries: {reason}"
             );
-            give_up_restore(server, &player, player_id);
+            give_up_restore(server, &player, player_id).await;
         }
     };
 
     if !world::ready() {
-        retry("interior world not ready");
+        retry("interior world not ready").await;
         return;
     }
 
@@ -892,14 +892,14 @@ pub fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) {
     let Some(jar) = jar else {
         // Jar was deleted while the player was offline (C7, plan 13 D4): the server put the player
         // into the main world at interior coordinates; move them to the jar's last anchor.
-        strand_to_fallback(server, &player, player_id, msg::JAR_NO_LONGER_EXISTS);
+        strand_to_fallback(server, &player, player_id, msg::JAR_NO_LONGER_EXISTS).await;
         return;
     };
 
     // Plan 06 F: never restore into a jar that is being combined / detached; its new cell is
     // not composed yet (the relocation at completion rewrites the session). Retry later.
     if crate::hooks::is_reserved(jar.id()) {
-        retry("the jar is still being changed");
+        retry("the jar is still being changed").await;
         return;
     }
 
@@ -950,8 +950,8 @@ pub fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) {
         target_pos,
         target_yaw,
         target_pitch,
-    ) {
-        retry("the teleport could not be started");
+    ).await {
+        retry("the teleport could not be started").await;
     }
 }
 
@@ -1016,7 +1016,7 @@ pub fn is_inside(player: PlayerId) -> bool {
 ///
 /// The cell index is never reused and no blocks are wiped.
 #[allow(dead_code)]
-pub fn destroy(server: &Server, jar: &JarRecord) {
+pub async fn destroy(server: &Server, jar: &JarRecord) {
     let evicted =
         state::with_sessions(|sessions| sessions.remove_jar(jar.id())).unwrap_or_default();
 
@@ -1033,7 +1033,7 @@ pub fn destroy(server: &Server, jar: &JarRecord) {
         clear_env_throttle(player_id);
         if let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(player_id)) {
             if let Some((ref dest_world, dest_pos, dest_yaw, dest_pitch)) = destination {
-                let _ = policy::teleport(server, &player, dest_world, dest_pos, dest_yaw, dest_pitch);
+                let _ = policy::teleport(server, &player, dest_world, dest_pos, dest_yaw, dest_pitch).await;
             }
             reset_environment(&player);
         }

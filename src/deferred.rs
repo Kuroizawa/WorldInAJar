@@ -82,19 +82,19 @@ pub fn last_probe_count() -> u32 {
 // UPSTREAM C2: loaded-chunk probe via get_chunk (v0.2 is-chunk-loaded)
 /// Tick phase (every 10 ticks): probes pending chunks within player view distance and applies
 /// loaded chunks' deferred actions under the shared tick budget (Plan 04 E2).
-pub fn tick_probe(server: &Server, budget: &mut Budget) {
+pub async fn tick_probe(server: &Server, budget: &mut Budget) {
     let now = state::current_tick();
     if !now.is_multiple_of(PROBE_INTERVAL_TICKS) {
         return;
     }
-    let _ = probe_now(server, budget);
+    let _ = probe_now(server, budget).await;
 }
 
 // UPSTREAM C1: no force-load / chunk tickets: deferred queue (v0.2 set-chunk-force-loaded)
 /// Executes one deferred-action probe pass immediately and returns the number of chunk probes made.
 ///
 /// Guarantees zero host calls and zero allocations when the queue is empty.
-pub fn probe_now(server: &Server, budget: &mut Budget) -> u32 {
+pub async fn probe_now(server: &Server, budget: &mut Budget) -> u32 {
     let is_empty = state::with_deferred(|d| {
         if d.queue.is_empty() {
             d.last_probe_count = 0;
@@ -219,7 +219,7 @@ pub fn probe_now(server: &Server, budget: &mut Budget) -> u32 {
             }
 
             actions_applied = actions_applied.saturating_add(1);
-            match apply_entry(server, world_name, world, cx, cz, &mut entry) {
+            match apply_entry(server, world_name, world, cx, cz, &mut entry).await {
                 ApplyOutcome::Applied => {}
                 ApplyOutcome::Retry => {
                     entry.attempts = entry.attempts.saturating_add(1);
@@ -298,7 +298,7 @@ fn cached_view_distance(server: &Server, now: u64) -> i32 {
     fresh
 }
 
-fn apply_entry(
+async fn apply_entry(
     server: &Server,
     world_name: &str,
     world: &World,
@@ -319,7 +319,7 @@ fn apply_entry(
                 },
                 state_id,
                 cheap_visible_flags(),
-            );
+            ).await;
             ApplyOutcome::Applied
         }
         Action::SetBlockEntity { pos, nbt } => {
@@ -368,7 +368,7 @@ fn apply_entry(
                     .strip_prefix("minecraft:")
                     .unwrap_or(&current.block_name);
                 if current_name == want {
-                    world.set_block_state(bp, AIR_STATE, cheap_visible_flags());
+                    world.set_block_state(bp, AIR_STATE, cheap_visible_flags()).await;
                 }
             }
             if remaining.is_empty() {
@@ -393,11 +393,11 @@ fn apply_entry(
             if matches!(entity_type, EntityType::Player) {
                 return ApplyOutcome::Drop("cannot spawn player entity".to_owned());
             }
-            let spawned = world.spawn_entity(entity_type, (pos[0], pos[1], pos[2]));
+            let spawned = world.spawn_entity(entity_type, (pos[0], pos[1], pos[2])).await;
             spawned.set_rotation(*yaw, *pitch);
             if !entity.data.is_empty() {
                 // Plan 08 B2: a re-created mob carries its captured properties.
-                crate::transfer::mobs::apply_blob(&spawned, *yaw, *pitch, entity);
+                crate::transfer::mobs::apply_blob(&spawned, *yaw, *pitch, entity).await;
             }
             ApplyOutcome::Applied
         }
@@ -405,8 +405,8 @@ fn apply_entry(
             pos,
             item,
             fallback: _,
-        } => apply_insert_item(world, *pos, item),
-        Action::DropItem { pos, item } => apply_drop_item(server, world_name, *pos, item),
+        } => apply_insert_item(world, *pos, item).await,
+        Action::DropItem { pos, item } => apply_drop_item(server, world_name, *pos, item).await,
         Action::RemoveEntity { pos, uuid } => {
             // Plan 10 C5: the orphan of a previous run. The chunk is loaded, so the entity is
             // there; it is looked for a few times (the chunk's entities may arrive a tick later)
@@ -429,7 +429,7 @@ fn apply_entry(
             *jar,
             *below_epoch,
             entry.attempts,
-        )),
+        ).await),
         Action::RemoveItemEntity { pos: _, uuid } => {
             removal_outcome(crate::recall::apply_remove_entity(world, uuid, entry.attempts))
         }
@@ -444,7 +444,7 @@ fn removal_outcome(result: crate::recall::DeferredRemoval) -> ApplyOutcome {
     }
 }
 
-fn apply_drop_item(
+async fn apply_drop_item(
     server: &Server,
     world_name: &str,
     pos: [f64; 3],
@@ -453,22 +453,22 @@ fn apply_drop_item(
     if item.count == 0 {
         return ApplyOutcome::Applied;
     }
-    let stack = match build_item_stack(item, item.count) {
+    let stack = match build_item_stack(item, item.count).await {
         Ok(s) => s,
         Err(reason) => return ApplyOutcome::Stuck(reason),
     };
-    match crate::drop::drop_stack(server, world_name, pos, move || stack, true) {
+    match crate::drop::drop_stack(server, world_name, pos, async move || stack, true).await {
         crate::drop::DropResult::Dropped => ApplyOutcome::Applied,
         crate::drop::DropResult::Failed(_) => ApplyOutcome::Retry,
     }
 }
 
-fn apply_insert_item(world: &World, pos: [i32; 3], item: &mut ItemBlob) -> ApplyOutcome {
+async fn apply_insert_item(world: &World, pos: [i32; 3], item: &mut ItemBlob) -> ApplyOutcome {
     if item.count == 0 {
         return ApplyOutcome::Applied;
     }
 
-    let probe_stack = match build_item_stack(item, item.count) {
+    let probe_stack = match build_item_stack(item, item.count).await {
         Ok(s) => s,
         Err(reason) => return ApplyOutcome::Stuck(reason),
     };
@@ -484,9 +484,9 @@ fn apply_insert_item(world: &World, pos: [i32; 3], item: &mut ItemBlob) -> Apply
         return ApplyOutcome::Retry;
     };
 
-    let max_count = probe_stack.get_max_count().max(1);
-    let incoming_key = probe_stack.get_registry_key();
-    let incoming_comps = probe_stack.get_components();
+    let max_count = probe_stack.get_max_count().await.max(1);
+    let incoming_key = probe_stack.get_registry_key().await;
+    let incoming_comps = probe_stack.get_components().await;
     let size = container.get_size();
     let mut remaining = item.count;
 
@@ -499,20 +499,20 @@ fn apply_insert_item(world: &World, pos: [i32; 3], item: &mut ItemBlob) -> Apply
             let Some(existing) = container.get_stack(slot) else {
                 continue;
             };
-            let existing_count = existing.get_count();
+            let existing_count = existing.get_count().await;
             if existing_count == 0 || existing_count >= max_count {
                 continue;
             }
-            if existing.get_registry_key() != incoming_key {
+            if existing.get_registry_key().await != incoming_key {
                 continue;
             }
-            if !components_equal(&existing.get_components(), &incoming_comps) {
+            if !components_equal(&existing.get_components().await, &incoming_comps) {
                 continue;
             }
             let room = max_count.saturating_sub(existing_count);
             let add = remaining.min(room);
-            existing.set_count(existing_count.saturating_add(add));
-            container.set_stack(slot, Some(existing));
+            existing.set_count(existing_count.saturating_add(add)).await;
+            container.set_stack(slot, Some(existing)).await;
             remaining = remaining.saturating_sub(add);
         }
     }
@@ -525,11 +525,11 @@ fn apply_insert_item(world: &World, pos: [i32; 3], item: &mut ItemBlob) -> Apply
         let is_empty = match container.get_stack(slot) {
             None => true,
             Some(existing) => {
-                existing.get_count() == 0
+                existing.get_count().await == 0
                     || existing
                         .get_registry_key()
-                        .strip_prefix("minecraft:")
-                        .unwrap_or(&existing.get_registry_key())
+                        .await.strip_prefix("minecraft:")
+                        .unwrap_or(&existing.get_registry_key().await)
                         == "air"
             }
         };
@@ -537,10 +537,10 @@ fn apply_insert_item(world: &World, pos: [i32; 3], item: &mut ItemBlob) -> Apply
             continue;
         }
         let place = remaining.min(max_count);
-        let Ok(placed) = build_item_stack(item, place) else {
+        let Ok(placed) = build_item_stack(item, place).await else {
             return ApplyOutcome::Stuck(format!("failed rebuilding item '{}'", item.key));
         };
-        container.set_stack(slot, Some(placed));
+        container.set_stack(slot, Some(placed)).await;
         remaining = remaining.saturating_sub(place);
     }
 
@@ -553,17 +553,17 @@ fn apply_insert_item(world: &World, pos: [i32; 3], item: &mut ItemBlob) -> Apply
     }
 }
 
-pub(crate) fn build_item_stack(item: &ItemBlob, count: u8) -> Result<ItemStack, String> {
+pub(crate) async fn build_item_stack(item: &ItemBlob, count: u8) -> Result<ItemStack, String> {
     let stack = ItemStack::new(&item.key, count);
     let want = item.key.strip_prefix("minecraft:").unwrap_or(&item.key);
-    let got_key = stack.get_registry_key();
+    let got_key = stack.get_registry_key().await;
     let got = got_key.strip_prefix("minecraft:").unwrap_or(&got_key);
     if got == "air" && want != "air" {
         return Err(format!("unresolvable item registry key '{}'", item.key));
     }
     for (comp_name, bytes) in &item.components {
         match parse_data_component(comp_name) {
-            Some(dc) => stack.set_component(dc, bytes),
+            Some(dc) => stack.set_component(dc, bytes.clone()).await,
             None => warn!(
                 "Deferred InsertItem: unknown data component '{comp_name}' on '{}'",
                 item.key
@@ -839,6 +839,7 @@ pub fn parse_data_component(key: &str) -> Option<DataComponent> {
         "additional_trade_cost" => DataComponent::AdditionalTradeCost,
         "block_transformer" => DataComponent::BlockTransformer,
         "villager_food" => DataComponent::VillagerFood,
+        "dispense_behavior" => DataComponent::DispenseBehavior,
         "stored_enchantments" => DataComponent::StoredEnchantments,
         "dye" => DataComponent::Dye,
         "dyed_color" => DataComponent::DyedColor,
@@ -969,6 +970,7 @@ pub const fn data_component_name(component: DataComponent) -> &'static str {
         DataComponent::AdditionalTradeCost => "additional_trade_cost",
         DataComponent::BlockTransformer => "block_transformer",
         DataComponent::VillagerFood => "villager_food",
+        DataComponent::DispenseBehavior => "dispense_behavior",
         DataComponent::StoredEnchantments => "stored_enchantments",
         DataComponent::Dye => "dye",
         DataComponent::DyedColor => "dyed_color",

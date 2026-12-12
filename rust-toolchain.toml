@@ -1,0 +1,6 @@
+# The plugin is a wasm32-wasip3 component (Pumpkin 0.3.0 links only WASI 0.3 into plugins);
+# the target ships prebuilt from Rust 1.100. Bump with care: the bot and the plugin share it.
+[toolchain]
+channel = "1.100.1"
+targets = ["wasm32-wasip3"]
+components = ["clippy"]

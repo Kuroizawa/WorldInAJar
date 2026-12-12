@@ -68,7 +68,7 @@ struct InteriorInfo {
 
 // UPSTREAM V9: no cheap player move event: per-tick position polling (missing)
 /// Tick phase: polls walk-through candidates every tick.
-pub fn tick_walkthrough(server: &Server, _budget: &mut Budget) {
+pub async fn tick_walkthrough(server: &Server, _budget: &mut Budget) {
     // `transfer.players` (default off, live): without it nobody is moved by touching a portal.
     // Velocities of transfers made before a reload are still handed back.
     if !state::config().transfer.players {
@@ -99,12 +99,12 @@ pub fn tick_walkthrough(server: &Server, _budget: &mut Budget) {
     } else {
         Vec::new()
     };
-    let _ = run_phase(server, &players, state::current_tick());
+    let _ = run_phase(server, &players, state::current_tick()).await;
 }
 
 /// Runs the phase for `players` at tick `now`. Split from [`tick_walkthrough`] so the selftest
 /// can feed synthetic snapshots and read the host-call count.
-pub fn run_phase(server: &Server, players: &[PlayerSnapshot], now: u64) -> PhaseStats {
+pub async fn run_phase(server: &Server, players: &[PlayerSnapshot], now: u64) -> PhaseStats {
     let mut stats = PhaseStats::default();
     apply_pending_velocity(server, now, &mut stats);
 
@@ -174,9 +174,9 @@ pub fn run_phase(server: &Server, players: &[PlayerSnapshot], now: u64) -> Phase
             continue;
         }
         if snap.world_name == interior_world {
-            interior_candidate(server, snap, prev, now, &mut stats);
+            interior_candidate(server, snap, prev, now, &mut stats).await;
         } else if has_portals && !restoring.contains(&snap.id) {
-            exterior_candidate(server, snap, prev, now, &mut stats);
+            exterior_candidate(server, snap, prev, now, &mut stats).await;
         }
     }
     stats
@@ -186,7 +186,7 @@ pub fn run_phase(server: &Server, players: &[PlayerSnapshot], now: u64) -> Phase
 // Candidates
 // ---------------------------------------------------------------------------------------------
 
-fn interior_candidate(
+async fn interior_candidate(
     server: &Server,
     snap: &PlayerSnapshot,
     prev: Option<[f64; 3]>,
@@ -221,10 +221,10 @@ fn interior_candidate(
     let Some(velocity) = decide(server, snap, prev, info.door.door, Direction::Outward, stats) else {
         return;
     };
-    transfer_outside(server, snap, info.id, velocity, now, stats);
+    transfer_outside(server, snap, info.id, velocity, now, stats).await;
 }
 
-fn exterior_candidate(
+async fn exterior_candidate(
     server: &Server,
     snap: &PlayerSnapshot,
     prev: Option<[f64; 3]>,
@@ -261,7 +261,7 @@ fn exterior_candidate(
         let Some(velocity) = decide(server, snap, prev, info.door, Direction::Inward, stats) else {
             continue;
         };
-        transfer_inside(server, snap, info.id, velocity, now, stats);
+        transfer_inside(server, snap, info.id, velocity, now, stats).await;
         return; // first match wins (spec03 §B.3 step 3)
     }
 }
@@ -320,7 +320,7 @@ fn read_velocity(server: &Server, id: PlayerId, stats: &mut PhaseStats) -> Optio
 // ---------------------------------------------------------------------------------------------
 
 /// `transferInside(entity, jar)` for a player (spec03 §B.7).
-fn transfer_inside(
+async fn transfer_inside(
     server: &Server,
     snap: &PlayerSnapshot,
     jar_id: JarId,
@@ -375,7 +375,7 @@ fn transfer_inside(
     let interior_world = world::world_name();
     // `policy::teleport`: get_world_by_name + get_id + teleport.
     stats.host_calls = stats.host_calls.saturating_add(TELEPORT_CALLS);
-    if !policy::teleport(server, &player, &interior_world, dest, snap.yaw, snap.pitch) {
+    if !policy::teleport(server, &player, &interior_world, dest, snap.yaw, snap.pitch).await {
         state::with_sessions(|s| {
             s.remove(snap.id);
         });
@@ -388,7 +388,7 @@ fn transfer_inside(
 }
 
 /// `transferOutside(entity, jar)` for a player (spec03 §B.8).
-fn transfer_outside(
+async fn transfer_outside(
     server: &Server,
     snap: &PlayerSnapshot,
     jar_id: JarId,
@@ -426,7 +426,7 @@ fn transfer_outside(
         // the wall from asking again every tick.
         state::with_transfer(|t| t.cooldowns.mark(snap.id, now));
         stats.host_calls = stats.host_calls.saturating_add(TELEPORT_CALLS);
-        match crate::hooks::spectator::try_start(server, &player, &rec) {
+        match crate::hooks::spectator::try_start(server, &player, &rec).await {
             crate::spectator::SpectatorStart::Started => {
                 debug!("walk-through: {} watches the carrier of jar {jar_id}", snap.name);
             }
@@ -440,7 +440,7 @@ fn transfer_outside(
         return;
     }
     stats.host_calls = stats.host_calls.saturating_add(TELEPORT_CALLS);
-    if !policy::teleport(server, &player, &world_name, dest, yaw, pitch) {
+    if !policy::teleport(server, &player, &world_name, dest, yaw, pitch).await {
         return;
     }
     finish_transfer(snap.id, velocity, now, stats);

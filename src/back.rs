@@ -15,7 +15,7 @@
 use pumpkin_plugin_api::command::{CommandError, CommandSender, ConsumedArgs};
 use pumpkin_plugin_api::commands::CommandHandler;
 use pumpkin_plugin_api::events::{
-    EventData, EventHandler, EventPriority, InventoryClickEvent, InventoryCloseEvent, PlayerLeaveEvent,
+    EventHandler, EventPriority, InventoryClickEvent, InventoryCloseEvent, PlayerLeaveEvent,
 };
 use pumpkin_plugin_api::gui::Gui;
 use pumpkin_plugin_api::{Context, ItemStack, Player, Screen, Server};
@@ -65,7 +65,7 @@ fn pid_of(player: &Player) -> PlayerId {
 pub struct BackHandler;
 
 impl CommandHandler for BackHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: Server,
@@ -75,11 +75,11 @@ impl CommandHandler for BackHandler {
             text::send_sender(&sender, msg::PLAYERS_ONLY);
             return Ok(1);
         };
-        if !permissions::has(&player, perm::BACK) {
+        if !permissions::has(&player, perm::BACK).await {
             text::send_player(&player, msg::NO_PERMISSION);
             return Ok(1);
         }
-        open(&player);
+        open(&player).await;
         Ok(1)
     }
 }
@@ -87,14 +87,14 @@ impl CommandHandler for BackHandler {
 // UPSTREAM G4: no API to close a GUI (v0.2 player.close-inventory)
 /// `open(player)` (spec02 §5.5): the jars whose last holder is the player, sorted by the jar id's
 /// string. Nothing to show: `§cNo jars remember you as their last holder.`
-pub fn open(player: &Player) {
+pub async fn open(player: &Player) {
     let pid = pid_of(player);
     let jars = jars_of(pid);
     if jars.is_empty() {
         text::send_player(player, msg::BACK_NONE);
         return;
     }
-    show(player, pid, &jars, 0);
+    show(player, pid, &jars, 0).await;
 }
 
 /// Every record whose last holder is `pid`, ascending by the id's string (lexicographic UUID
@@ -114,9 +114,9 @@ fn jars_of(pid: PlayerId) -> Vec<JarRecord> {
 
 /// A display-only stack without any jar custom data (spec02 §5.5 `displayItem`): even a leaked
 /// menu item can never act as a jar.
-fn display_item(jar: &JarRecord) -> ItemStack {
+async fn display_item(jar: &JarRecord) -> ItemStack {
     let stack = ItemStack::new(item_codec::JAR_MATERIAL, 1);
-    stack.set_custom_name(Some(text::legacy(jar.name().unwrap_or(item_codec::ITEM_NAME))));
+    stack.set_custom_name(Some(text::legacy(jar.name().unwrap_or(item_codec::ITEM_NAME)))).await;
     let second = if jar.placed() {
         msg::back_placed(&wiaj_core::world_key::display_name(jar.world()), jar.x(), jar.y(), jar.z())
     } else {
@@ -126,13 +126,13 @@ fn display_item(jar: &JarRecord) -> ItemStack {
         text::legacy(&msg::back_footprint(jar.width(), jar.height(), jar.depth())),
         text::legacy(&second),
         text::legacy(msg::BACK_LORE_CLICK),
-    ]);
+    ]).await;
     stack
 }
 
-fn named_item(key: &str, name: &str) -> ItemStack {
+async fn named_item(key: &str, name: &str) -> ItemStack {
     let stack = ItemStack::new(key, 1);
-    stack.set_custom_name(Some(text::legacy(name)));
+    stack.set_custom_name(Some(text::legacy(name))).await;
     stack
 }
 
@@ -140,32 +140,32 @@ fn named_item(key: &str, name: &str) -> ItemStack {
 /// Opens page `page` of the menu for `jars` (the whole sorted list) and remembers it. A page past
 /// the end shows the last one. An empty list (the last remembered jar was just recalled) shows an
 /// info item instead of closing, because a plugin cannot close a menu.
-fn show(player: &Player, pid: PlayerId, jars: &[JarRecord], page: usize) {
+async fn show(player: &Player, pid: PlayerId, jars: &[JarRecord], page: usize) {
     let layout = back_menu::layout(jars.len(), page);
     let gui = Gui::new(MENU_SCREEN, text::legacy(msg::BACK_TITLE));
     // Both flags are copied by the host when the menu is opened: set them first.
-    gui.set_allow_grab_items(false);
-    gui.set_allow_put_items(false);
+    gui.set_allow_grab_items(false).await;
+    gui.set_allow_put_items(false).await;
     let mut ids: Vec<JarId> = Vec::with_capacity(layout.count);
     for (slot, jar) in jars.iter().skip(layout.first).take(layout.count).enumerate() {
         if let Ok(slot) = u32::try_from(slot) {
-            gui.set_item(slot, display_item(jar));
+            gui.set_item(slot, display_item(jar).await).await;
             ids.push(jar.id());
         }
     }
     if jars.is_empty() {
-        gui.set_item(EMPTY_INFO_SLOT, named_item("minecraft:paper", msg::BACK_MENU_EMPTY));
+        gui.set_item(EMPTY_INFO_SLOT, named_item("minecraft:paper", msg::BACK_MENU_EMPTY).await).await;
     }
     if layout.paginated() {
         gui.set_item(
             slot_u32(INDICATOR_SLOT),
-            named_item("minecraft:paper", &msg::back_page(layout.page, layout.pages)),
-        );
+            named_item("minecraft:paper", &msg::back_page(layout.page, layout.pages)).await,
+        ).await;
         if layout.has_prev() {
-            gui.set_item(slot_u32(PREV_SLOT), named_item("minecraft:arrow", msg::BACK_PREV_PAGE));
+            gui.set_item(slot_u32(PREV_SLOT), named_item("minecraft:arrow", msg::BACK_PREV_PAGE).await).await;
         }
         if layout.has_next() {
-            gui.set_item(slot_u32(NEXT_SLOT), named_item("minecraft:arrow", msg::BACK_NEXT_PAGE));
+            gui.set_item(slot_u32(NEXT_SLOT), named_item("minecraft:arrow", msg::BACK_NEXT_PAGE).await).await;
         }
     }
     let menu = BackMenu {
@@ -178,7 +178,7 @@ fn show(player: &Player, pid: PlayerId, jars: &[JarRecord], page: usize) {
     // No lock is held here: `open_gui` closes a screen that is already open and fires its
     // `InventoryCloseEvent` inside the call, which clears the old entry. The new entry is
     // written after it returns, so that event cannot remove it.
-    player.open_gui(gui);
+    player.open_gui(gui).await;
     state::with_back(|b| b.open.insert(pid, menu));
 }
 
@@ -194,10 +194,12 @@ struct BackClick;
 
 // UPSTREAM G2: click events apply only `cancelled` (missing)
 impl EventHandler<InventoryClickEvent> for BackClick {
-    fn handle(&self, _server: Server, mut event: EventData<InventoryClickEvent>) -> EventData<InventoryClickEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, InventoryClickEvent>) {
+        let Ok(mut event) = wiaj_event.get() else { return };
+        let wiaj_out: InventoryClickEvent = async move {
         let pid = pid_of(&event.player);
         let Some(menu) = state::with_back(|b| b.open.get(&pid).cloned()).flatten() else {
-            return guard_stale_click(event, pid);
+            return guard_stale_click(event, pid).await;
         };
         if event.window_type != Some(MENU_SCREEN) {
             // The player's window is not a 9×6 chest any more (a close the plugin did not hear
@@ -209,7 +211,7 @@ impl EventHandler<InventoryClickEvent> for BackClick {
                 event.window_type,
                 state::current_tick().saturating_sub(menu.opened_tick)
             );
-            return guard_stale_click(event, pid);
+            return guard_stale_click(event, pid).await;
         }
         // Spec02 §5.6 step 2: every click while the menu is open is cancelled, whatever the slot.
         event.cancelled = true;
@@ -241,13 +243,16 @@ impl EventHandler<InventoryClickEvent> for BackClick {
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 /// A click of a player who has no menu open: a stale jar item named by the click is dealt with
 /// (plan 12 D: stale copies are deleted on sight wherever the plugin meets them).
-fn guard_stale_click(mut event: EventData<InventoryClickEvent>, pid: PlayerId) -> EventData<InventoryClickEvent> {
-    let clicked = event.clicked_item.as_ref().and_then(stale_jar);
-    let cursor = event.cursor.as_ref().and_then(stale_jar);
+async fn guard_stale_click(mut event: InventoryClickEvent, pid: PlayerId) -> InventoryClickEvent {
+    let clicked = stale_jar_opt(event.clicked_item.as_ref()).await;
+    let cursor = stale_jar_opt(event.cursor.as_ref()).await;
     let container = event.window_type.is_some();
     if let Some(jar) = clicked {
         // The item must not move. Cancelling is safe: it is the clicked slot, not the cursor.
@@ -264,11 +269,18 @@ fn guard_stale_click(mut event: EventData<InventoryClickEvent>, pid: PlayerId) -
 }
 
 /// `Some(jar)` when `stack` is a stale jar item. One host call for anything that is not a jar.
-fn stale_jar(stack: &ItemStack) -> Option<JarId> {
-    if !items::is_jar(stack) {
+async fn stale_jar_opt(stack: Option<&ItemStack>) -> Option<JarId> {
+    match stack {
+        Some(s) => stale_jar(s).await,
+        None => None,
+    }
+}
+
+async fn stale_jar(stack: &ItemStack) -> Option<JarId> {
+    if !items::is_jar(stack).await {
         return None;
     }
-    match items::classify(stack) {
+    match items::classify(stack).await {
         JarClass::Stale(id) => Some(id),
         JarClass::Fresh(_) | JarClass::NotJar => None,
     }
@@ -276,13 +288,13 @@ fn stale_jar(stack: &ItemStack) -> Option<JarId> {
 
 /// `Job::PurgeStale`: the player's inventory and ender chest are read once (the carrier scan
 /// deletes stale copies), and with a container window open the container in front of them is swept.
-pub fn run_purge(server: &Server, pid: PlayerId, jar: JarId, container: bool) {
+pub async fn run_purge(server: &Server, pid: PlayerId, jar: JarId, container: bool) {
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(pid)) else {
         return;
     };
-    carrier::run_scan_job(server, pid, &carrier::ScanHint::default());
+    carrier::run_scan_job(server, pid, &carrier::ScanHint::default()).await;
     if container {
-        recall::purge_open_container(&player, jar);
+        recall::purge_open_container(&player, jar).await;
     }
 }
 
@@ -293,7 +305,9 @@ pub fn run_purge(server: &Server, pid: PlayerId, jar: JarId, container: bool) {
 struct BackClose;
 
 impl EventHandler<InventoryCloseEvent> for BackClose {
-    fn handle(&self, _server: Server, event: EventData<InventoryCloseEvent>) -> EventData<InventoryCloseEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, InventoryCloseEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: InventoryCloseEvent = async move {
         let pid = pid_of(&event.player);
         let was_open = state::with_back(|b| b.open.remove(&pid).is_some()).unwrap_or(false);
         if was_open {
@@ -301,14 +315,22 @@ impl EventHandler<InventoryCloseEvent> for BackClose {
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 struct BackQuit;
 
 impl EventHandler<PlayerLeaveEvent> for BackQuit {
-    fn handle(&self, _server: Server, event: EventData<PlayerLeaveEvent>) -> EventData<PlayerLeaveEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerLeaveEvent = async move {
         forget_player(pid_of(&event.player));
         event
+    }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
     }
 }
 
@@ -331,14 +353,11 @@ pub fn has_menu(pid: PlayerId) -> bool {
 /// click).
 pub fn register_events(context: &Context) -> Result<(), String> {
     context
-        .register_event_handler::<InventoryClickEvent, _>(BackClick, EventPriority::Highest, true)
-        .map_err(|e| format!("Failed to register InventoryClickEvent (back menu): {e}"))?;
+        .register_event_handler::<InventoryClickEvent, _>(BackClick, EventPriority::Highest, true);
     context
-        .register_event_handler::<InventoryCloseEvent, _>(BackClose, EventPriority::Normal, false)
-        .map_err(|e| format!("Failed to register InventoryCloseEvent (back menu): {e}"))?;
+        .register_event_handler::<InventoryCloseEvent, _>(BackClose, EventPriority::Normal, false);
     context
-        .register_event_handler::<PlayerLeaveEvent, _>(BackQuit, EventPriority::Normal, false)
-        .map_err(|e| format!("Failed to register PlayerLeaveEvent (back menu): {e}"))?;
+        .register_event_handler::<PlayerLeaveEvent, _>(BackQuit, EventPriority::Normal, false);
     Ok(())
 }
 
@@ -347,7 +366,7 @@ pub fn register_events(context: &Context) -> Result<(), String> {
 // ---------------------------------------------------------------------------------------------
 
 /// `Job::Back`: the action of an accepted click, one tick after it.
-pub fn run_action(server: &Server, pid: PlayerId, action: Action) {
+pub async fn run_action(server: &Server, pid: PlayerId, action: Action) {
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(pid)) else {
         forget_player(pid);
         return;
@@ -357,7 +376,7 @@ pub fn run_action(server: &Server, pid: PlayerId, action: Action) {
         Action::Retrieve { jar, page } => {
             // Recall is validated again at click time (spec02 §5.7 / note 50): the list shown may
             // be stale. `retrieve` sends the success message; a refusal is sent here.
-            match recall::retrieve(server, &player, jar) {
+            match recall::retrieve(server, &player, jar).await {
                 Ok(report) => debug!("recall of {jar} for {}: {report:?}", player.get_name()),
                 Err(refusal) => {
                     info!("recall of {jar} refused for {}: {refusal:?}", player.get_name());
@@ -372,5 +391,5 @@ pub fn run_action(server: &Server, pid: PlayerId, action: Action) {
         return;
     }
     let jars = jars_of(pid);
-    show(&player, pid, &jars, page);
+    show(&player, pid, &jars, page).await;
 }

@@ -14,7 +14,7 @@
 //! slots.
 
 use pumpkin_plugin_api::common::ClickType;
-use pumpkin_plugin_api::events::{EventData, EventHandler, EventPriority, InventoryClickEvent};
+use pumpkin_plugin_api::events::{EventHandler, EventPriority, InventoryClickEvent};
 use pumpkin_plugin_api::{Context, Player, Server};
 use tracing::debug;
 use wiaj_core::ids::JarId;
@@ -36,9 +36,8 @@ struct SlotInsert;
 /// Registers the blocking click handler.
 pub fn register_events(context: &Context) -> Result<(), String> {
     context
-        .register_event_handler::<InventoryClickEvent, _>(SlotInsert, EventPriority::Normal, true)
-        .map(|_| ())
-        .map_err(|e| format!("Failed to register InventoryClickEvent (slot insert): {e}"))
+        .register_event_handler::<InventoryClickEvent, _>(SlotInsert, EventPriority::Normal, true);
+    Ok(())
 }
 
 /// Maps a window slot of the player's own inventory screen to a player inventory slot
@@ -66,7 +65,9 @@ pub fn source_slot(button: i32) -> Option<u8> {
 
 // UPSTREAM G1: cursor item cannot be written: hover + hotbar key gesture (v0.2 set-cursor-item)
 impl EventHandler<InventoryClickEvent> for SlotInsert {
-    fn handle(&self, server: Server, mut event: EventData<InventoryClickEvent>) -> EventData<InventoryClickEvent> {
+    async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, InventoryClickEvent>) {
+        let Ok(mut event) = wiaj_event.get() else { return };
+        let wiaj_out: InventoryClickEvent = async move {
         if event.cancelled || event.window_type.is_some() {
             return event;
         }
@@ -74,8 +75,8 @@ impl EventHandler<InventoryClickEvent> for SlotInsert {
         // shift-right click on a jar item in the own inventory inspects it (plan 11, spec03 §A.26
         // step 3). Both consume (cancel) the click.
         let consumed = match event.click_type {
-            ClickType::NumberKey => on_swap_click(&server, &event),
-            ClickType::ShiftRight => crate::spectator::on_inventory_click(&event),
+            ClickType::NumberKey => on_swap_click(&server, &event).await,
+            ClickType::ShiftRight => crate::spectator::on_inventory_click(&event).await,
             _ => false,
         };
         if consumed {
@@ -83,11 +84,14 @@ impl EventHandler<InventoryClickEvent> for SlotInsert {
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 /// Handles a number-key / swap-off-hand click in the player's own inventory. Returns `true` when
 /// the click was consumed (the caller cancels it).
-fn on_swap_click(server: &Server, event: &EventData<InventoryClickEvent>) -> bool {
+async fn on_swap_click(server: &Server, event: &InventoryClickEvent) -> bool {
     let (Some(hover), Some(source)) = (window_to_player_slot(event.slot), source_slot(event.hotbar_button)) else {
         debug!("swap click: window slot {} / button {} are not inventory slots", event.slot, event.hotbar_button);
         return false;
@@ -100,8 +104,8 @@ fn on_swap_click(server: &Server, event: &EventData<InventoryClickEvent>) -> boo
     // The hovered stack is read from the inventory: the event's own copy is absent when the
     // host reports the click through its "window out of sync" path (observed with the bot).
     let clicked = match event.clicked_item.as_ref() {
-        Some(c) => items::jar_id(c),
-        None => player.get_inventory_item(hover).as_ref().and_then(items::jar_id),
+        Some(c) => items::jar_id(c).await,
+        None => items::jar_id_opt(player.get_inventory_item(hover).as_ref()).await,
     };
     let Some(target_id) = clicked else {
         return false;
@@ -119,11 +123,11 @@ fn on_swap_click(server: &Server, event: &EventData<InventoryClickEvent>) -> boo
         debug!("swap click on jar {target_id}: source slot {source} is empty; vanilla swap");
         return false;
     };
-    if items::is_empty_stack(Some(&stack)) {
+    if items::is_empty_stack(Some(&stack)).await {
         return false;
     }
     // A jar never goes into itself (by id) nor into a jar it contains.
-    let moving: Option<JarId> = items::jar_id(&stack);
+    let moving: Option<JarId> = items::jar_id(&stack).await;
     if let Some(m) = moving
         && !crate::topology::may_enter(m, target_id)
     {
@@ -135,11 +139,11 @@ fn on_swap_click(server: &Server, event: &EventData<InventoryClickEvent>) -> boo
         return true;
     }
     let now = state::current_tick();
-    if !transfer_items::insert_into_jar(server, &rec, stack, moving, now) {
+    if !transfer_items::insert_into_jar(server, &rec, stack, moving, now).await {
         return false;
     }
     // Handed over (hopper, drop or persisted queue): now the source slot may be cleared.
-    player.set_inventory_item(source, None);
+    player.set_inventory_item(source, None).await;
     if moving.is_some() {
         carrier::request_scan(state::player_id_from_uuid(player.get_id()), carrier::ScanHint::default());
     }

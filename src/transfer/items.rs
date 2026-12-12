@@ -51,7 +51,7 @@ use std::collections::{HashMap, HashSet};
 
 use pumpkin_plugin_api::common::Hand;
 use pumpkin_plugin_api::events::{
-    EntityPickupItemEvent, EventData, EventHandler, EventPriority, InventoryPickupItemEvent,
+    EntityPickupItemEvent, EventHandler, EventPriority, InventoryPickupItemEvent,
     ItemMergeEvent, PlayerDropItemEvent,
 };
 use pumpkin_plugin_api::world::BlockPos;
@@ -241,39 +241,47 @@ struct ItemEvents;
 /// (certainty killers). All non-blocking: they never change the events.
 pub fn register_events(context: &Context) -> Result<(), String> {
     context
-        .register_event_handler::<PlayerDropItemEvent, _>(ItemEvents, EventPriority::Normal, false)
-        .map_err(|e| format!("Failed to register PlayerDropItemEvent (items): {e}"))?;
+        .register_event_handler::<PlayerDropItemEvent, _>(ItemEvents, EventPriority::Normal, false);
     context
-        .register_event_handler::<EntityPickupItemEvent, _>(ItemEvents, EventPriority::Normal, false)
-        .map_err(|e| format!("Failed to register EntityPickupItemEvent (items): {e}"))?;
+        .register_event_handler::<EntityPickupItemEvent, _>(ItemEvents, EventPriority::Normal, false);
     context
-        .register_event_handler::<ItemMergeEvent, _>(ItemEvents, EventPriority::Normal, false)
-        .map_err(|e| format!("Failed to register ItemMergeEvent: {e}"))?;
+        .register_event_handler::<ItemMergeEvent, _>(ItemEvents, EventPriority::Normal, false);
     context
-        .register_event_handler::<InventoryPickupItemEvent, _>(ItemEvents, EventPriority::Normal, false)
-        .map_err(|e| format!("Failed to register InventoryPickupItemEvent: {e}"))?;
+        .register_event_handler::<InventoryPickupItemEvent, _>(ItemEvents, EventPriority::Normal, false);
     Ok(())
 }
 
 // UPSTREAM I3: item events carry no stack: re-scan inventories (missing in v0.1 and v0.2)
 impl EventHandler<PlayerDropItemEvent> for ItemEvents {
-    fn handle(&self, _server: Server, event: EventData<PlayerDropItemEvent>) -> EventData<PlayerDropItemEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerDropItemEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerDropItemEvent = async move {
         if !event.cancelled {
-            on_player_drop(&event.player, &event.item_name, event.count);
+            on_player_drop(&event.player, &event.item_name, event.count).await;
         }
         event
+    }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
     }
 }
 
 impl EventHandler<EntityPickupItemEvent> for ItemEvents {
-    fn handle(&self, server: Server, event: EventData<EntityPickupItemEvent>) -> EventData<EntityPickupItemEvent> {
+    async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, EntityPickupItemEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: EntityPickupItemEvent = async move {
         on_pickup(&server, event.entity_id, &event.item_name);
         event
+    }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
     }
 }
 
 impl EventHandler<ItemMergeEvent> for ItemEvents {
-    fn handle(&self, _server: Server, event: EventData<ItemMergeEvent>) -> EventData<ItemMergeEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, ItemMergeEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: ItemMergeEvent = async move {
         let (survivor, source) = (i64::from(event.entity_id), i64::from(event.target_id));
         let tick = state::current_tick();
         let out = state::with_entity_transfer(|s| {
@@ -291,14 +299,15 @@ impl EventHandler<ItemMergeEvent> for ItemEvents {
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 impl EventHandler<InventoryPickupItemEvent> for ItemEvents {
-    fn handle(
-        &self,
-        _server: Server,
-        event: EventData<InventoryPickupItemEvent>,
-    ) -> EventData<InventoryPickupItemEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, InventoryPickupItemEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: InventoryPickupItemEvent = async move {
         let id = i64::from(event.item_entity_id);
         let tick = state::current_tick();
         let out = state::with_entity_transfer(|s| {
@@ -316,6 +325,9 @@ impl EventHandler<InventoryPickupItemEvent> for ItemEvents {
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 fn bare(key: &str) -> String {
@@ -324,7 +336,7 @@ fn bare(key: &str) -> String {
 
 /// `PlayerDropItemEvent` (fires **before** the stack leaves the hand): records a copy of the
 /// held stack and the item entities near the thrower; resolved one tick later.
-fn on_player_drop(player: &Player, item_name: &str, count: u8) {
+async fn on_player_drop(player: &Player, item_name: &str, count: u8) {
     if count == 0 || !any_portal_jar() {
         return;
     }
@@ -340,11 +352,11 @@ fn on_player_drop(player: &Player, item_name: &str, count: u8) {
         return;
     };
     let key = bare(item_name);
-    if items::normalized_item_key(&stack) != key {
+    if items::normalized_item_key(&stack).await != key {
         debug!("player drop of {item_name}: the main hand holds another item; not tracked");
         return;
     }
-    let hand_before = stack.get_count();
+    let hand_before = stack.get_count().await;
     if hand_before < count {
         debug!("player drop of {count} x {item_name}: the hand only holds {hand_before}; not tracked");
         return;
@@ -361,7 +373,7 @@ fn on_player_drop(player: &Player, item_name: &str, count: u8) {
         .filter(|e| matches!(e.get_type(), EntityType::Item))
         .map(Entity::get_id)
         .collect();
-    let jar = items::jar_id(&stack);
+    let jar = items::jar_id(&stack).await;
     let pid = state::player_id_from_uuid(player.get_id());
     let pending = PendingDrop {
         player: pid.as_u128(),
@@ -416,11 +428,11 @@ fn on_pickup(server: &Server, picker_entity: i32, item_name: &str) {
 
 /// Hook of [`crate::drop::drop_stack`]: the plugin dropped a stack it knows (jar pickup, ...).
 /// Tracked when it became exactly one entity near a portal.
-pub fn note_plugin_drop(world_name: &str, pos: [f64; 3], entities: &[Entity], copy: Option<ItemStack>) {
+pub async fn note_plugin_drop(world_name: &str, pos: [f64; 3], entities: &[Entity], copy: Option<ItemStack>) {
     let ([entity], Some(copy)) = (entities, copy) else {
         return;
     };
-    let count = copy.get_count();
+    let count = copy.get_count().await;
     if count == 0 || count > SINGLE_ENTITY_MAX_COUNT || !any_portal_jar() {
         return;
     }
@@ -430,14 +442,14 @@ pub fn note_plugin_drop(world_name: &str, pos: [f64; 3], entities: &[Entity], co
     let tracked = Tracked {
         entity: entity.get_id(),
         world: world_name.to_owned(),
-        item_key: items::normalized_item_key(&copy),
+        item_key: items::normalized_item_key(&copy).await,
         count,
         pos,
         prev: None,
         last_poll: None,
         born: state::current_tick(),
         cooldown_until: 0,
-        jar: items::jar_id(&copy),
+        jar: items::jar_id(&copy).await,
         stack: copy,
     };
     track(tracked);
@@ -470,19 +482,19 @@ struct Group {
 
 /// Tick phase: resolves pending drops, then polls tracked item entities and transfers those
 /// that move through a door.
-pub fn tick(server: &Server, _budget: &mut Budget) {
-    let _ = run(server, state::current_tick());
+pub async fn tick(server: &Server, _budget: &mut Budget) {
+    let _ = run(server, state::current_tick()).await;
 }
 
 /// Runs the phase at tick `now` and returns the host calls it made (selftest).
-pub fn run(server: &Server, now: u64) -> u32 {
+pub async fn run(server: &Server, now: u64) -> u32 {
     let mut calls = Calls::default();
     let idle = state::with_entity_transfer(|s| s.items.is_empty() && s.pending.is_empty()).unwrap_or(true);
     if idle {
         state::with_entity_transfer(|s| s.last_item_calls = 0);
         return 0;
     }
-    resolve_pending(server, now, &mut calls);
+    resolve_pending(server, now, &mut calls).await;
 
     let (snaps, parked) = state::with_entity_transfer(|s| {
         s.items.expire(now);
@@ -514,7 +526,7 @@ pub fn run(server: &Server, now: u64) -> u32 {
             let players = tick::cached_players(server);
             let groups = group_by_anchor(&batch, &snaps, &players, now);
             for (anchor, group) in groups {
-                poll_group(server, now, anchor, group, &mut calls);
+                poll_group(server, now, anchor, group, &mut calls).await;
             }
         }
     }
@@ -563,7 +575,7 @@ fn group_by_anchor(
 
 /// Looks up the tracked entities of `group` around the anchor player, updates their position,
 /// applies the untrack rules and transfers those that go through a door.
-fn poll_group(server: &Server, now: u64, anchor_id: PlayerId, group: Group, calls: &mut Calls) {
+async fn poll_group(server: &Server, now: u64, anchor_id: PlayerId, group: Group, calls: &mut Calls) {
     calls.add(1);
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(anchor_id)) else {
         return;
@@ -650,13 +662,13 @@ fn poll_group(server: &Server, now: u64, anchor_id: PlayerId, group: Group, call
                     door_block,
                     ..
                 } if approaches_exterior_door(door, door_block, from, to, ITEM_WIDTH, ITEM_HEIGHT, velocity) => {
-                    let _ = transfer_inside(&ctx, &entity, snap.id, target, jar, velocity, calls);
+                    let _ = transfer_inside(&ctx, &entity, snap.id, target, jar, velocity, calls).await;
                     break;
                 }
                 Door::Interior { jar: from_jar, door, .. }
                     if approaches_interior_door(&door, from, to, ITEM_WIDTH, ITEM_HEIGHT, velocity) =>
                 {
-                    let _ = transfer_outside(&ctx, &entity, snap.id, from_jar, jar, velocity, calls);
+                    let _ = transfer_outside(&ctx, &entity, snap.id, from_jar, jar, velocity, calls).await;
                     break;
                 }
                 _ => {}
@@ -718,7 +730,7 @@ fn floor_i32(v: f64) -> Option<i32> {
 // Pending drops
 // ---------------------------------------------------------------------------------------------
 
-fn resolve_pending(server: &Server, now: u64, calls: &mut Calls) {
+async fn resolve_pending(server: &Server, now: u64, calls: &mut Calls) {
     let due = state::with_entity_transfer(|s| s.pending.take_due(now)).unwrap_or_default();
     for (pending, status) in due {
         if let Err(why) = status {
@@ -729,7 +741,7 @@ fn resolve_pending(server: &Server, now: u64, calls: &mut Calls) {
             debug!("pending drop of {} discarded: {:?}", pending.item_key, DropRejected::MergeSeen);
             continue;
         }
-        match resolve_one(server, &pending, calls) {
+        match resolve_one(server, &pending, calls).await {
             Ok((entity, pos, amount)) => {
                 let PendingDrop {
                     world,
@@ -739,7 +751,7 @@ fn resolve_pending(server: &Server, now: u64, calls: &mut Calls) {
                     created,
                     ..
                 } = pending;
-                stack.set_count(amount);
+                stack.set_count(amount).await;
                 track_resolved(
                     created,
                     Tracked {
@@ -801,7 +813,7 @@ fn track_resolved(created: u64, entry: Tracked<ItemStack>) {
 
 // UPSTREAM I2: read an item entity's stack: helper pickup (v0.2 entity.get-item-stack)
 /// Confirms the hand delta and binds exactly one new item entity near the eye position.
-fn resolve_one(
+async fn resolve_one(
     server: &Server,
     pending: &PendingDrop<ItemStack>,
     calls: &mut Calls,
@@ -816,10 +828,12 @@ fn resolve_one(
     }
     calls.add(1);
     let after = player.get_inventory_item(pending.slot);
-    let after_view = after
-        .as_ref()
-        .filter(|s| !items::is_empty_stack(Some(*s)))
-        .map(|s| (items::normalized_item_key(s), s.get_count()));
+    let after_view = match after.as_ref() {
+        Some(s) if !items::is_empty_stack(Some(s)).await => {
+            Some((items::normalized_item_key(s).await, s.get_count().await))
+        }
+        _ => None,
+    };
     let amount = match drop_progress(
         &pending.item_key,
         pending.hand_before,
@@ -898,7 +912,7 @@ fn remove_original(ctx: &Ctx<'_>, entity: &Entity, id: u32, calls: &mut Calls) -
 }
 
 /// `transferInside(item, jar)` (spec03 §B.7): into the jar of the exterior door.
-fn transfer_inside(
+async fn transfer_inside(
     ctx: &Ctx<'_>,
     entity: &Entity,
     id: u32,
@@ -936,16 +950,19 @@ fn transfer_inside(
     // From here on the stack exists only in memory: it must reach a hopper, the ground or the
     // persisted queue.
     let velocity = clamp_arrival_velocity(velocity, d.door, true);
-    let total = stack.get_count();
-    let (remainder, used) = containers::insert_into_attached_hoppers(ctx.server, &rec, stack);
-    let left = remainder.as_ref().map_or(0, ItemStack::get_count);
+    let total = stack.get_count().await;
+    let (remainder, used) = containers::insert_into_attached_hoppers(ctx.server, &rec, stack).await;
+    let left = match remainder.as_ref() {
+        Some(s) => s.get_count().await,
+        None => 0,
+    };
     if let (Some(j), Some(pos), None) = (moving, used, remainder.as_ref()) {
         let now = ctx.now;
         let w = world::world_name();
         state::with_repo(|r| r.record_sighting(j, Holder::Container { world: w, pos }, now));
     }
     if let Some(rest) = remainder {
-        deliver_drop(ctx.server, &world::world_name(), dest, rest, Some(velocity), moving, ctx.now);
+        deliver_drop(ctx.server, &world::world_name(), dest, rest, Some(velocity), moving, ctx.now).await;
     }
     debug!(
         "item entity {id} entered jar {target}: hoppers took {} of {total}, {left} dropped inside",
@@ -955,7 +972,7 @@ fn transfer_inside(
 }
 
 /// `transferOutside(item, jar)` (spec03 §B.8): out of the jar of the interior door.
-fn transfer_outside(
+async fn transfer_outside(
     ctx: &Ctx<'_>,
     entity: &Entity,
     id: u32,
@@ -987,7 +1004,7 @@ fn transfer_outside(
             return false;
         }
         let velocity = clamp_arrival_velocity(velocity, door, false);
-        deliver_drop(ctx.server, rec.world(), dest, stack, Some(velocity), moving, ctx.now);
+        deliver_drop(ctx.server, rec.world(), dest, stack, Some(velocity), moving, ctx.now).await;
         debug!("item entity {id} left jar {from_jar}");
         return true;
     }
@@ -999,14 +1016,14 @@ fn transfer_outside(
     if !remove_original(ctx, entity, id, calls) {
         return false;
     }
-    deliver_to_carrier(ctx.server, &rec, stack, moving, ctx.now);
+    deliver_to_carrier(ctx.server, &rec, stack, moving, ctx.now).await;
     debug!("item entity {id} left carried jar {from_jar}");
     true
 }
 
 /// `transferFromCarriedJar` item branch (spec03 §B.8): into the carrier's inventory, overflow
 /// dropped at the carrier location, no carrier -> `fallbackOutside`.
-pub fn deliver_to_carrier(server: &Server, rec: &JarRecord, stack: ItemStack, moving: Option<JarId>, now: u64) {
+pub async fn deliver_to_carrier(server: &Server, rec: &JarRecord, stack: ItemStack, moving: Option<JarId>, now: u64) {
     let carrier = carrier::find_carrier(server, rec.id());
     let (inventory, location) = match carrier {
         Some(c) => (c.inventory, c.location),
@@ -1027,21 +1044,21 @@ pub fn deliver_to_carrier(server: &Server, rec: &JarRecord, stack: ItemStack, mo
     };
     let remainder = match inventory {
         CarrierInv::Player(pid) => {
-            let rest = insert_into_player(server, pid, stack);
+            let rest = insert_into_player(server, pid, stack).await;
             if moving.is_some() {
                 carrier::request_scan(pid, carrier::ScanHint::default());
             }
             rest
         }
         CarrierInv::EnderChest(pid) => {
-            let rest = insert_into_ender_chest(server, pid, stack);
+            let rest = insert_into_ender_chest(server, pid, stack).await;
             if moving.is_some() {
                 carrier::request_scan(pid, carrier::ScanHint::default());
             }
             rest
         }
         CarrierInv::Container { world: w, pos } => {
-            let rest = insert_into_container_block(server, &w, pos, stack);
+            let rest = insert_into_container_block(server, &w, pos, stack).await;
             if rest.is_none()
                 && let Some(j) = moving
             {
@@ -1052,35 +1069,26 @@ pub fn deliver_to_carrier(server: &Server, rec: &JarRecord, stack: ItemStack, mo
         CarrierInv::None => Some(stack),
     };
     if let Some(rest) = remainder {
-        deliver_drop(server, &location.world, location.pos, rest, None, moving, now);
+        deliver_drop(server, &location.world, location.pos, rest, None, moving, now).await;
     }
 }
 
-fn insert_into_player(server: &Server, pid: PlayerId, stack: ItemStack) -> Option<ItemStack> {
+async fn insert_into_player(server: &Server, pid: PlayerId, stack: ItemStack) -> Option<ItemStack> {
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(pid)) else {
         return Some(stack);
     };
-    containers::insert_stack(
-        36,
-        |s| u8::try_from(s).ok().and_then(|slot| player.get_inventory_item(slot)),
-        |s, v| {
-            if let Ok(slot) = u8::try_from(s) {
-                player.set_inventory_item(slot, v);
-            }
-        },
-        stack,
-    )
+    containers::insert_stack(36, &containers::PlayerSlots(&player), stack).await
 }
 
-fn insert_into_ender_chest(server: &Server, pid: PlayerId, stack: ItemStack) -> Option<ItemStack> {
+async fn insert_into_ender_chest(server: &Server, pid: PlayerId, stack: ItemStack) -> Option<ItemStack> {
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(pid)) else {
         return Some(stack);
     };
     let inv = player.get_ender_chest();
-    containers::insert_stack(inv.get_size(), |s| inv.get_item(s), |s, v| inv.set_item(s, v), stack)
+    containers::insert_stack(inv.get_size(), &inv, stack).await
 }
 
-fn insert_into_container_block(server: &Server, world_name: &str, pos: [i32; 3], stack: ItemStack) -> Option<ItemStack> {
+async fn insert_into_container_block(server: &Server, world_name: &str, pos: [i32; 3], stack: ItemStack) -> Option<ItemStack> {
     let Some(world) = crate::worlds::by_key(server, world_name) else {
         return Some(stack);
     };
@@ -1097,12 +1105,7 @@ fn insert_into_container_block(server: &Server, world_name: &str, pos: [i32; 3],
     else {
         return Some(stack);
     };
-    containers::insert_stack(
-        container.get_size(),
-        |s| container.get_stack(s),
-        |s, v| container.set_stack(s, v),
-        stack,
-    )
+    containers::insert_stack(container.get_size(), &container, stack).await
 }
 
 /// Drops `stack` at `pos` in `world_name` (exact position, `velocity`), or — when that cannot
@@ -1111,7 +1114,7 @@ fn insert_into_container_block(server: &Server, world_name: &str, pos: [i32; 3],
 ///
 /// When the drop produced exactly one entity the new entity is tracked again (5-tick
 /// cooldown), so it can pass the next portal it meets.
-pub fn deliver_drop(
+pub async fn deliver_drop(
     server: &Server,
     world_name: &str,
     pos: [f64; 3],
@@ -1123,18 +1126,18 @@ pub fn deliver_drop(
     // The persisted fallback is prepared **before** the stack is moved into the barrel: a
     // failure after that point must still not lose it. (Re-serialization is only used for this
     // persisted path; the live path keeps the original components.)
-    let blob = items::item_stack_to_blob(&stack);
-    let key = items::normalized_item_key(&stack);
-    let count = stack.get_count();
+    let blob = items::item_stack_to_blob(&stack).await;
+    let key = items::normalized_item_key(&stack).await;
+    let count = stack.get_count().await;
     let slot = StdCell::new(Some(stack));
     let outcome = item_drop::drop_stack_ex(
         server,
         world_name,
         pos,
-        || slot.take().unwrap_or_else(|| ItemStack::new("minecraft:air", 1)),
+        async || slot.take().unwrap_or_else(|| ItemStack::new("minecraft:air", 1)),
         false,
         Some(velocity.unwrap_or([0.0; 3])),
-    );
+    ).await;
     drop(slot);
     match outcome.result {
         item_drop::DropResult::Dropped => {
@@ -1196,14 +1199,14 @@ pub fn inward_velocity(door: Face) -> [f64; 3] {
 ///
 /// The caller has checked that the jar is carried, has a portal and is ready; the source of the
 /// stack is cleared by the caller **after** this returns.
-pub fn insert_into_jar(server: &Server, rec: &JarRecord, stack: ItemStack, moving: Option<JarId>, now: u64) -> bool {
+pub async fn insert_into_jar(server: &Server, rec: &JarRecord, stack: ItemStack, moving: Option<JarId>, now: u64) -> bool {
     let Some(d) = interior_door_of(rec) else {
         return false;
     };
     let Some(dest) = inside_destination(&d, None, false) else {
         return false;
     };
-    let (remainder, used) = containers::insert_into_attached_hoppers(server, rec, stack);
+    let (remainder, used) = containers::insert_into_attached_hoppers(server, rec, stack).await;
     if let (Some(j), Some(pos), None) = (moving, used, remainder.as_ref()) {
         let w = world::world_name();
         state::with_repo(|r| r.record_sighting(j, Holder::Container { world: w, pos }, now));
@@ -1217,7 +1220,7 @@ pub fn insert_into_jar(server: &Server, rec: &JarRecord, stack: ItemStack, movin
             Some(inward_velocity(d.door)),
             moving,
             now,
-        );
+        ).await;
     }
     true
 }

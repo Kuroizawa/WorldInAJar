@@ -81,20 +81,22 @@ pub fn visible_occupant_names(server: &Server, jar_id: JarId) -> Vec<String> {
 // UPSTREAM G6: anvil rename detected by polling (missing)
 /// Refreshes occupant lore on all jar items carried in `player`'s inventory and ender chest
 /// (spec01 §14.2 `refreshPlayer`, called on player join).
-pub fn refresh_player(server: &Server, player: &Player) {
+pub async fn refresh_player(server: &Server, player: &Player) {
     let mut name_cache: HashMap<JarId, Vec<String>> = HashMap::new();
 
     // Main inventory (0..36) + offhand (40).
     let mut inv_updates: Vec<(u8, JarId)> = Vec::new();
     let mut stale: Vec<(u8, JarId)> = Vec::new();
-    items::for_each_inventory_item(player, |slot, stack| match items::classify(stack) {
-        JarClass::Fresh(jar_id) => inv_updates.push((slot, jar_id)),
-        JarClass::Stale(jar_id) => stale.push((slot, jar_id)),
-        JarClass::NotJar => {}
-    });
+    for (slot, stack) in items::inventory_items(player) {
+        match items::classify(&stack).await {
+            JarClass::Fresh(jar_id) => inv_updates.push((slot, jar_id)),
+            JarClass::Stale(jar_id) => stale.push((slot, jar_id)),
+            JarClass::NotJar => {}
+        }
+    }
     // Plan 12 D: an older copy of a recalled jar is deleted on sight.
     for (slot, jar_id) in stale {
-        items::purge_stale_slot(player, slot, jar_id);
+        items::purge_stale_slot(player, slot, jar_id).await;
     }
     for (slot, jar_id) in inv_updates {
         crate::doomed::saw(jar_id);
@@ -105,9 +107,9 @@ pub fn refresh_player(server: &Server, player: &Player) {
             .entry(jar_id)
             .or_insert_with(|| visible_occupant_names(server, jar_id));
         if let Some(stack) = player.get_inventory_item(slot)
-            && items::update_occupants(&stack, names)
+            && items::update_occupants(&stack, names).await
         {
-            player.set_inventory_item(slot, Some(stack));
+            player.set_inventory_item(slot, Some(stack)).await;
         }
     }
 
@@ -116,10 +118,10 @@ pub fn refresh_player(server: &Server, player: &Player) {
         let Some(stack) = player.get_ender_chest_item(slot) else {
             continue;
         };
-        let jar_id = match items::classify(&stack) {
+        let jar_id = match items::classify(&stack).await {
             JarClass::Fresh(id) => id,
             JarClass::Stale(id) => {
-                items::purge_stale_ender_slot(player, slot, id);
+                items::purge_stale_ender_slot(player, slot, id).await;
                 continue;
             }
             JarClass::NotJar => continue,
@@ -131,8 +133,8 @@ pub fn refresh_player(server: &Server, player: &Player) {
         let names = name_cache
             .entry(jar_id)
             .or_insert_with(|| visible_occupant_names(server, jar_id));
-        if items::update_occupants(&stack, names) {
-            player.set_ender_chest_item(slot, Some(stack));
+        if items::update_occupants(&stack, names).await {
+            player.set_ender_chest_item(slot, Some(stack)).await;
         }
     }
 }
@@ -142,7 +144,7 @@ pub fn refresh_player(server: &Server, player: &Player) {
 /// online players per tick (Plan 05 G).
 ///
 /// Performs zero host calls when no refresh is pending or active.
-pub fn tick_lore(server: &Server, budget: &mut Budget) {
+pub async fn tick_lore(server: &Server, budget: &mut Budget) {
     let now = state::current_tick();
 
     // Step 1: check if there is an active batch; if not, dequeue ready jar ids (throttled 20 ticks).
@@ -214,7 +216,7 @@ pub fn tick_lore(server: &Server, budget: &mut Budget) {
         if let Some(snap) = players.get(idx)
             && let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(snap.id))
         {
-            refresh_player_for_batch(&player, &batch_names);
+            refresh_player_for_batch(&player, &batch_names).await;
         }
         idx += 1;
         visited += 1;
@@ -229,28 +231,30 @@ pub fn tick_lore(server: &Server, budget: &mut Budget) {
     });
 }
 
-fn refresh_player_for_batch(player: &Player, batch: &HashMap<JarId, Vec<String>>) {
+async fn refresh_player_for_batch(player: &Player, batch: &HashMap<JarId, Vec<String>>) {
     let mut matching_slots: Vec<(u8, JarId)> = Vec::new();
     let mut stale: Vec<(u8, JarId)> = Vec::new();
-    items::for_each_inventory_item(player, |slot, stack| match items::classify(stack) {
-        JarClass::Fresh(jar_id) => {
-            crate::doomed::saw(jar_id);
-            if batch.contains_key(&jar_id) {
-                matching_slots.push((slot, jar_id));
+    for (slot, stack) in items::inventory_items(player) {
+        match items::classify(&stack).await {
+            JarClass::Fresh(jar_id) => {
+                crate::doomed::saw(jar_id);
+                if batch.contains_key(&jar_id) {
+                    matching_slots.push((slot, jar_id));
+                }
             }
+            JarClass::Stale(jar_id) => stale.push((slot, jar_id)),
+            JarClass::NotJar => {}
         }
-        JarClass::Stale(jar_id) => stale.push((slot, jar_id)),
-        JarClass::NotJar => {}
-    });
+    }
     for (slot, jar_id) in stale {
-        items::purge_stale_slot(player, slot, jar_id);
+        items::purge_stale_slot(player, slot, jar_id).await;
     }
     for (slot, jar_id) in matching_slots {
         if let Some(names) = batch.get(&jar_id)
             && let Some(stack) = player.get_inventory_item(slot)
-            && items::update_occupants(&stack, names)
+            && items::update_occupants(&stack, names).await
         {
-            player.set_inventory_item(slot, Some(stack));
+            player.set_inventory_item(slot, Some(stack)).await;
         }
     }
 
@@ -258,16 +262,16 @@ fn refresh_player_for_batch(player: &Player, batch: &HashMap<JarId, Vec<String>>
         let Some(stack) = player.get_ender_chest_item(slot) else {
             continue;
         };
-        match items::classify(&stack) {
+        match items::classify(&stack).await {
             JarClass::Fresh(jar_id) => {
                 crate::doomed::saw(jar_id);
                 if let Some(names) = batch.get(&jar_id)
-                    && items::update_occupants(&stack, names)
+                    && items::update_occupants(&stack, names).await
                 {
-                    player.set_ender_chest_item(slot, Some(stack));
+                    player.set_ender_chest_item(slot, Some(stack)).await;
                 }
             }
-            JarClass::Stale(jar_id) => items::purge_stale_ender_slot(player, slot, jar_id),
+            JarClass::Stale(jar_id) => items::purge_stale_ender_slot(player, slot, jar_id).await,
             JarClass::NotJar => {}
         }
     }

@@ -92,20 +92,20 @@ pub mod spectator {
 
     /// Java: `SpectatorService.placed` (spec03 §C.9).
     #[inline]
-    pub fn placed(server: &Server, jar: JarId) {
-        crate::spectator::placed(server, jar);
+    pub async fn placed(server: &Server, jar: JarId) {
+        crate::spectator::placed(server, jar).await;
     }
 
     /// Java: `SpectatorService.deleted` (spec03 §C.11).
     #[inline]
-    pub fn deleted(server: &Server, jar: &JarRecord) {
-        crate::spectator::deleted(server, jar);
+    pub async fn deleted(server: &Server, jar: &JarRecord) {
+        crate::spectator::deleted(server, jar).await;
     }
 
     /// Java: `SpectatorService.onQuit(player)` (spec03 §A.8 step 3 / §C.7).
     #[inline]
-    pub fn on_quit(server: &Server, player: PlayerId) {
-        crate::spectator::on_quit(server, player);
+    pub async fn on_quit(server: &Server, player: PlayerId) {
+        crate::spectator::on_quit(server, player).await;
     }
 
     /// Java: `SpectatorService.hasRecovery(player)` (spec03 §A.9 step 2): a joining player with a
@@ -125,22 +125,22 @@ pub mod spectator {
     /// Java: `SpectatorService.carrierDropped(carrier, jarId)` (spec03 §A.27 / C.8): anyone
     /// spectating through `carrier` for this jar is returned at once.
     #[inline]
-    pub fn carrier_dropped(server: &Server, carrier: PlayerId, jar: JarId) {
-        crate::spectator::carrier_dropped(server, carrier, jar);
+    pub async fn carrier_dropped(server: &Server, carrier: PlayerId, jar: JarId) {
+        crate::spectator::carrier_dropped(server, carrier, jar).await;
     }
 
     /// Java: `SpectatorService.prepareAttachment(source, target, offsetX, offsetY, offsetZ)`
     /// (spec03 §C.10): called before the source record is removed by a combination.
     #[inline]
-    pub fn prepare_attachment(server: &Server, source: &JarRecord, combined: &JarRecord, offset_cells: [i32; 3]) {
-        crate::spectator::prepare_attachment(server, source, combined, offset_cells);
+    pub async fn prepare_attachment(server: &Server, source: &JarRecord, combined: &JarRecord, offset_cells: [i32; 3]) {
+        crate::spectator::prepare_attachment(server, source, combined, offset_cells).await;
     }
 
     /// Java: `SpectatorService.tryStart` (spec03 §C.3).
     #[inline]
     #[must_use]
-    pub fn try_start(server: &Server, player: &Player, jar: &JarRecord) -> SpectatorStart {
-        crate::spectator::try_start(server, player, jar)
+    pub async fn try_start(server: &Server, player: &Player, jar: &JarRecord) -> SpectatorStart {
+        crate::spectator::try_start(server, player, jar).await
     }
 }
 

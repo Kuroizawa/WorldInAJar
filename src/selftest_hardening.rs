@@ -214,18 +214,18 @@ pub fn check_write_failures() -> Result<(), String> {
 /// `reload_applies_config`: the live-safe keys that are applied outside the code that reads them
 /// (the mob-spawning switch of the generator and the viewer radius of the repository index)
 /// follow a config change through the reload hooks and go back with the old config.
-pub fn check_reload_applies_config(server: &Server) -> Result<(), String> {
+pub async fn check_reload_applies_config(server: &Server) -> Result<(), String> {
     let old = state::config();
     let mut changed = (*old).clone();
     changed.interior.mob_spawning = !old.interior.mob_spawning;
     changed.preview.exterior.viewer_distance = old.preview.exterior.viewer_distance + 3.0;
     state::set_config(changed.clone());
-    crate::interior::apply_reload(server);
+    crate::interior::apply_reload(server).await;
     crate::preview::apply_config();
     let spawning = crate::interior::generator::mob_spawning();
     let radius = state::with_repo(|r| r.viewer_radius()).unwrap_or(f64::NAN);
     state::set_config((*old).clone());
-    crate::interior::apply_reload(server);
+    crate::interior::apply_reload(server).await;
     crate::preview::apply_config();
     let restored = crate::interior::generator::mob_spawning() == old.interior.mob_spawning
         && state::with_repo(|r| r.viewer_radius()).is_some_and(|v| (v - old.preview.exterior.viewer_distance).abs() < 1e-9);

@@ -90,17 +90,17 @@ pub fn is_temp_block(pos: [i32; 3]) -> bool {
 /// `make` is called only once the barrel's container is ready, so a failure never consumes the
 /// stack. With `natural = false` the new item entities are moved to exactly `pos` with zero
 /// velocity; with `natural = true` the scatter's own random offset/velocity is kept.
-pub fn drop_stack(
+pub async fn drop_stack(
     server: &Server,
     world_name: &str,
     pos: [f64; 3],
-    make: impl FnOnce() -> ItemStack,
+    make: impl AsyncFnOnce() -> ItemStack,
     natural: bool,
 ) -> DropResult {
-    let outcome = drop_stack_ex(server, world_name, pos, make, natural, None);
+    let outcome = drop_stack_ex(server, world_name, pos, make, natural, None).await;
     if matches!(outcome.result, DropResult::Dropped) && !natural {
         // Plan 08 A1b: a stack the plugin dropped near a portal is known for certain.
-        crate::transfer::items::note_plugin_drop(world_name, pos, &outcome.entities, outcome.copy);
+        crate::transfer::items::note_plugin_drop(world_name, pos, &outcome.entities, outcome.copy).await;
     }
     outcome.result
 }
@@ -110,11 +110,11 @@ pub fn drop_stack(
 ///
 /// With `natural = false` every new item entity is moved to exactly `pos` and gets `velocity`
 /// (zero when `None`).
-pub fn drop_stack_ex(
+pub async fn drop_stack_ex(
     server: &Server,
     world_name: &str,
     pos: [f64; 3],
-    make: impl FnOnce() -> ItemStack,
+    make: impl AsyncFnOnce() -> ItemStack,
     natural: bool,
     velocity: Option<[f64; 3]>,
 ) -> DropOutcome {
@@ -141,7 +141,7 @@ pub fn drop_stack_ex(
     state::with_drop(|d| {
         d.in_flight.insert((world_name.to_owned(), target_arr));
     });
-    let result = scatter_through_barrel(&world, target, original, barrel, make);
+    let result = scatter_through_barrel(&world, target, original, barrel, make).await;
     state::with_drop(|d| {
         d.in_flight.remove(&(world_name.to_owned(), target_arr));
     });
@@ -157,7 +157,7 @@ pub fn drop_stack_ex(
     let entities = if natural {
         Vec::new()
     } else {
-        relocate_new_items(&world, target, pos, &before, velocity.unwrap_or([0.0; 3]))
+        relocate_new_items(&world, target, pos, &before, velocity.unwrap_or([0.0; 3])).await
     };
     debug!(
         "drop_stack ok at {world_name} {pos:?} (block {target_arr:?}, natural={natural}) in {:?}",
@@ -172,57 +172,57 @@ pub fn drop_stack_ex(
 
 /// Attempts `drop_stack`; if it fails, falls back to [`give_or_defer`] so no item is ever lost
 /// (Plan 05 B2, Workflow R9).
-pub fn drop_or_fallback(
+pub async fn drop_or_fallback(
     server: &Server,
     player: Option<&Player>,
     world_name: &str,
     pos: [f64; 3],
     natural: bool,
-    make: impl Fn() -> ItemStack,
+    make: impl AsyncFn() -> ItemStack,
 ) {
-    if let DropResult::Failed(reason) = drop_stack(server, world_name, pos, &make, natural) {
+    if let DropResult::Failed(reason) = drop_stack(server, world_name, pos, &make, natural).await {
         warn!("drop_stack failed at {world_name} {pos:?} ({reason}); using give_or_defer fallback");
-        let _ = give_or_defer(player, world_name, pos, make);
+        let _ = give_or_defer(player, world_name, pos, make).await;
     }
 }
 
 /// Fallback when [`drop_stack`] cannot drop an item: inserts into `player`'s inventory when
 /// possible, otherwise pushes a persistent `Action::DropItem` into the deferred queue so the item
 /// is never discarded (Plan 05 B2, Workflow R9). Returns the deferred entry id when queued.
-pub fn give_or_defer(
+pub async fn give_or_defer(
     player: Option<&Player>,
     world_name: &str,
     pos: [f64; 3],
-    make: impl Fn() -> ItemStack,
+    make: impl AsyncFn() -> ItemStack,
 ) -> Option<u64> {
     if let Some(p) = player
-        && items::give(p, &make)
+        && items::give(p, &make).await
     {
         // The jar is in the inventory now: let the next scan record the holder (plan 07 C1).
         carrier::request_scan(state::player_id_from_uuid(p.get_id()), carrier::ScanHint::default());
         return None;
     }
-    let stack = make();
-    if let Some(jar) = items::jar_id(&stack) {
+    let stack = make().await;
+    if let Some(jar) = items::jar_id(&stack).await {
         // Deferred drop: the item will appear at `pos` once its chunk loads.
         carrier::note_item_entity(jar, world_name, pos, None);
     }
-    let blob = items::item_stack_to_blob(&stack);
+    let blob = items::item_stack_to_blob(&stack).await;
     Some(deferred::push(world_name, Action::DropItem { pos, item: blob }))
 }
 
 /// Places the barrel, moves the stack in, replaces the barrel by its original state (which
 /// scatters the stack) and verifies that no barrel is left behind. Returns the dropped jar id (if
 /// the stack is a jar) and a copy of the stack taken from the barrel before the scatter.
-fn scatter_through_barrel(
+async fn scatter_through_barrel(
     world: &World,
     target: BlockPos,
     original: u16,
     barrel: u16,
-    make: impl FnOnce() -> ItemStack,
+    make: impl AsyncFnOnce() -> ItemStack,
 ) -> Result<(Option<wiaj_core::ids::JarId>, Option<ItemStack>), String> {
     // Step 1: the block entity is created by the placed callback, so no SKIP_BLOCK_ADDED_CALLBACK.
-    world.set_block_state(target, barrel, BlockFlags::empty());
+    world.set_block_state(target, barrel, BlockFlags::empty()).await;
     if world.get_block_state_id(target) != barrel {
         // The write did not land (chunk vanished?); whatever is there now is not ours to touch.
         return Err("barrel placement had no effect".to_owned());
@@ -230,37 +230,37 @@ fn scatter_through_barrel(
 
     // Step 2: the live container of the new barrel.
     let Some(container) = world.get_block_entity(target).and_then(barrel_container) else {
-        remove_empty_barrel(world, target, original, barrel);
+        remove_empty_barrel(world, target, original, barrel).await;
         return Err("barrel block entity / container unavailable".to_owned());
     };
 
     // Step 3: only now build the stack; `set_stack` moves the real stack (components intact).
-    let stack = make();
+    let stack = make().await;
     // Plan 07 C1: remember which jar (if any) is being dropped, before the stack is consumed.
-    let dropped_jar = items::jar_id(&stack);
-    container.set_stack(0, Some(stack));
+    let dropped_jar = items::jar_id(&stack).await;
+    container.set_stack(0, Some(stack)).await;
     // `get_stack` returns a full-fidelity copy: it doubles as the "did the host keep it" probe
     // and as the tracking handle of Plan 08 (the stack itself is moved into the barrel).
     let kept = container.get_stack(0);
     if kept.is_none() {
         // The host did not keep the stack; nothing to scatter. The caller rebuilds the item.
-        remove_empty_barrel(world, target, original, barrel);
+        remove_empty_barrel(world, target, original, barrel).await;
         return Err("barrel inventory rejected the stack".to_owned());
     }
 
     // Step 4: replace the barrel WITHOUT SKIP_BLOCK_ENTITY_REPLACED_CALLBACK → scatter.
-    world.set_block_state(target, original, BlockFlags::NOTIFY_LISTENERS);
+    world.set_block_state(target, original, BlockFlags::NOTIFY_LISTENERS).await;
     if world.get_block_state_id(target) == barrel {
         // Retry once through the same (scattering) path before resorting to force-removal.
         error!("drop barrel still present at {target:?} after the first removal; retrying");
-        world.set_block_state(target, original, BlockFlags::NOTIFY_LISTENERS);
+        world.set_block_state(target, original, BlockFlags::NOTIFY_LISTENERS).await;
     }
     if world.get_block_state_id(target) == barrel {
         // Never leave a stray barrel in the world. Empty it first so the skip flag cannot
         // swallow items that were still inside (the caller rebuilds the stack from `make`).
         error!("drop barrel could not be replaced normally at {target:?}; force-removing it");
         container.clear();
-        remove_empty_barrel(world, target, original, barrel);
+        remove_empty_barrel(world, target, original, barrel).await;
         return Err("temporary barrel could not be removed through the scatter".to_owned());
     }
     if !container.is_empty() {
@@ -273,12 +273,12 @@ fn scatter_through_barrel(
 
 /// Restores `original` over an **empty** barrel with the skip-callback flag (nothing may scatter)
 /// and logs an error when the barrel cannot be removed.
-fn remove_empty_barrel(world: &World, target: BlockPos, original: u16, barrel: u16) {
+async fn remove_empty_barrel(world: &World, target: BlockPos, original: u16, barrel: u16) {
     world.set_block_state(
         target,
         original,
         BlockFlags::NOTIFY_LISTENERS | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK,
-    );
+    ).await;
     if world.get_block_state_id(target) == barrel {
         error!("temporary drop barrel at {target:?} could not be removed");
     }
@@ -356,7 +356,7 @@ fn item_entity_ids(world: &World) -> Vec<u32> {
 
 /// Moves the item entities that appeared near `target` since `before` to the exact `pos` with
 /// `velocity` (`natural = false` only) and returns them.
-fn relocate_new_items(
+async fn relocate_new_items(
     world: &World,
     target: BlockPos,
     pos: [f64; 3],
@@ -378,7 +378,7 @@ fn relocate_new_items(
         {
             continue;
         }
-        entity.teleport((pos[0], pos[1], pos[2]), entity.get_world());
+        entity.teleport((pos[0], pos[1], pos[2]), entity.get_world()).await;
         entity.set_velocity((velocity[0], velocity[1], velocity[2]));
         moved.push(entity);
     }

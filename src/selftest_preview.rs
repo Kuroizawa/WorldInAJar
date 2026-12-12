@@ -77,7 +77,7 @@ pub fn check_wire_golden() -> Result<(), String> {
 
 /// `preview_idle`: with nobody near a jar the preview phases make zero host calls and hold no
 /// scene (skipped while real viewers are being shown something).
-pub fn check_idle(server: &Server) -> Result<(), String> {
+pub async fn check_idle(server: &Server) -> Result<(), String> {
     if !state::with_preview(|p| p.is_idle()).unwrap_or(false) {
         return Ok(()); // live viewers: the check only makes sense on an idle preview
     }
@@ -104,7 +104,7 @@ pub fn check_idle(server: &Server) -> Result<(), String> {
     let pass = exterior::viewer_pass(server, &far, now, state::config().preview.exterior.viewer_distance);
     let mut budget = Budget::new(std::time::Instant::now() + std::time::Duration::from_millis(5), u32::MAX);
     preview::tick_sample(server, &mut budget);
-    preview::tick_send(server, &mut budget);
+    preview::tick_send(server, &mut budget).await;
     let after = preview::stats();
     if pass.host_calls != 0 || pass.candidates != 0 {
         return Err(format!("far players: {pass:?}"));

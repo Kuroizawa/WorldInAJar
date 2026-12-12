@@ -140,8 +140,8 @@ pub fn meta_packet(id: i32, data: &EntityData, variant: u8) -> ClientboundPacket
 }
 
 // UPSTREAM P1: teleport/attributes/equipment packets are dropped by the host (v0.2 send-raw-packet)
-fn send(java: &JavaPlayer, packet: &ClientboundPacket) {
-    java.send_packet(packet);
+async fn send(java: &JavaPlayer, packet: ClientboundPacket) {
+    java.send_packet(packet).await;
 }
 
 /// Records `n` host calls made by a preview phase.
@@ -150,24 +150,24 @@ pub fn note_host_calls(n: u64) {
 }
 
 /// Tick phase: sends queued preview packets within `performance.packets-per-tick`.
-pub fn tick_send(server: &Server, _budget: &mut Budget) {
+pub async fn tick_send(server: &Server, _budget: &mut Budget) {
     let packets = u32::try_from(state::config().performance.packets_per_tick.max(1)).unwrap_or(512);
-    send_pass(server, packets);
+    send_pass(server, packets).await;
 }
 
 /// `on_unload`: removes every scene and delivers the removes at once, so viewers are not left
 /// with orphaned displays.
-pub fn flush_all(server: &Server) {
+pub async fn flush_all(server: &Server) {
     state::with_preview(|p| {
         super::exterior::drop_all_scenes(p);
         super::interior::drop_all(p);
     });
-    send_pass(server, u32::MAX);
+    send_pass(server, u32::MAX).await;
 }
 
 // UPSTREAM P3: packet sends are non-blocking, >64 MB pending disconnects: per-tick packet budget
 /// Sends at most `packets` queued packets (see [`tick_send`]).
-fn send_pass(server: &Server, packets: u32) {
+async fn send_pass(server: &Server, packets: u32) {
     if !state::with_preview(|p| p.layer.has_queued()).unwrap_or(false) {
         return;
     }
@@ -217,18 +217,19 @@ fn send_pass(server: &Server, packets: u32) {
             Out::Remove(ids) => {
                 send(
                     java,
-                    &ClientboundPacket::CRemoveEntities(CRemoveEntities { entity_ids: ids }),
-                );
+                    ClientboundPacket::CRemoveEntities(CRemoveEntities { entity_ids: ids }),
+                )
+                .await;
                 sent = sent.saturating_add(1);
             }
             Out::Spawn { id, variant, data } => {
-                for packet in &spawn_packets(id, &data, variant) {
-                    send(java, packet);
+                for packet in spawn_packets(id, &data, variant) {
+                    send(java, packet).await;
                 }
                 sent = sent.saturating_add(2);
             }
             Out::Meta { id, variant, data } => {
-                send(java, &meta_packet(id, &data, variant));
+                send(java, meta_packet(id, &data, variant)).await;
                 sent = sent.saturating_add(1);
             }
         }

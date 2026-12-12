@@ -23,7 +23,7 @@
 
 use pumpkin_plugin_api::common::{ClickType, Hand};
 use pumpkin_plugin_api::events::{
-    EntityPickupItemEvent, EventData, EventHandler, EventPriority, InventoryClickEvent,
+    EntityPickupItemEvent, EventHandler, EventPriority, InventoryClickEvent,
     PlayerChangeWorldEvent, PlayerChangedWorldEvent, PlayerDeathEvent, PlayerDropItemEvent,
     PlayerGamemodeChangeEvent, PlayerJoinEvent, PlayerLeaveEvent, PlayerRespawnEvent,
     PlayerSpawnLocationEvent, PlayerTeleportEvent,
@@ -55,8 +55,6 @@ pub fn register_events(context: &Context) -> Result<(), String> {
         ($event:ty, $handler:expr, $blocking:expr, $name:literal) => {
             context
                 .register_event_handler::<$event, _>($handler, EventPriority::Highest, $blocking)
-                .map(|_| ())
-                .map_err(|err| format!("Failed to register {}: {err}", $name))?
         };
     }
     reg!(PlayerChangeWorldEvent, GuardHandler, true, "PlayerChangeWorldEvent guard");
@@ -93,7 +91,9 @@ fn pid_of(player: &Player) -> PlayerId {
 struct GuardHandler;
 
 impl EventHandler<PlayerChangeWorldEvent> for GuardHandler {
-    fn handle(&self, server: Server, mut event: EventData<PlayerChangeWorldEvent>) -> EventData<PlayerChangeWorldEvent> {
+    async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerChangeWorldEvent>) {
+        let Ok(mut event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerChangeWorldEvent = async move {
         if event.cancelled {
             return event;
         }
@@ -137,11 +137,16 @@ impl EventHandler<PlayerChangeWorldEvent> for GuardHandler {
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 // UPSTREAM V7: teleport event: `to` not applied, no world: cancel + corrective teleport (missing)
 impl EventHandler<PlayerTeleportEvent> for GuardHandler {
-    fn handle(&self, _server: Server, mut event: EventData<PlayerTeleportEvent>) -> EventData<PlayerTeleportEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerTeleportEvent>) {
+        let Ok(mut event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerTeleportEvent = async move {
         if event.cancelled || event.from_position == event.to_position {
             // Equal endpoints: arrival of a world change / respawn. Never cancel those.
             return event;
@@ -168,10 +173,15 @@ impl EventHandler<PlayerTeleportEvent> for GuardHandler {
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 impl EventHandler<PlayerChangedWorldEvent> for GuardHandler {
-    fn handle(&self, server: Server, event: EventData<PlayerChangedWorldEvent>) -> EventData<PlayerChangedWorldEvent> {
+    async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerChangedWorldEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerChangedWorldEvent = async move {
         // §A.15: `syncSession(player, location)` plus the lore refresh of §A.28.
         let pid = pid_of(&event.player);
         let before = interior::session_jar(pid);
@@ -179,6 +189,9 @@ impl EventHandler<PlayerChangedWorldEvent> for GuardHandler {
         let after = interior::sync_player_now(&server, &event.player).map(|j| j.id());
         lore::request_refresh_many(&[before, after]);
         event
+    }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
     }
 }
 
@@ -236,7 +249,7 @@ fn apply_verdict(
 }
 
 /// `Job::GuardRedirect`: brings the player to the jar's real-world anchor (spec03 §A.13 7.3).
-pub fn run_redirect(server: &Server, pid: PlayerId, jar: JarId, yaw_bits: u32, pitch_bits: u32) {
+pub async fn run_redirect(server: &Server, pid: PlayerId, jar: JarId, yaw_bits: u32, pitch_bits: u32) {
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(pid)) else {
         return;
     };
@@ -248,7 +261,7 @@ pub fn run_redirect(server: &Server, pid: PlayerId, jar: JarId, yaw_bits: u32, p
     };
     match carrier::real_world_anchor(server, &rec) {
         Some(a) if a.world != world::world_name() => {
-            if policy::teleport(server, &player, &a.world, a.pos, yaw, pitch) {
+            if policy::teleport(server, &player, &a.world, a.pos, yaw, pitch).await {
                 text::send_player(&player, msg::TELEPORT_REDIRECTED);
             }
         }
@@ -258,7 +271,7 @@ pub fn run_redirect(server: &Server, pid: PlayerId, jar: JarId, yaw_bits: u32, p
 
 /// Corrective guard (plan 07 D1 fallback): a player arrived in a jar without a permitted
 /// teleport and without a session. Applies the "into a jar" rule after the fact.
-pub fn correct_foreign_arrival(server: &Server, pid: PlayerId, jar: JarId) {
+pub async fn correct_foreign_arrival(server: &Server, pid: PlayerId, jar: JarId) {
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(pid)) else {
         return;
     };
@@ -272,12 +285,12 @@ pub fn correct_foreign_arrival(server: &Server, pid: PlayerId, jar: JarId) {
     let anchor = rec.and_then(|r| carrier::real_world_anchor(server, &r));
     match anchor {
         Some(a) if a.world != world::world_name() => {
-            if policy::teleport(server, &player, &a.world, a.pos, yaw, pitch) {
+            if policy::teleport(server, &player, &a.world, a.pos, yaw, pitch).await {
                 text::send_player(&player, msg::TELEPORT_REDIRECTED);
             }
         }
         _ => {
-            send_to_default_spawn(server, &player);
+            send_to_default_spawn(server, &player).await;
             text::send_player(&player, msg::TELEPORT_INTO_JAR);
         }
     }
@@ -285,7 +298,7 @@ pub fn correct_foreign_arrival(server: &Server, pid: PlayerId, jar: JarId) {
 
 /// Corrective guard for "a player with a confirmed session was found outside the interior world
 /// without a permitted exit": brings them back where they were.
-pub fn correct_illegal_exit(server: &Server, pid: PlayerId, jar: JarId, pos: [f64; 3], yaw: f32, pitch: f32) {
+pub async fn correct_illegal_exit(server: &Server, pid: PlayerId, jar: JarId, pos: [f64; 3], yaw: f32, pitch: f32) {
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(pid)) else {
         return;
     };
@@ -303,24 +316,24 @@ pub fn correct_illegal_exit(server: &Server, pid: PlayerId, jar: JarId, pos: [f6
             },
         );
     });
-    if policy::teleport(server, &player, &world::world_name(), pos, yaw, pitch) {
+    if policy::teleport(server, &player, &world::world_name(), pos, yaw, pitch).await {
         text::send_player(&player, msg::TELEPORT_OUT_OF_JAR);
     }
 }
 
 /// Plan 07 E: moves a player found in the interior world outside every jar to the default
 /// world's spawn with [`msg::OUTSIDE_ANY_JAR`].
-pub fn return_stray(server: &Server, pid: PlayerId) {
+pub async fn return_stray(server: &Server, pid: PlayerId) {
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(pid)) else {
         return;
     };
-    send_to_default_spawn(server, &player);
+    send_to_default_spawn(server, &player).await;
     text::send_player(&player, msg::OUTSIDE_ANY_JAR);
 }
 
-fn send_to_default_spawn(server: &Server, player: &Player) -> bool {
+async fn send_to_default_spawn(server: &Server, player: &Player) -> bool {
     match service::default_world_spawn(server) {
-        Some((w, p, yaw, pitch)) => policy::teleport(server, player, &w, p, yaw, pitch),
+        Some((w, p, yaw, pitch)) => policy::teleport(server, player, &w, p, yaw, pitch).await,
         None => false,
     }
 }
@@ -355,7 +368,9 @@ fn respawn_target(jar: JarId, yaw: f32, pitch: f32) -> Option<([f64; 3], f32, f3
 struct RespawnHandler;
 
 impl EventHandler<PlayerSpawnLocationEvent> for RespawnHandler {
-    fn handle(&self, _server: Server, mut event: EventData<PlayerSpawnLocationEvent>) -> EventData<PlayerSpawnLocationEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerSpawnLocationEvent>) {
+        let Ok(mut event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerSpawnLocationEvent = async move {
         let pid = pid_of(&event.player);
         // §A.18 step 1: always consumed, even when the feature is disabled.
         let Some(jar) = state::with_isolation(|i| i.death_jars.remove(&pid)).flatten() else {
@@ -385,10 +400,15 @@ impl EventHandler<PlayerSpawnLocationEvent> for RespawnHandler {
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 impl EventHandler<PlayerRespawnEvent> for RespawnHandler {
-    fn handle(&self, _server: Server, event: EventData<PlayerRespawnEvent>) -> EventData<PlayerRespawnEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerRespawnEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerRespawnEvent = async move {
         let pid = pid_of(&event.player);
         hooks::preview::prepare_player_transition(pid);
         let marker = state::with_isolation(|i| i.respawning.get(&pid).copied()).flatten();
@@ -400,10 +420,13 @@ impl EventHandler<PlayerRespawnEvent> for RespawnHandler {
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 /// `Job::RespawnInsideJar`: verifies the respawn and corrects it (plan 07 D2).
-pub fn run_respawn_inside_jar(server: &Server, pid: PlayerId, jar: Option<JarId>) {
+pub async fn run_respawn_inside_jar(server: &Server, pid: PlayerId, jar: Option<JarId>) {
     state::with_isolation(|i| {
         i.respawning.remove(&pid);
     });
@@ -415,7 +438,7 @@ pub fn run_respawn_inside_jar(server: &Server, pid: PlayerId, jar: Option<JarId>
         // Respawns disabled (or the jar is gone): never keep a player in the shared void.
         if in_interior {
             interior::forget(&player);
-            send_to_default_spawn(server, &player);
+            send_to_default_spawn(server, &player).await;
         }
         return;
     };
@@ -424,7 +447,7 @@ pub fn run_respawn_inside_jar(server: &Server, pid: PlayerId, jar: Option<JarId>
     let Some((target, tyaw, tpitch)) = respawn_target(jar_id, yaw, pitch) else {
         if in_interior {
             interior::forget(&player);
-            send_to_default_spawn(server, &player);
+            send_to_default_spawn(server, &player).await;
         }
         return;
     };
@@ -448,7 +471,7 @@ pub fn run_respawn_inside_jar(server: &Server, pid: PlayerId, jar: Option<JarId>
     });
     if !near {
         debug!("respawn of {pid}: corrective teleport into jar {jar_id} -> {target:?}");
-        policy::teleport(server, &player, &world::world_name(), target, tyaw, tpitch);
+        policy::teleport(server, &player, &world::world_name(), target, tyaw, tpitch).await;
     }
     lore::request_refresh(jar_id);
 }
@@ -456,7 +479,9 @@ pub fn run_respawn_inside_jar(server: &Server, pid: PlayerId, jar: Option<JarId>
 struct DeathHandler;
 
 impl EventHandler<PlayerDeathEvent> for DeathHandler {
-    fn handle(&self, server: Server, event: EventData<PlayerDeathEvent>) -> EventData<PlayerDeathEvent> {
+    async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerDeathEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerDeathEvent = async move {
         let pid = pid_of(&event.player);
         // §A.17: the session id, else the jar containing the death position.
         let mut jar = interior::session_jar(pid);
@@ -472,8 +497,11 @@ impl EventHandler<PlayerDeathEvent> for DeathHandler {
         }
         carrier::on_death(&event.player);
         // Whatever the carrier carried is on the ground now: nobody follows a dead player.
-        crate::spectator::carrier_died(&server, pid);
+        crate::spectator::carrier_died(&server, pid).await;
         event
+    }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
     }
 }
 
@@ -484,23 +512,26 @@ impl EventHandler<PlayerDeathEvent> for DeathHandler {
 struct GamemodeHandler;
 
 impl EventHandler<PlayerGamemodeChangeEvent> for GamemodeHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        event: EventData<PlayerGamemodeChangeEvent>,
-    ) -> EventData<PlayerGamemodeChangeEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerGamemodeChangeEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerGamemodeChangeEvent = async move {
         // Spectators are hidden from the lore: recompute once the mode actually changed.
         if let Some(jar) = interior::session_jar(pid_of(&event.player)) {
             tick::run_later(1, Job::RefreshLore(jar));
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 struct TrackHandler;
 
 impl EventHandler<PlayerDropItemEvent> for TrackHandler {
-    fn handle(&self, server: Server, event: EventData<PlayerDropItemEvent>) -> EventData<PlayerDropItemEvent> {
+    async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerDropItemEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerDropItemEvent = async move {
         // The event fires **before** the item leaves the hand (`Player::drop_held_item`), so the
         // stack can still be read; it carries only the item name.
         let key = event.item_name.strip_prefix("minecraft:").unwrap_or(&event.item_name);
@@ -509,16 +540,21 @@ impl EventHandler<PlayerDropItemEvent> for TrackHandler {
             return event;
         }
         if let Some(stack) = event.player.get_item_in_hand(Hand::Right)
-            && let Some(id) = items::jar_id(&stack)
+            && let Some(id) = items::jar_id(&stack).await
         {
-            carrier::on_drop_by_player(&server, &event.player, id);
+            carrier::on_drop_by_player(&server, &event.player, id).await;
         }
         event
+    }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
     }
 }
 
 impl EventHandler<EntityPickupItemEvent> for TrackHandler {
-    fn handle(&self, _server: Server, event: EventData<EntityPickupItemEvent>) -> EventData<EntityPickupItemEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, EntityPickupItemEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: EntityPickupItemEvent = async move {
         // Only worth a scan while some jar lies on the ground; the picker is mapped from its
         // entity id without a host call. The item is already in the inventory at this point.
         if event.cancelled || !state::with_repo(|r| r.has_item_entity_sightings()).unwrap_or(false) {
@@ -529,12 +565,17 @@ impl EventHandler<EntityPickupItemEvent> for TrackHandler {
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 impl EventHandler<InventoryClickEvent> for TrackHandler {
-    fn handle(&self, server: Server, event: EventData<InventoryClickEvent>) -> EventData<InventoryClickEvent> {
-        let clicked = event.clicked_item.as_ref().and_then(items::jar_id);
-        let cursor = event.cursor.as_ref().and_then(items::jar_id);
+    async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, InventoryClickEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: InventoryClickEvent = async move {
+        let clicked = items::jar_id_opt(event.clicked_item.as_ref()).await;
+        let cursor = items::jar_id_opt(event.cursor.as_ref()).await;
         if clicked.is_none() && cursor.is_none() {
             return event;
         }
@@ -546,7 +587,7 @@ impl EventHandler<InventoryClickEvent> for TrackHandler {
             _ => None,
         };
         if let Some(jar) = dropped {
-            carrier::on_drop_by_player(&server, &event.player, jar);
+            carrier::on_drop_by_player(&server, &event.player, jar).await;
             return event;
         }
         let jars: Vec<JarId> = clicked.into_iter().chain(cursor).collect();
@@ -559,6 +600,9 @@ impl EventHandler<InventoryClickEvent> for TrackHandler {
         );
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -568,7 +612,9 @@ impl EventHandler<InventoryClickEvent> for TrackHandler {
 struct SessionHandler;
 
 impl EventHandler<PlayerJoinEvent> for SessionHandler {
-    fn handle(&self, _server: Server, event: EventData<PlayerJoinEvent>) -> EventData<PlayerJoinEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerJoinEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerJoinEvent = async move {
         // §A.9: the lore refresh and the session restore are done by `interior::service`; this
         // adds the entity-id map and a first location scan of the joining player.
         carrier::register_entity(&event.player);
@@ -579,10 +625,15 @@ impl EventHandler<PlayerJoinEvent> for SessionHandler {
         carrier::request_scan(pid, ScanHint::default());
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 impl EventHandler<PlayerLeaveEvent> for SessionHandler {
-    fn handle(&self, server: Server, event: EventData<PlayerLeaveEvent>) -> EventData<PlayerLeaveEvent> {
+    async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerLeaveEvent = async move {
         // §A.8 in order: deathJars.remove, previous = sessionId, spectators.onQuit,
         // interiors.forget (the session is kept for the rejoin restore, plan 03 C7),
         // previews.forget, itemLore.refresh(previous).
@@ -595,7 +646,7 @@ impl EventHandler<PlayerLeaveEvent> for SessionHandler {
             i.void_rescues.remove(&pid);
         });
         let previous = interior::session_jar(pid);
-        hooks::spectator::on_quit(&server, pid);
+        hooks::spectator::on_quit(&server, pid).await;
         hooks::preview::forget(pid);
         transfer::players::forget_player(pid);
         carrier::forget_player(pid);
@@ -603,6 +654,9 @@ impl EventHandler<PlayerLeaveEvent> for SessionHandler {
             lore::request_refresh(jar);
         }
         event
+    }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
     }
 }
 

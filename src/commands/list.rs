@@ -12,13 +12,13 @@ use crate::text::{self, msg};
 pub struct ListHandler;
 
 impl CommandHandler for ListHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
-        server: Server,
+        _server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::LIST) {
+        if !permissions::sender_has(&sender, perm::LIST).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }

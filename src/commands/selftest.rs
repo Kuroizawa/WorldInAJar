@@ -11,19 +11,19 @@ use crate::text::{self, msg};
 pub struct SelftestHandler;
 
 impl CommandHandler for SelftestHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
 
         text::send_sender(&sender, msg::SELFTEST_STARTED);
-        selftest::run(&server);
+        selftest::run(&server).await;
         Ok(1)
     }
 }
@@ -33,13 +33,13 @@ impl CommandHandler for SelftestHandler {
 pub struct PhasesHandler;
 
 impl CommandHandler for PhasesHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
-        server: Server,
+        _server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
@@ -52,17 +52,17 @@ impl CommandHandler for PhasesHandler {
 pub struct MirrorDemoHandler;
 
 impl CommandHandler for MirrorDemoHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
-        match crate::preview::mirrors::start_demo(&server) {
+        match crate::preview::mirrors::start_demo(&server).await {
             Ok(()) => tracing::info!("SELFTEST INFO mirror_demo: started"),
             Err(why) => tracing::error!("SELFTEST FAIL mirror_demo: {why}"),
         }
@@ -75,13 +75,13 @@ impl CommandHandler for MirrorDemoHandler {
 pub struct OutsideDropHandler;
 
 impl CommandHandler for OutsideDropHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
-        server: Server,
+        _server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
@@ -97,13 +97,13 @@ pub struct LiveCheckHandler {
 }
 
 impl CommandHandler for LiveCheckHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
@@ -124,13 +124,13 @@ impl CommandHandler for LiveCheckHandler {
 pub struct MarkerHandler;
 
 impl CommandHandler for MarkerHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
@@ -147,13 +147,13 @@ impl CommandHandler for MarkerHandler {
 pub struct LegacyHandler;
 
 impl CommandHandler for LegacyHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
-        server: Server,
+        _server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
@@ -169,13 +169,13 @@ impl CommandHandler for LegacyHandler {
 pub struct RestoreGiveUpHandler;
 
 impl CommandHandler for RestoreGiveUpHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
@@ -199,7 +199,7 @@ impl CommandHandler for RestoreGiveUpHandler {
             );
             s.set_fallback(id, wiaj_core::sessions::Fallback { world, pos: [x + 12.0, y, z] });
         });
-        crate::interior::service::give_up_restore(&server, &player, id);
+        crate::interior::service::give_up_restore(&server, &player, id).await;
         let left = crate::state::with_sessions(|s| s.get(id).is_some()).unwrap_or(true);
         if left {
             tracing::error!("SELFTEST FAIL restore_giveup: the session was not removed");
@@ -216,13 +216,13 @@ impl CommandHandler for RestoreGiveUpHandler {
 pub struct StyledItemHandler;
 
 impl CommandHandler for StyledItemHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
-        server: Server,
+        _server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
@@ -231,12 +231,12 @@ impl CommandHandler for StyledItemHandler {
             return Ok(1);
         };
         let stack = pumpkin_plugin_api::ItemStack::new("minecraft:stick", 1);
-        stack.set_custom_name(Some(text::legacy("§aStyled Name")));
-        stack.set_lore(vec![text::legacy("§cStyled Lore")]);
+        stack.set_custom_name(Some(text::legacy("§aStyled Name"))).await;
+        stack.set_lore(vec![text::legacy("§cStyled Lore")]).await;
         let mut placed = false;
         for slot in 0u8..36 {
             if player.get_inventory_item(slot).is_none() {
-                player.set_inventory_item(slot, Some(stack));
+                player.set_inventory_item(slot, Some(stack)).await;
                 placed = true;
                 break;
             }
@@ -250,17 +250,17 @@ impl CommandHandler for StyledItemHandler {
 pub struct VoiceHandler;
 
 impl CommandHandler for VoiceHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
-        crate::voice::report(&server);
+        crate::voice::report(&server).await;
         Ok(1)
     }
 }
@@ -269,17 +269,17 @@ impl CommandHandler for VoiceHandler {
 pub struct DhHandler;
 
 impl CommandHandler for DhHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
-        server: Server,
+        _server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::ADMIN) {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
-        crate::dh::report();
+        crate::dh::report().await;
         Ok(1)
     }
 }

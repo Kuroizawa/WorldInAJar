@@ -27,13 +27,13 @@ use crate::{drop, hooks, items, lore, state};
 
 /// `detachPart(player, oldJar, clicked)` (spec03 §A.32 steps 1-4) followed by
 /// `applyDetachment`.
-pub fn detach_part(server: &Server, player: Option<&Player>, jar: &JarRecord, pos: [i32; 3]) {
+pub async fn detach_part(server: &Server, player: Option<&Player>, jar: &JarRecord, pos: [i32; 3]) {
     let Some(world) = crate::worlds::by_key(server, jar.world()) else {
         return;
     };
-    let fail = |message: Option<&str>| {
+    let fail = async |message: Option<&str>| {
         // Put the vanilla-broken glass block back (Plan 06 B1).
-        restore_glass(&world, pos);
+        restore_glass(&world, pos).await;
         if let (Some(p), Some(m)) = (player, message) {
             text::send_player(p, m);
         }
@@ -48,7 +48,7 @@ pub fn detach_part(server: &Server, player: Option<&Player>, jar: &JarRecord, po
     ];
     // 2
     if !hooks::reserve(jar.id(), None) {
-        fail(Some(msg::JAR_ALREADY_BEING_CHANGED));
+        fail(Some(msg::JAR_ALREADY_BEING_CHANGED)).await;
         return;
     }
     // 3
@@ -65,12 +65,12 @@ pub fn detach_part(server: &Server, player: Option<&Player>, jar: &JarRecord, po
     let Some(plan) = plan.filter(|_| unchanged) else {
         debug!("detach of jar {} at {pos:?}: no plan or record changed", jar.id());
         hooks::release(jar.id(), None);
-        fail(None);
+        fail(None).await;
         return;
     };
     if state::with_repo(|r| r.is_poisoned()).unwrap_or(true) {
         hooks::release(jar.id(), None);
-        fail(Some(msg::STORAGE_UNAVAILABLE));
+        fail(Some(msg::STORAGE_UNAVAILABLE)).await;
         return;
     }
 
@@ -124,12 +124,12 @@ pub fn detach_part(server: &Server, player: Option<&Player>, jar: &JarRecord, po
         Some(Err(err)) => {
             warn!("Could not create the detached jar records: {err}");
             hooks::release(jar.id(), None);
-            fail(Some(msg::STORAGE_UNAVAILABLE));
+            fail(Some(msg::STORAGE_UNAVAILABLE)).await;
             return;
         }
         None => {
             hooks::release(jar.id(), None);
-            fail(None);
+            fail(None).await;
             return;
         }
     };
@@ -152,7 +152,7 @@ pub fn detach_part(server: &Server, player: Option<&Player>, jar: &JarRecord, po
     let remaining_geo = combine::geo_of(&remaining);
     let detached_geo = combine::geo_of(&detached);
 
-    let rollback = |reason: &str| {
+    let rollback = async |reason: &str| {
         warn!("jar detachment of {} rolled back: {reason}", jar.id());
         let _ = state::with_repo(|r| {
             r.remove(detached.id());
@@ -161,7 +161,7 @@ pub fn detach_part(server: &Server, player: Option<&Player>, jar: &JarRecord, po
         content::forget_cell(remaining.cell());
         content::forget_cell(detached.cell());
         hooks::release_all(&[jar.id(), detached.id()]);
-        fail(Some(msg::STORAGE_UNAVAILABLE));
+        fail(Some(msg::STORAGE_UNAVAILABLE)).await;
     };
 
     let Some(op_id) = combine::begin(PendingOp {
@@ -203,7 +203,7 @@ pub fn detach_part(server: &Server, player: Option<&Player>, jar: &JarRecord, po
             },
         }),
     }) else {
-        rollback("plugin state unavailable");
+        rollback("plugin state unavailable").await;
         return;
     };
 
@@ -223,7 +223,7 @@ pub fn detach_part(server: &Server, player: Option<&Player>, jar: &JarRecord, po
             Ok(token) => combine::register_token(op_id, token),
             Err(err) => {
                 let _ = combine::abort(op_id);
-                rollback(&format!("compose job failed: {err}"));
+                rollback(&format!("compose job failed: {err}")).await;
                 return;
             }
         }
@@ -240,7 +240,7 @@ pub fn detach_part(server: &Server, player: Option<&Player>, jar: &JarRecord, po
                 origin[2].wrapping_add(c.z),
             ]
         }),
-    );
+    ).await;
     // Step 5.
     hooks::preview::remove(jar.id());
 
@@ -254,9 +254,9 @@ pub fn detach_part(server: &Server, player: Option<&Player>, jar: &JarRecord, po
     let item_id = detached.id();
     let item_assembly = detached.assembly().clone();
     let item_scale = detached.scale();
-    drop::drop_or_fallback(server, player, jar.world(), drop_pos, true, move || {
-        items::make_jar(Some(item_id), &item_assembly, item_scale, &[], None)
-    });
+    drop::drop_or_fallback(server, player, jar.world(), drop_pos, true, async move || {
+        items::make_jar(Some(item_id), &item_assembly, item_scale, &[], None).await
+    }).await;
     lore::request_refresh(remaining.id());
     // Step 8.
     if let Some(p) = player {

@@ -127,7 +127,7 @@ fn record_check(ok: &mut u32, fail: &mut u32, name: &str, result: Result<(), Str
 
 /// Runs all synchronous Plan 02–04 selftest checks and schedules multi-tick steps via
 /// `Job::SelftestStep` and `Job::Compose`.
-pub fn run(server: &Server) {
+pub async fn run(server: &Server) {
     let mut ok: u32 = 0;
     let mut fail: u32 = 0;
 
@@ -144,13 +144,13 @@ pub fn run(server: &Server) {
         &mut ok,
         &mut fail,
         "item_jar_roundtrip",
-        check_item_jar_roundtrip(),
+        check_item_jar_roundtrip().await,
     );
     record_check(
         &mut ok,
         &mut fail,
         "item_portal_side",
-        check_item_portal_side(),
+        check_item_portal_side().await,
     );
     record_check(&mut ok, &mut fail, "legacy_text", check_legacy_text());
     record_check(
@@ -224,7 +224,7 @@ pub fn run(server: &Server) {
         &mut ok,
         &mut fail,
         "reload_applies_config",
-        crate::selftest_hardening::check_reload_applies_config(server),
+        crate::selftest_hardening::check_reload_applies_config(server).await,
     );
 
     // Cell materialization.
@@ -254,13 +254,13 @@ pub fn run(server: &Server) {
         &mut ok,
         &mut fail,
         "deferred_roundtrip",
-        check_deferred_roundtrip(),
+        check_deferred_roundtrip().await,
     );
     record_check(
         &mut ok,
         &mut fail,
         "deferred_idle_cost",
-        check_deferred_idle_cost(server),
+        check_deferred_idle_cost(server).await,
     );
     record_check(
         &mut ok,
@@ -279,16 +279,16 @@ pub fn run(server: &Server) {
         &mut ok,
         &mut fail,
         "integrity_sweep_idle",
-        check_integrity_sweep_idle(server),
+        check_integrity_sweep_idle(server).await,
     );
-    record_check(&mut ok, &mut fail, "lore_idle", check_lore_idle(server));
+    record_check(&mut ok, &mut fail, "lore_idle", check_lore_idle(server).await);
     record_check(
         &mut ok,
         &mut fail,
         "drop_stack_failure_defers",
-        check_drop_stack_failure_defers(server),
+        check_drop_stack_failure_defers(server).await,
     );
-    match check_drop_stack_creates_item(server) {
+    match check_drop_stack_creates_item(server).await {
         Ok(true) => record_check(&mut ok, &mut fail, "drop_stack_creates_item", Ok(())),
         Ok(false) => info!("SELFTEST SKIP drop_stack_creates_item (needs a loaded chunk)"),
         Err(reason) => record_check(&mut ok, &mut fail, "drop_stack_creates_item", Err(reason)),
@@ -365,38 +365,38 @@ pub fn run(server: &Server) {
         &mut ok,
         &mut fail,
         "walkthrough_idle",
-        selftest_transfer::check_walkthrough_idle(server),
+        selftest_transfer::check_walkthrough_idle(server).await,
     );
     record_check(
         &mut ok,
         &mut fail,
         "pending_op_discard",
-        selftest_transfer::check_pending_op_discard(server),
+        selftest_transfer::check_pending_op_discard(server).await,
     );
     // Plan 08 checks.
     record_check(
         &mut ok,
         &mut fail,
         "item_tracking_idle",
-        selftest_entities::check_item_tracking_idle(server),
+        selftest_entities::check_item_tracking_idle(server).await,
     );
     record_check(
         &mut ok,
         &mut fail,
         "mob_scan_idle",
-        selftest_entities::check_mob_scan_idle(server),
+        selftest_entities::check_mob_scan_idle(server).await,
     );
     record_check(
         &mut ok,
         &mut fail,
         "entity_blob_roundtrip",
-        selftest_entities::check_entity_blob_roundtrip(server),
+        selftest_entities::check_entity_blob_roundtrip(server).await,
     );
     record_check(
         &mut ok,
         &mut fail,
         "hopper_merge_plan",
-        selftest_entities::check_hopper_merge_plan(),
+        selftest_entities::check_hopper_merge_plan().await,
     );
     record_check(
         &mut ok,
@@ -404,19 +404,19 @@ pub fn run(server: &Server) {
         "slot_gesture_helpers",
         selftest_entities::check_slot_gesture_helpers(),
     );
-    match selftest_entities::check_drop_live(server) {
+    match selftest_entities::check_drop_live(server).await {
         Ok(true) => record_check(&mut ok, &mut fail, "drop_live", Ok(())),
         Ok(false) => info!("SELFTEST SKIP drop_live (needs a player inside the interior world)"),
         Err(reason) => record_check(&mut ok, &mut fail, "drop_live", Err(reason)),
     }
-    match selftest_entities::check_hopper_live(server) {
+    match selftest_entities::check_hopper_live(server).await {
         Ok(true) => record_check(&mut ok, &mut fail, "hopper_live", Ok(())),
         Ok(false) => info!("SELFTEST SKIP hopper_live (needs a player inside a jar with a hopper at its door wall)"),
         Err(reason) => record_check(&mut ok, &mut fail, "hopper_live", Err(reason)),
     }
     // Plan 09 checks.
     record_check(&mut ok, &mut fail, "preview_wire_golden", selftest_preview::check_wire_golden());
-    record_check(&mut ok, &mut fail, "preview_idle", selftest_preview::check_idle(server));
+    record_check(&mut ok, &mut fail, "preview_idle", selftest_preview::check_idle(server).await);
     record_check(&mut ok, &mut fail, "portal_state_resolved", selftest_preview::check_portal_state());
     record_check(&mut ok, &mut fail, "sample_job_budget", selftest_preview::check_sample_job_budget());
     record_check(&mut ok, &mut fail, "viewer_index", selftest_preview::check_viewer_index());
@@ -425,31 +425,31 @@ pub fn run(server: &Server) {
     record_check(&mut ok, &mut fail, "pane_states_resolved", selftest_mirrors::check_pane_states());
     record_check(&mut ok, &mut fail, "interior_idle", selftest_mirrors::check_interior_idle(server));
     record_check(&mut ok, &mut fail, "interior_incremental", selftest_mirrors::check_interior_incremental());
-    record_check(&mut ok, &mut fail, "mirrors_idle", selftest_mirrors::check_mirrors_idle(server));
+    record_check(&mut ok, &mut fail, "mirrors_idle", selftest_mirrors::check_mirrors_idle(server).await);
     record_check(&mut ok, &mut fail, "mirror_registry_roundtrip", selftest_mirrors::check_registry_roundtrip());
     record_check(&mut ok, &mut fail, "orphan_cleanup_flow", selftest_mirrors::check_orphan_cleanup());
     record_check(&mut ok, &mut fail, "mannequin_profile_golden", selftest_mirrors::check_mannequin_golden());
-    record_check(&mut ok, &mut fail, "mirror_cycle", selftest_mirrors::check_mirror_cycle(server));
-    record_check(&mut ok, &mut fail, "sleeper_flow", selftest_mirrors::check_sleeper_flow(server));
+    record_check(&mut ok, &mut fail, "mirror_cycle", selftest_mirrors::check_mirror_cycle(server).await);
+    record_check(&mut ok, &mut fail, "sleeper_flow", selftest_mirrors::check_sleeper_flow(server).await);
     record_check(&mut ok, &mut fail, "interior_scan_cost", selftest_mirrors::check_scan_cost(server));
     // Outside cache checks.
     record_check(&mut ok, &mut fail, "outside_cache_roundtrip", selftest_outside::check_roundtrip());
     record_check(&mut ok, &mut fail, "outside_cache_idle", selftest_outside::check_idle(server));
     // Plan 11 checks.
     record_check(&mut ok, &mut fail, "spectators_roundtrip", selftest_spectator::check_roundtrip());
-    record_check(&mut ok, &mut fail, "spectator_hooks", selftest_spectator::check_hooks(server));
-    record_check(&mut ok, &mut fail, "spectator_idle", selftest_spectator::check_idle(server));
+    record_check(&mut ok, &mut fail, "spectator_hooks", selftest_spectator::check_hooks(server).await);
+    record_check(&mut ok, &mut fail, "spectator_idle", selftest_spectator::check_idle(server).await);
 
     // Plan 12 checks.
     record_check(&mut ok, &mut fail, "holder_tracker_idle", selftest_back::check_holder_tracker_idle());
-    record_check(&mut ok, &mut fail, "epoch_classify", selftest_back::check_epoch_classify());
+    record_check(&mut ok, &mut fail, "epoch_classify", selftest_back::check_epoch_classify().await);
     record_check(&mut ok, &mut fail, "back_menu_layout", selftest_back::check_back_menu_layout());
-    match selftest_back::check_recall_container_strip(server) {
+    match selftest_back::check_recall_container_strip(server).await {
         Ok(true) => record_check(&mut ok, &mut fail, "recall_container_strip", Ok(())),
         Ok(false) => info!("SELFTEST SKIP recall_container_strip (needs a player in a loaded chunk)"),
         Err(reason) => record_check(&mut ok, &mut fail, "recall_container_strip", Err(reason)),
     }
-    let (recovery_op, recovery_done) = match selftest_transfer::start_pending_op_recovery(server) {
+    let (recovery_op, recovery_done) = match selftest_transfer::start_pending_op_recovery(server).await {
         Ok(op_id) => (Some(op_id), false),
         Err(reason) => {
             selftest_transfer::cleanup_recovery();
@@ -855,7 +855,7 @@ fn check_repo_roundtrip() -> Result<(), String> {
     Ok(())
 }
 
-fn check_item_jar_roundtrip() -> Result<(), String> {
+async fn check_item_jar_roundtrip() -> Result<(), String> {
     let jar_id = state::random_jar_id();
     let assembly = JarAssembly::new(vec![
         JarPart::new(0, 0, 0, 2, 1, 1).map_err(|e| e.to_string())?,
@@ -864,37 +864,36 @@ fn check_item_jar_roundtrip() -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let scale = 48;
     let occupants = vec!["Alex".to_owned()];
-    let stack = items::make_jar(Some(jar_id), &assembly, scale, &occupants, Some("Test Jar"));
+    let stack = items::make_jar(Some(jar_id), &assembly, scale, &occupants, Some("Test Jar")).await;
 
-    if !items::is_jar(&stack) {
+    if !items::is_jar(&stack).await {
         return Err("is_jar returned false".to_owned());
     }
-    if items::is_portal_side(&stack) {
+    if items::is_portal_side(&stack).await {
         return Err("is_portal_side returned true on jar".to_owned());
     }
-    if items::jar_id(&stack) != Some(jar_id) {
-        return Err(format!(
-            "jar_id mismatch: expected {jar_id}, got {:?}",
-            items::jar_id(&stack)
-        ));
+    let got_id = items::jar_id(&stack).await;
+    if got_id != Some(jar_id) {
+        return Err(format!("jar_id mismatch: expected {jar_id}, got {got_id:?}"));
     }
-    if items::jar_scale(&stack) != scale {
+    if items::jar_scale(&stack).await != scale {
         return Err(format!(
             "jar_scale mismatch: expected {scale}, got {}",
-            items::jar_scale(&stack)
+            items::jar_scale(&stack).await
         ));
     }
     let decoded = items::jar_assembly(&stack)
-        .ok_or_else(|| "jar_assembly returned None".to_owned())?;
+        .await.ok_or_else(|| "jar_assembly returned None".to_owned())?;
     if decoded != assembly {
         return Err(format!("jar_assembly mismatch: {decoded:?} != {assembly:?}"));
     }
-    let name = items::custom_name_plain(&stack);
+    let name = items::custom_name_plain(&stack).await;
     if name.as_deref() != Some("Test Jar") {
         return Err(format!("custom_name_plain mismatch: got {name:?}"));
     }
     let has_max_stack = stack
         .get_components()
+        .await
         .iter()
         .any(|c| c.component == DataComponent::MaxStackSize);
     if !has_max_stack {
@@ -903,22 +902,22 @@ fn check_item_jar_roundtrip() -> Result<(), String> {
     Ok(())
 }
 
-fn check_item_portal_side() -> Result<(), String> {
-    let stack = items::make_portal_side();
-    if !items::is_portal_side(&stack) {
+async fn check_item_portal_side() -> Result<(), String> {
+    let stack = items::make_portal_side().await;
+    if !items::is_portal_side(&stack).await {
         return Err("is_portal_side returned false".to_owned());
     }
-    if items::is_jar(&stack) {
+    if items::is_jar(&stack).await {
         return Err("is_jar returned true on portal side".to_owned());
     }
-    let name = items::custom_name_plain(&stack);
+    let name = items::custom_name_plain(&stack).await;
     if name.as_deref() != Some(item_codec::PORTAL_SIDE_NAME) {
         return Err(format!(
             "portal side name mismatch: expected {:?}, got {name:?}",
             item_codec::PORTAL_SIDE_NAME
         ));
     }
-    let lore = stack.get_lore();
+    let lore = stack.get_lore().await;
     if lore.len() != 1 {
         return Err(format!("expected 1 lore line, got {}", lore.len()));
     }
@@ -2130,7 +2129,7 @@ fn cleanup_combo_cells() {
     }
 }
 
-fn check_deferred_roundtrip() -> Result<(), String> {
+async fn check_deferred_roundtrip() -> Result<(), String> {
     let world_name = interior::world_name();
     let far_x = 1_000_000_i32;
     let far_y = 64_i32;
@@ -2184,7 +2183,7 @@ fn check_deferred_roundtrip() -> Result<(), String> {
 
     storage::force_save_deferred();
 
-    let result = (|| -> Result<(), String> {
+    let result: Result<(), String> = async {
         let raw = storage::read_text(storage::DEFERRED_FILE)
             .map_err(|e| format!("failed reading {}: {e}", storage::DEFERRED_FILE))?
             .ok_or_else(|| format!("{} missing after force_save_deferred", storage::DEFERRED_FILE))?;
@@ -2208,7 +2207,8 @@ fn check_deferred_roundtrip() -> Result<(), String> {
             }
         }
         Ok(())
-    })();
+    }
+    .await;
 
     for id in pushed_ids {
         let _ = deferred::remove_by_id(id);
@@ -2218,7 +2218,7 @@ fn check_deferred_roundtrip() -> Result<(), String> {
     result
 }
 
-fn check_deferred_idle_cost(server: &Server) -> Result<(), String> {
+async fn check_deferred_idle_cost(server: &Server) -> Result<(), String> {
     if deferred::len() > 0 {
         info!(
             "SELFTEST INFO deferred_idle_cost: queue has {} real pending actions, skipping empty-queue assertion",
@@ -2227,7 +2227,7 @@ fn check_deferred_idle_cost(server: &Server) -> Result<(), String> {
         return Ok(());
     }
     let mut budget = Budget::new(Instant::now() + Duration::from_millis(5), u32::MAX);
-    let probes = deferred::probe_now(server, &mut budget);
+    let probes = deferred::probe_now(server, &mut budget).await;
     if probes != 0 {
         return Err(format!(
             "expected 0 probes on empty deferred queue, got {probes}"
@@ -2412,7 +2412,7 @@ fn check_interact_dedupe() -> Result<(), String> {
     Ok(())
 }
 
-fn check_integrity_sweep_idle(server: &Server) -> Result<(), String> {
+async fn check_integrity_sweep_idle(server: &Server) -> Result<(), String> {
     if state::with_repo(|r| r.has_placed_jars()).unwrap_or(false) {
         info!("SELFTEST INFO integrity_sweep_idle: placed jars exist, idle assertion skipped");
         return Ok(());
@@ -2421,7 +2421,7 @@ fn check_integrity_sweep_idle(server: &Server) -> Result<(), String> {
     let mut budget = Budget::new(Instant::now() + Duration::from_millis(5), u32::MAX);
     let start = Instant::now();
     for _ in 0..1000 {
-        crate::listener::protect::tick_integrity_sweep(server, &mut budget);
+        crate::listener::protect::tick_integrity_sweep(server, &mut budget).await;
     }
     let per_call_ns = start.elapsed().as_nanos() / 1000;
     let after = state::with_listener(|l| (l.integrity_cursor, l.sweep_ids.len()));
@@ -2436,7 +2436,7 @@ fn check_integrity_sweep_idle(server: &Server) -> Result<(), String> {
     Ok(())
 }
 
-fn check_lore_idle(server: &Server) -> Result<(), String> {
+async fn check_lore_idle(server: &Server) -> Result<(), String> {
     let pending = state::with_lore(|l| l.pending.len() + usize::from(l.active_batch.is_some()))
         .unwrap_or(0);
     if pending != 0 {
@@ -2446,7 +2446,7 @@ fn check_lore_idle(server: &Server) -> Result<(), String> {
     let mut budget = Budget::new(Instant::now() + Duration::from_millis(5), u32::MAX);
     let start = Instant::now();
     for _ in 0..1000 {
-        crate::lore::tick_lore(server, &mut budget);
+        crate::lore::tick_lore(server, &mut budget).await;
     }
     let per_call_ns = start.elapsed().as_nanos() / 1000;
     if per_call_ns > 20_000 {
@@ -2469,7 +2469,7 @@ fn check_lore_idle(server: &Server) -> Result<(), String> {
 
 /// Failed → fallback path of `drop::drop_stack`: an unloaded chunk must yield `Failed` (stack not
 /// consumed, no barrel placed) and the fallback must persist a deferred `DropItem` (never lost).
-fn check_drop_stack_failure_defers(server: &Server) -> Result<(), String> {
+async fn check_drop_stack_failure_defers(server: &Server) -> Result<(), String> {
     let world = server
         .get_all_worlds()
         .into_iter()
@@ -2484,10 +2484,10 @@ fn check_drop_stack_failure_defers(server: &Server) -> Result<(), String> {
     }
 
     let mut made = false;
-    let result = crate::drop::drop_stack(server, &name, pos, || {
+    let result = crate::drop::drop_stack(server, &name, pos, async || {
         made = true;
-        items::make_blank_jar()
-    }, true);
+        items::make_blank_jar().await
+    }, true).await;
     if !matches!(result, crate::drop::DropResult::Failed(_)) {
         return Err(format!("drop into an unloaded chunk returned {result:?}"));
     }
@@ -2500,6 +2500,7 @@ fn check_drop_stack_failure_defers(server: &Server) -> Result<(), String> {
 
     let before = deferred::len();
     let id = crate::drop::give_or_defer(None, &name, pos, items::make_blank_jar)
+        .await
         .ok_or("fallback did not queue a deferred drop")?;
     let queued = deferred::len().saturating_sub(before);
     let pending = deferred::has_pending(&name, cx, cz);
@@ -2514,7 +2515,7 @@ fn check_drop_stack_failure_defers(server: &Server) -> Result<(), String> {
 
 /// Native container-scatter drop. Needs a loaded chunk (an online player); returns `Ok(false)`
 /// (skipped) when none is available, e.g. in the headless smoke run.
-fn check_drop_stack_creates_item(server: &Server) -> Result<bool, String> {
+async fn check_drop_stack_creates_item(server: &Server) -> Result<bool, String> {
     use pumpkin_plugin_api::EntityType;
 
     let Some(player) = server.get_all_players().into_iter().next() else {
@@ -2543,7 +2544,7 @@ fn check_drop_stack_creates_item(server: &Server) -> Result<bool, String> {
     let original = world.get_block_state_id(bp);
 
     let start = Instant::now();
-    let result = crate::drop::drop_stack(server, &name, base, items::make_blank_jar, true);
+    let result = crate::drop::drop_stack(server, &name, base, items::make_blank_jar, true).await;
     info!("SELFTEST INFO drop_stack_creates_item: drop_stack took {:?} -> {result:?}", start.elapsed());
     if let crate::drop::DropResult::Failed(reason) = result {
         return Err(format!("drop_stack failed: {reason}"));

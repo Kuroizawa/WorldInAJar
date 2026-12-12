@@ -44,7 +44,7 @@ pub fn generator_id() -> Option<u32> {
 ///
 /// If world creation or verification fails during `on_load`, `ready()` stays `false` and
 /// [`tick_ensure_world`] retries every 20 ticks.
-pub fn init(server: &Server) {
+pub async fn init(server: &Server) {
     let cfg = state::config();
     let configured_name = cfg.interior.world.clone();
     state::with_interior(|i| {
@@ -52,11 +52,11 @@ pub fn init(server: &Server) {
     });
     generator::set_mob_spawning(cfg.interior.mob_spawning);
     log_mob_spawning_notice(cfg.interior.mob_spawning);
-    let _ = ensure_world(server, true);
+    let _ = ensure_world(server, true).await;
 }
 
 /// Tick phase: retries interior world creation every 20 ticks until [`ready`] becomes `true`.
-pub fn tick_ensure_world(server: &Server, _budget: &mut Budget) {
+pub async fn tick_ensure_world(server: &Server, _budget: &mut Budget) {
     if ready() {
         return;
     }
@@ -75,13 +75,13 @@ pub fn tick_ensure_world(server: &Server, _budget: &mut Budget) {
     .unwrap_or(false);
 
     if should_try {
-        let _ = ensure_world(server, false);
+        let _ = ensure_world(server, false).await;
     }
 }
 
 /// Re-applies live-safe `interior.*` settings on `/jar reload` and guards immutable layout keys
 /// (Plan 03 D3).
-pub fn apply_reload(server: &Server) {
+pub async fn apply_reload(server: &Server) {
     let cfg = state::config();
     let requested_layout = LayoutConfig::from_config(&cfg);
     let (started_name, started_layout) = state::with_interior(|i| (i.world_name.clone(), i.layout))
@@ -102,12 +102,12 @@ pub fn apply_reload(server: &Server) {
     log_mob_spawning_notice(cfg.interior.mob_spawning);
 
     if let Some(world) = crate::worlds::by_key(server, &started_name) {
-        apply_world_settings(&world);
+        apply_world_settings(&world).await;
     }
 }
 
 // UPSTREAM W1: custom worlds are not reloaded and the generator is not remembered (missing)
-fn ensure_world(server: &Server, from_on_load: bool) -> bool {
+async fn ensure_world(server: &Server, from_on_load: bool) -> bool {
     let name = world_name();
 
     // 1. Resolve and cache minecraft:barrier state id (empty property list).
@@ -126,13 +126,14 @@ fn ensure_world(server: &Server, from_on_load: bool) -> bool {
     };
 
     // 3. Reuse if already loaded, otherwise create the shared Overworld-dimension void world.
-    let world = server
-        .get_world_by_name(&name)
-        .unwrap_or_else(|| server.create_world(&name, Dimension::Overworld));
+    let world = match server.get_world_by_name(&name) {
+        Some(w) => w,
+        None => server.create_world(name.clone(), Dimension::Overworld).await,
+    };
 
     // Attach our chunk generator immediately so all newly generated chunks go through it.
     world.set_chunk_generator(gen_id);
-    apply_world_settings(&world);
+    apply_world_settings(&world).await;
 
     // Verify the world is fetchable by name (plan B1).
     let Some(verified) = crate::worlds::by_key(server, &name) else {
@@ -160,10 +161,10 @@ fn ensure_world(server: &Server, from_on_load: bool) -> bool {
     true
 }
 
-fn apply_world_settings(world: &pumpkin_plugin_api::World) {
+async fn apply_world_settings(world: &pumpkin_plugin_api::World) {
     // Spec02 §3.3 + PARITY D9: clear weather only; do NOT mutate global game rules.
-    world.set_raining(false);
-    world.set_thundering(false);
+    world.set_raining(false).await;
+    world.set_thundering(false).await;
 }
 
 fn log_mob_spawning_notice(mob_spawning: bool) {

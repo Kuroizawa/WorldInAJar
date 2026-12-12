@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use pumpkin_plugin_api::events::{
-    BlockBreakEvent, BlockPlaceEvent, EventData, EventHandler, EventPriority,
+    BlockBreakEvent, BlockPlaceEvent, EventHandler, EventPriority,
 };
 use pumpkin_plugin_api::world::BlockPos;
 use pumpkin_plugin_api::{Context, Server, World};
@@ -124,22 +124,22 @@ pub fn register_events(context: &Context) -> Result<(), String> {
             InteriorBlockPlaceHandler,
             EventPriority::Normal,
             false,
-        )
-        .map_err(|err| format!("Failed to register BlockPlaceEvent handler: {err}"))?;
+        );
     context
         .register_event_handler::<BlockBreakEvent, _>(
             InteriorBlockBreakHandler,
             EventPriority::Normal,
             false,
-        )
-        .map_err(|err| format!("Failed to register BlockBreakEvent handler: {err}"))?;
+        );
     Ok(())
 }
 
 struct InteriorBlockPlaceHandler;
 
 impl EventHandler<BlockPlaceEvent> for InteriorBlockPlaceHandler {
-    fn handle(&self, _server: Server, event: EventData<BlockPlaceEvent>) -> EventData<BlockPlaceEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, BlockPlaceEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: BlockPlaceEvent = async move {
         if !event.cancelled {
             let world_name = crate::worlds::key_of(&event.player.get_world());
             if world_name == world::world_name() {
@@ -148,12 +148,17 @@ impl EventHandler<BlockPlaceEvent> for InteriorBlockPlaceHandler {
         }
         event
     }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
+    }
 }
 
 struct InteriorBlockBreakHandler;
 
 impl EventHandler<BlockBreakEvent> for InteriorBlockBreakHandler {
-    fn handle(&self, _server: Server, event: EventData<BlockBreakEvent>) -> EventData<BlockBreakEvent> {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, BlockBreakEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: BlockBreakEvent = async move {
         if !event.cancelled
             && let Some(ref player) = event.player
             && crate::worlds::key_of(&player.get_world()) == world::world_name()
@@ -161,6 +166,9 @@ impl EventHandler<BlockBreakEvent> for InteriorBlockBreakHandler {
             mark_block_hot(event.block_pos);
         }
         event
+    }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
     }
 }
 

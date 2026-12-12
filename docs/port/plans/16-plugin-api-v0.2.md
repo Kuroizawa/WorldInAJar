@@ -108,13 +108,24 @@ Commit.
 
 Commit.
 
-## Phase 4: workarounds that v0.2 makes unnecessary
+## Phase 4: replace every workaround v0.2 can do natively
 
-From the phase 0 list. For each candidate write the edge-case matrix first, then replace the
-workaround only when the native route is verified in the source and by a scenario; otherwise leave
-the workaround and record why. Expected candidates (verify): the knowledge-book stand-in for the
-crafting result, position polling instead of move events, window handling, anything that used
-`execute_command`. Each replacement is its own commit, so one can be reverted alone.
+Not optional polish (owner decision, 2026-12-12). Wherever v0.2 offers the native way to do what the
+plugin does through a workaround, the workaround is replaced.
+
+- The phase 0 list is made complete first: `UPSTREAM` markers and other code comments,
+  `docs/port/PARITY.md`, the earlier plans, every `execute_command` use, polling in place of events,
+  stand-in items, and packet tricks in place of host calls.
+- A workaround stays only when the new source (file and line) shows v0.2 still cannot do it, or
+  when the native route fails a scenario that was run. "It works as it is" is not a reason to keep
+  one.
+- Every replacement gets its edge-case matrix (written before the code), its scenario, and its own
+  commit, so one can be reverted alone.
+- No feature dropped, no behaviour or data lost. A replacement that cannot be proven with the bot is
+  reported as "needs a real client" instead of being shipped blind.
+- Expected candidates (verify): the knowledge-book stand-in for the crafting result, position
+  polling instead of move events, window handling, the barrel-scatter item drop, the deferred queue
+  in place of chunk loading, anything that used `execute_command`.
 
 ## Phase 5: docs and version
 
@@ -147,3 +158,6 @@ Commit.
 What was verified by running (with the numbers), what only by reading source, every deviation
 from 1.2.0 behaviour, the workarounds replaced and kept, the scenarios skipped and why, the commit
 list, and what a real client still has to confirm.
+
+The report has a workaround table with one row per workaround of the phase 0 list:
+workaround | native route found (source reference) | replaced / kept with proof / needs a real client.

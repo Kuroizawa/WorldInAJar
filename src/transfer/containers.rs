@@ -44,8 +44,8 @@ fn max_stack_component(components: &[DataComponentValue]) -> Option<u8> {
 /// The stack size limit that applies to `stack` (honours the `max_stack_size` component, which
 /// the host's `get_max_count` ignores).
 #[must_use]
-pub fn stack_limit(stack: &ItemStack, components: &[DataComponentValue]) -> u8 {
-    effective_max(stack.get_max_count(), max_stack_component(components))
+pub async fn stack_limit(stack: &ItemStack, components: &[DataComponentValue]) -> u8 {
+    effective_max(stack.get_max_count().await, max_stack_component(components))
 }
 
 fn components_equal(a: &[DataComponentValue], b: &[DataComponentValue]) -> bool {
@@ -54,41 +54,82 @@ fn components_equal(a: &[DataComponentValue], b: &[DataComponentValue]) -> bool 
             .all(|av| b.iter().any(|bv| bv.component == av.component && bv.value == av.value))
 }
 
-/// Inserts `stack` into a container of `size` slots addressed through `get` / `set`.
+/// A slot-addressed container for [`insert_stack`]: reads are copies (sync host reads), writes
+/// are async host calls in API v0.2 (v0.1 took a pair of closures).
+#[allow(async_fn_in_trait, reason = "used generically, never as a trait object")]
+pub trait SlotStore {
+    /// A copy of the stack in `slot`.
+    fn get(&self, slot: u32) -> Option<ItemStack>;
+    /// Writes `stack` into `slot`.
+    async fn set(&self, slot: u32, stack: Option<ItemStack>);
+}
+
+impl SlotStore for pumpkin_plugin_api::block_entity::ContainerBlockEntity {
+    fn get(&self, slot: u32) -> Option<ItemStack> {
+        self.get_stack(slot)
+    }
+    async fn set(&self, slot: u32, stack: Option<ItemStack>) {
+        self.set_stack(slot, stack).await;
+    }
+}
+
+impl SlotStore for pumpkin_plugin_api::inventory_wit::Inventory {
+    fn get(&self, slot: u32) -> Option<ItemStack> {
+        self.get_item(slot)
+    }
+    async fn set(&self, slot: u32, stack: Option<ItemStack>) {
+        self.set_item(slot, stack).await;
+    }
+}
+
+/// The storage slots `0..36` of a player's own inventory.
+pub struct PlayerSlots<'a>(pub &'a pumpkin_plugin_api::Player);
+
+impl SlotStore for PlayerSlots<'_> {
+    fn get(&self, slot: u32) -> Option<ItemStack> {
+        u8::try_from(slot).ok().and_then(|s| self.0.get_inventory_item(s))
+    }
+    async fn set(&self, slot: u32, stack: Option<ItemStack>) {
+        if let Ok(s) = u8::try_from(slot) {
+            self.0.set_inventory_item(s, stack).await;
+        }
+    }
+}
+
+/// Inserts `stack` into a container of `size` slots addressed through `store`.
 ///
 /// Equal stacks are topped up first (respecting the stack size limit), then empty slots are
 /// filled. Returns the remainder (`None` = everything was accepted). The `set` closure receives
 /// slot writes; `get` must return copies (as every container read does).
-pub fn insert_stack(
+pub async fn insert_stack(
     size: u32,
-    get: impl Fn(u32) -> Option<ItemStack>,
-    set: impl Fn(u32, Option<ItemStack>),
+    store: &impl SlotStore,
     stack: ItemStack,
 ) -> Option<ItemStack> {
-    let count = stack.get_count();
+    let count = stack.get_count().await;
     if count == 0 || size == 0 {
         return Some(stack);
     }
-    let key = stack.get_registry_key();
-    let components = stack.get_components();
-    let max = stack_limit(&stack, &components);
+    let key = stack.get_registry_key().await;
+    let components = stack.get_components().await;
+    let max = stack_limit(&stack, &components).await;
 
     let mut held: Vec<Option<ItemStack>> = Vec::new();
     let mut views: Vec<SlotView> = Vec::new();
     for slot in 0..size {
-        let current = get(slot);
+        let current = store.get(slot);
         let view = match &current {
             None => SlotView::empty(),
-            Some(s) if items::is_empty_stack(Some(s)) => SlotView::empty(),
+            Some(s) if items::is_empty_stack(Some(s)).await => SlotView::empty(),
             Some(s) => {
                 // Equality is only needed when stacks can merge at all.
                 let matches = max > 1
-                    && s.get_registry_key() == key
-                    && components_equal(&s.get_components(), &components);
+                    && s.get_registry_key().await == key
+                    && components_equal(&s.get_components().await, &components);
                 SlotView {
                     empty: false,
                     matches,
-                    count: u32::from(s.get_count()),
+                    count: u32::from(s.get_count().await),
                 }
             }
         };
@@ -109,9 +150,9 @@ pub fn insert_stack(
                 let Ok(new_u8) = u8::try_from(new_count) else {
                     continue;
                 };
-                let added = u32::from(new_u8).saturating_sub(u32::from(existing.get_count()));
-                existing.set_count(new_u8);
-                set(slot, Some(existing));
+                let added = u32::from(new_u8).saturating_sub(u32::from(existing.get_count().await));
+                existing.set_count(new_u8).await;
+                store.set(slot, Some(existing)).await;
                 remaining = remaining.saturating_sub(added);
             }
             SlotOp::Place { slot, count: put } => {
@@ -126,15 +167,15 @@ pub fn insert_stack(
     if let Some((slot, put)) = place
         && let Ok(put_u8) = u8::try_from(put)
     {
-        stack.set_count(put_u8);
-        set(slot, Some(stack));
+        stack.set_count(put_u8).await;
+        store.set(slot, Some(stack)).await;
         return None;
     }
     if remaining == 0 {
         return None;
     }
     // `remaining <= count <= u8::MAX` by construction.
-    stack.set_count(u8::try_from(remaining).unwrap_or(count));
+    stack.set_count(u8::try_from(remaining).unwrap_or(count)).await;
     Some(stack)
 }
 
@@ -150,7 +191,7 @@ fn is_hopper_state(id: u16) -> bool {
 ///
 /// Positions in unloaded chunks are skipped (R3); with the interior unloaded the whole stack is
 /// the remainder.
-pub fn insert_into_attached_hoppers(
+pub async fn insert_into_attached_hoppers(
     server: &Server,
     rec: &JarRecord,
     stack: ItemStack,
@@ -209,9 +250,12 @@ pub fn insert_into_attached_hoppers(
         let Some(incoming) = remainder.take() else {
             break;
         };
-        let before = incoming.get_count();
-        remainder = insert_stack(size, |s| container.get_stack(s), |s, v| container.set_stack(s, v), incoming);
-        let after = remainder.as_ref().map_or(0, ItemStack::get_count);
+        let before = incoming.get_count().await;
+        remainder = insert_stack(size, &container, incoming).await;
+        let after = match remainder.as_ref() {
+            Some(s) => s.get_count().await,
+            None => 0,
+        };
         if after < before {
             used = Some([p.x, p.y, p.z]);
         }

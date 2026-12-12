@@ -8,7 +8,7 @@ use pumpkin_plugin_api::permission::{
     Permission, PermissionChild, PermissionDefault, PermissionLevel,
 };
 use pumpkin_plugin_api::player::Player;
-use pumpkin_plugin_api::{Context, Server};
+use pumpkin_plugin_api::Context;
 
 /// All WorldInAJar permission node names (`"WorldInAJar:<name>"`).
 pub mod perm {
@@ -140,12 +140,12 @@ fn implied_by_admin(node: &str) -> bool {
 
 /// Checks whether a [`Player`] has `node` (explicitly honoring `admin` -> `give`/`list`/`reload`).
 #[must_use]
-pub fn has(player: &Player, node: &str) -> bool {
-    if player.has_permission(node) {
+pub async fn has(player: &Player, node: &str) -> bool {
+    if player.has_permission(node.to_owned()).await {
         return true;
     }
     if implied_by_admin(node) {
-        return player.has_permission(perm::ADMIN);
+        return player.has_permission(perm::ADMIN.to_owned()).await;
     }
     false
 }
@@ -154,18 +154,18 @@ pub fn has(player: &Player, node: &str) -> bool {
 ///
 /// Console and RCON always return `true`; `admin` explicitly implies `give`, `list`, and `reload`.
 #[must_use]
-pub fn sender_has(sender: &CommandSender, server: &Server, node: &str) -> bool {
+pub async fn sender_has(sender: &CommandSender, node: &str) -> bool {
     if matches!(
         sender.get_command_sender_type(),
         CommandSenderType::Console | CommandSenderType::Rcon
     ) {
         return true;
     }
-    if sender.has_permission(server, node) {
+    if sender.has_permission(node.to_owned()).await {
         return true;
     }
     if implied_by_admin(node) {
-        return sender.has_permission(server, perm::ADMIN);
+        return sender.has_permission(perm::ADMIN.to_owned()).await;
     }
     false
 }

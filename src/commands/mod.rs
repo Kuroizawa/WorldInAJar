@@ -21,7 +21,7 @@ use crate::text::{self, msg};
 struct UsageHandler;
 
 impl CommandHandler for UsageHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: Server,
@@ -36,7 +36,7 @@ impl CommandHandler for UsageHandler {
 /// Registers `/jar` (aliases `worldinajar`, `wiaj`) and its full subcommand tree.
 ///
 /// Permissions are checked inside every handler (not via `CommandNode::require*`, which traps).
-pub fn register_all(context: &Context) -> Result<(), String> {
+pub async fn register_all(context: &Context) -> Result<(), String> {
     let root = Command::new(
         &[
             "jar".to_owned(),
@@ -110,6 +110,6 @@ pub fn register_all(context: &Context) -> Result<(), String> {
             .execute(UsageHandler),
     );
 
-    context.register_command(root, perm::COMMAND);
+    context.register_command(root, perm::COMMAND.to_owned()).await;
     Ok(())
 }

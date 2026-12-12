@@ -12,7 +12,7 @@ use crate::{spectator, state};
 pub struct ExitHandler;
 
 impl CommandHandler for ExitHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
@@ -22,7 +22,7 @@ impl CommandHandler for ExitHandler {
             text::send_sender(&sender, msg::PLAYERS_ONLY);
             return Ok(1);
         };
-        if !permissions::has(&player, perm::EXIT) {
+        if !permissions::has(&player, perm::EXIT).await {
             text::send_player(&player, msg::NO_PERMISSION);
             return Ok(1);
         }
@@ -31,7 +31,7 @@ impl CommandHandler for ExitHandler {
         // result is not reported (Java returns `true` either way).
         let pid = state::player_id_from_uuid(player.get_id());
         if spectator::has_recovery(pid) {
-            spectator::restore_player(&server, pid);
+            spectator::restore_player(&server, pid).await;
             return Ok(1);
         }
         // A carried jar has no door to leave through: an exit attempt watches the outside through
@@ -42,7 +42,7 @@ impl CommandHandler for ExitHandler {
         if let Some(inside) = interior::sync_player_now(&server, &player)
             && !inside.placed()
         {
-            match crate::hooks::spectator::try_start(&server, &player, &inside) {
+            match crate::hooks::spectator::try_start(&server, &player, &inside).await {
                 spectator::SpectatorStart::Started => return Ok(1),
                 spectator::SpectatorStart::Unavailable => {
                     text::send_player(&player, msg::SPECTATOR_NOT_AVAILABLE);
@@ -51,7 +51,7 @@ impl CommandHandler for ExitHandler {
                 spectator::SpectatorStart::NoCarrier => {}
             }
         }
-        match interior::exit(&server, &player) {
+        match interior::exit(&server, &player).await {
             ExitResult::NotInside => text::send_player(&player, msg::NOT_INSIDE_JAR),
             ExitResult::Clogged => text::send_player(&player, msg::DOOR_CLOGGED),
             ExitResult::NotReady => text::send_player(&player, msg::JAR_NOT_READY),

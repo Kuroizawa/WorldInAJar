@@ -80,13 +80,13 @@ pub fn check_holder_tracker_idle() -> Result<(), String> {
 
 /// `epoch_classify`: `classify` is the one helper that recognizes jar items; an item older than
 /// the record's epoch is `Stale`, everything else keeps its previous meaning.
-pub fn check_epoch_classify() -> Result<(), String> {
+pub async fn check_epoch_classify() -> Result<(), String> {
     let id = fake_jar(0x62);
     let single = JarAssembly::single();
     let make = |epoch: u32| items::make_jar_with_epoch(Some(id), &single, 32, &[], None, epoch);
 
     // The item stores the epoch it was made with (absent for epoch 0).
-    if items::item_epoch(&make(0)) != 0 || items::item_epoch(&make(7)) != 7 {
+    if items::item_epoch(&make(0).await).await != 0 || items::item_epoch(&make(7).await).await != 7 {
         return Err("item_epoch does not read back the stored epoch".to_owned());
     }
     // Record epoch 3: epoch 2 is stale, 3 and 4 are fresh.
@@ -97,32 +97,32 @@ pub fn check_epoch_classify() -> Result<(), String> {
         (3, JarClass::Fresh(id)),
         (4, JarClass::Fresh(id)),
     ] {
-        let got = items::classify_with(&make(epoch), record);
+        let got = items::classify_with(&make(epoch).await, record).await;
         if got != expect {
             return Err(format!("item epoch {epoch} vs record 3: {got:?}, expected {expect:?}"));
         }
     }
     // A record that was never recalled, and an unknown jar: everything is fresh.
-    if items::classify_with(&make(0), |_| Some(0)) != JarClass::Fresh(id)
-        || items::classify_with(&make(0), |_| None) != JarClass::Fresh(id)
+    if items::classify_with(&make(0).await, |_| Some(0)).await != JarClass::Fresh(id)
+        || items::classify_with(&make(0).await, |_| None).await != JarClass::Fresh(id)
     {
         return Err("an item of a never-recalled or unknown jar is not fresh".to_owned());
     }
     // A stale item has no jar id for the callers that only want valid items.
-    if items::classify_with(&make(1), record).fresh_id().is_some() {
+    if items::classify_with(&make(1).await, record).await.fresh_id().is_some() {
         return Err("a stale item still yields a jar id".to_owned());
     }
     // Not a jar: a blank jar (no id), a plain glass block.
-    let blank = items::make_blank_jar();
-    if !items::is_jar(&blank) || items::classify_with(&blank, record) != JarClass::NotJar {
+    let blank = items::make_blank_jar().await;
+    if !items::is_jar(&blank).await || items::classify_with(&blank, record).await != JarClass::NotJar {
         return Err("a blank jar must be a jar item without a jar id".to_owned());
     }
     let plain = pumpkin_plugin_api::ItemStack::new(item_codec::JAR_MATERIAL, 1);
-    if items::classify_with(&plain, record) != JarClass::NotJar {
+    if items::classify_with(&plain, record).await != JarClass::NotJar {
         return Err("plain glass classified as a jar".to_owned());
     }
     // The placement refusal: stale items are refused with the plan-12 message, nothing else is.
-    let stale = items::classify_with(&make(1), record);
+    let stale = items::classify_with(&make(1).await, record).await;
     if items::placement_refusal(stale) != Some(msg::JAR_RECALLED_STALE)
         || items::placement_refusal(JarClass::Fresh(id)).is_some()
         || items::placement_refusal(JarClass::NotJar).is_some()
@@ -196,7 +196,7 @@ pub fn check_back_menu_layout() -> Result<(), String> {
 /// a stale and a fresh copy of the jar, a copy of another jar and a plain item; the deferred
 /// action must remove exactly the stale copy, the immediate sweep every copy of the jar. The
 /// barrel is removed again (it is emptied first, so nothing scatters).
-pub fn check_recall_container_strip(server: &Server) -> Result<bool, String> {
+pub async fn check_recall_container_strip(server: &Server) -> Result<bool, String> {
     let Some(player) = server.get_all_players().into_iter().next() else {
         return Ok(false);
     };
@@ -217,9 +217,9 @@ pub fn check_recall_container_strip(server: &Server) -> Result<bool, String> {
     let original = world.get_block_state_id(bp);
     let pos = [bp.x, bp.y, bp.z];
     state::with_drop(|d| d.in_flight.insert((world_name.clone(), pos)));
-    world.set_block_state(bp, barrel, BlockFlags::empty());
+    world.set_block_state(bp, barrel, BlockFlags::empty()).await;
     let container = world.get_block_entity(bp).and_then(deferred::extract_container);
-    let result = (|| {
+    let result: Result<bool, String> = async {
         let Some(container) = container.as_ref() else {
             return Err("the scratch barrel has no container".to_owned());
         };
@@ -230,42 +230,48 @@ pub fn check_recall_container_strip(server: &Server) -> Result<bool, String> {
         let other = fake_jar(0x64);
         let single = JarAssembly::single();
         let make = |id: JarId, epoch: u32| items::make_jar_with_epoch(Some(id), &single, 32, &[], None, epoch);
-        container.set_stack(0, Some(make(jar, 0)));
-        container.set_stack(1, Some(make(jar, 2)));
-        container.set_stack(2, Some(make(other, 0)));
-        container.set_stack(3, Some(ItemStack::new("minecraft:stone", 1)));
+        container.set_stack(0, Some(make(jar, 0).await)).await;
+        container.set_stack(1, Some(make(jar, 2).await)).await;
+        container.set_stack(2, Some(make(other, 0).await)).await;
+        container.set_stack(3, Some(ItemStack::new("minecraft:stone", 1))).await;
         // The deferred action of a recall that raised the epoch to 2: only the older copy goes.
-        match recall::apply_remove_item(&world, pos, jar, 2, 0) {
+        match recall::apply_remove_item(&world, pos, jar, 2, 0).await {
             DeferredRemoval::Done => {}
             _ => return Err("apply_remove_item did not complete on a loaded container".to_owned()),
         }
-        let present = |slot: u32| container.get_stack(slot).is_some_and(|s| !items::is_empty_stack(Some(&s)));
-        if present(0) || !present(1) || !present(2) || !present(3) {
+        let present = async |slot: u32| match container.get_stack(slot) {
+            Some(s) => !items::is_empty_stack(Some(&s)).await,
+            None => false,
+        };
+        let held = [present(0).await, present(1).await, present(2).await, present(3).await];
+        if held[0] || !held[1] || !held[2] || !held[3] {
             return Err(format!(
                 "after the deferred removal slots 0..3 hold {} {} {} {} (expected stale gone, the rest kept)",
-                present(0),
-                present(1),
-                present(2),
-                present(3)
+                held[0], held[1], held[2], held[3]
             ));
         }
         // The immediate sweep (the container the location index names, loaded): every copy.
-        if recall::strip_container(container, jar, None) != 1 || present(1) || !present(2) || !present(3) {
+        if recall::strip_container(container, jar, None).await != 1
+            || present(1).await
+            || !present(2).await
+            || !present(3).await
+        {
             return Err("the immediate sweep did not remove exactly the remaining copy of the jar".to_owned());
         }
         // No container at the target: retried a few times, then given up (the block is gone).
         let missing = [pos[0], pos[1] + 2, pos[2]];
         if palette::is_air(world.get_block_state_id(BlockPos { x: missing[0], y: missing[1], z: missing[2] })) {
             match (
-                recall::apply_remove_item(&world, missing, jar, 2, 0),
-                recall::apply_remove_item(&world, missing, jar, 2, 9),
+                recall::apply_remove_item(&world, missing, jar, 2, 0).await,
+                recall::apply_remove_item(&world, missing, jar, 2, 9).await,
             ) {
                 (DeferredRemoval::Retry, DeferredRemoval::GiveUp(_)) => {}
                 _ => return Err("a missing container must retry first and give up later".to_owned()),
             }
         }
         Ok(true)
-    })();
+    }
+    .await;
     // Always: empty the barrel, then take it down without scattering anything.
     if let Some(c) = container.as_ref() {
         c.clear();
@@ -274,7 +280,7 @@ pub fn check_recall_container_strip(server: &Server) -> Result<bool, String> {
         bp,
         original,
         BlockFlags::NOTIFY_LISTENERS | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK,
-    );
+    ).await;
     state::with_drop(|d| d.in_flight.remove(&(world_name.clone(), pos)));
     if world.get_block_state_id(bp) == barrel {
         return Err("the scratch barrel could not be removed".to_owned());

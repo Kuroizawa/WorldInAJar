@@ -29,7 +29,7 @@ const MAX_MOBS: usize = 64;
 /// Re-creates the non-player living entities standing inside the abandoned cell `old` at the
 /// matching position of the destination cell(s) (`wiaj_core::relocate::relocate`, the same
 /// mapping as the occupants).
-pub fn relocate_cell(server: &Server, old: &OldCell) {
+pub async fn relocate_cell(server: &Server, old: &OldCell) {
     let cfg = state::config();
     if !cfg.transfer.mobs {
         return;
@@ -106,7 +106,7 @@ pub fn relocate_cell(server: &Server, old: &OldCell) {
         if entity.get_vehicle().is_some() || !entity.get_passengers().is_empty() {
             continue;
         }
-        let Some(cap) = mobs::capture(entity) else {
+        let Some(cap) = mobs::capture(entity).await else {
             continue;
         };
         let dest = Dest {
@@ -121,7 +121,7 @@ pub fn relocate_cell(server: &Server, old: &OldCell) {
             half,
             now,
         };
-        if mobs::recreate(&ctx, entity, cap, &dest, &mut stats) {
+        if mobs::recreate(&ctx, entity, cap, &dest, &mut stats).await {
             moved += 1;
             debug!("mob {type_key} of cell {} re-created in jar {jar} at {new_pos:?}", old.old_cell);
         }

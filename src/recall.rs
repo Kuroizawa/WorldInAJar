@@ -84,7 +84,7 @@ pub struct Report {
 
 /// `retrieve(player, jarId)` (spec02 §5.7). Validation first, in the Java order; the free slot is
 /// checked before any copy is removed. On `Ok` the message was sent.
-pub fn retrieve(server: &Server, player: &Player, jar_id: JarId) -> Result<Report, Refusal> {
+pub async fn retrieve(server: &Server, player: &Player, jar_id: JarId) -> Result<Report, Refusal> {
     let pid = state::player_id_from_uuid(player.get_id());
 
     // 1. The jar exists.
@@ -104,7 +104,7 @@ pub fn retrieve(server: &Server, player: &Player, jar_id: JarId) -> Result<Repor
         return Err(Refusal::StorageUnavailable);
     }
     // 4. A slot for the new item, found before anything is removed.
-    let Some(slot) = find_slot(player, jar_id) else {
+    let Some(slot) = find_slot(player, jar_id).await else {
         return Err(Refusal::InventoryFull);
     };
 
@@ -123,17 +123,17 @@ pub fn retrieve(server: &Server, player: &Player, jar_id: JarId) -> Result<Repor
         };
         state::with_repo(|r| r.put(carried));
         hooks::preview::seal(jar_id);
-        clear_footprint(server, &rec);
+        clear_footprint(server, &rec).await;
     } else {
         // Java branch B. The copies of the recalling player first (every slot but the target),
         // then the other online players, then what the location index names.
         report.removed_now = report
             .removed_now
-            .saturating_add(remove_from_player(player, jar_id, Some(slot)));
+            .saturating_add(remove_from_player(player, jar_id, Some(slot)).await);
         report.removed_now = report
             .removed_now
-            .saturating_add(remove_from_other_players(server, pid, jar_id));
-        let (now, later) = remove_indexed_copy(server, jar_id, next_epoch);
+            .saturating_add(remove_from_other_players(server, pid, jar_id).await);
+        let (now, later) = remove_indexed_copy(server, jar_id, next_epoch).await;
         report.removed_now = report.removed_now.saturating_add(now);
         report.removed_deferred = later;
     }
@@ -147,14 +147,15 @@ pub fn retrieve(server: &Server, player: &Player, jar_id: JarId) -> Result<Repor
     let assembly = rec.assembly().clone();
     let scale = rec.scale();
     let make = || items::make_jar(Some(jar_id), &assembly, scale, &names, name.as_deref());
-    player.set_inventory_item(slot, Some(make()));
-    let given = player
-        .get_inventory_item(slot)
-        .is_some_and(|s| items::classify(&s) == JarClass::Fresh(jar_id));
+    player.set_inventory_item(slot, Some(make().await)).await;
+    let given = match player.get_inventory_item(slot) {
+        Some(s) => items::classify(&s).await == JarClass::Fresh(jar_id),
+        None => false,
+    };
     if !given {
         // Never lose the jar: the player's position is where the item will appear.
         report.dropped_deferred = true;
-        defer_drop(player, jar_id, make());
+        defer_drop(player, jar_id, make().await).await;
     }
 
     // The bump must survive a crash: after a restart with the old epoch the older copies would
@@ -189,19 +190,19 @@ pub fn retrieve(server: &Server, player: &Player, jar_id: JarId) -> Result<Repor
 /// The slot the new item goes into: the slot of the player's own copy of the jar when they hold
 /// one (the new item replaces it, so there is never a moment with two valid items and a full
 /// inventory can still recall), otherwise the first empty storage slot.
-fn find_slot(player: &Player, jar: JarId) -> Option<u8> {
+async fn find_slot(player: &Player, jar: JarId) -> Option<u8> {
     let mut first_empty: Option<u8> = None;
     let mut own: Option<u8> = None;
     for slot in 0..PLAYER_SLOTS {
         let stack = player.get_inventory_item(slot);
-        if items::is_empty_stack(stack.as_ref()) {
+        if items::is_empty_stack(stack.as_ref()).await {
             if first_empty.is_none() && slot < STORAGE_SLOTS {
                 first_empty = Some(slot);
             }
             continue;
         }
         if let Some(s) = stack.as_ref()
-            && items::stored_jar_id(s) == Some(jar)
+            && items::stored_jar_id(s).await == Some(jar)
             && own.is_none()
         {
             own = Some(slot);
@@ -216,25 +217,25 @@ fn find_slot(player: &Player, jar: JarId) -> Option<u8> {
 
 /// Deletes every stack of `jar` (any epoch) from `player`'s inventory (all `0..41` slots except
 /// `keep`, the slot the new item replaces) and from their ender chest. Returns the number removed.
-fn remove_from_player(player: &Player, jar: JarId, keep: Option<u8>) -> u32 {
+async fn remove_from_player(player: &Player, jar: JarId, keep: Option<u8>) -> u32 {
     let mut removed = 0u32;
     for slot in 0..PLAYER_SLOTS {
         if Some(slot) == keep {
             continue;
         }
         if let Some(stack) = player.get_inventory_item(slot)
-            && items::stored_jar_id(&stack) == Some(jar)
+            && items::stored_jar_id(&stack).await == Some(jar)
         {
-            player.set_inventory_item(slot, None);
+            player.set_inventory_item(slot, None).await;
             removed = removed.saturating_add(1);
         }
     }
-    removed.saturating_add(strip_inventory(&player.get_ender_chest(), jar, None))
+    removed.saturating_add(strip_inventory(&player.get_ender_chest(), jar, None).await)
 }
 
 /// Every other online player whose inventory or ender chest may hold glass (one cheap call each
 /// before the slots are read).
-fn remove_from_other_players(server: &Server, recalling: PlayerId, jar: JarId) -> u32 {
+async fn remove_from_other_players(server: &Server, recalling: PlayerId, jar: JarId) -> u32 {
     let material = item_codec::JAR_MATERIAL
         .strip_prefix("minecraft:")
         .unwrap_or(item_codec::JAR_MATERIAL);
@@ -248,22 +249,22 @@ fn remove_from_other_players(server: &Server, recalling: PlayerId, jar: JarId) -
             || (STORAGE_SLOTS..PLAYER_SLOTS).any(|slot| p.get_inventory_item(slot).is_some());
         let in_ender = p.get_ender_chest().contains_item(material);
         if in_inventory {
-            removed = removed.saturating_add(remove_from_player_inventory_only(&p, jar));
+            removed = removed.saturating_add(remove_from_player_inventory_only(&p, jar).await);
         }
         if in_ender {
-            removed = removed.saturating_add(strip_inventory(&p.get_ender_chest(), jar, None));
+            removed = removed.saturating_add(strip_inventory(&p.get_ender_chest(), jar, None).await);
         }
     }
     removed
 }
 
-fn remove_from_player_inventory_only(player: &Player, jar: JarId) -> u32 {
+async fn remove_from_player_inventory_only(player: &Player, jar: JarId) -> u32 {
     let mut removed = 0u32;
     for slot in 0..PLAYER_SLOTS {
         if let Some(stack) = player.get_inventory_item(slot)
-            && items::stored_jar_id(&stack) == Some(jar)
+            && items::stored_jar_id(&stack).await == Some(jar)
         {
-            player.set_inventory_item(slot, None);
+            player.set_inventory_item(slot, None).await;
             removed = removed.saturating_add(1);
         }
     }
@@ -275,14 +276,14 @@ fn remove_from_player_inventory_only(player: &Player, jar: JarId) -> u32 {
 
 /// Deletes the stacks of `jar` from a plain inventory (ender chest). With `below`, only items
 /// whose epoch is lower.
-fn strip_inventory(inv: &Inventory, jar: JarId, below: Option<u32>) -> u32 {
+async fn strip_inventory(inv: &Inventory, jar: JarId, below: Option<u32>) -> u32 {
     let mut removed = 0u32;
     for slot in 0..inv.get_size() {
         let Some(stack) = inv.get_item(slot) else {
             continue;
         };
-        if matches_removal(&stack, jar, below) {
-            inv.set_item(slot, None);
+        if matches_removal(&stack, jar, below).await {
+            inv.set_item(slot, None).await;
             removed = removed.saturating_add(1);
         }
     }
@@ -290,30 +291,33 @@ fn strip_inventory(inv: &Inventory, jar: JarId, below: Option<u32>) -> u32 {
 }
 
 /// Deletes the stacks of `jar` from a container block entity (same filter).
-pub fn strip_container(container: &ContainerBlockEntity, jar: JarId, below: Option<u32>) -> u32 {
+pub async fn strip_container(container: &ContainerBlockEntity, jar: JarId, below: Option<u32>) -> u32 {
     let mut removed = 0u32;
     for slot in 0..container.get_size() {
         let Some(stack) = container.get_stack(slot) else {
             continue;
         };
-        if matches_removal(&stack, jar, below) {
-            container.set_stack(slot, None);
+        if matches_removal(&stack, jar, below).await {
+            container.set_stack(slot, None).await;
             removed = removed.saturating_add(1);
         }
     }
     removed
 }
 
-fn matches_removal(stack: &ItemStack, jar: JarId, below: Option<u32>) -> bool {
-    if items::stored_jar_id(stack) != Some(jar) {
+async fn matches_removal(stack: &ItemStack, jar: JarId, below: Option<u32>) -> bool {
+    if items::stored_jar_id(stack).await != Some(jar) {
         return false;
     }
-    below.is_none_or(|b| items::item_epoch(stack) < b)
+    match below {
+        Some(b) => items::item_epoch(stack).await < b,
+        None => true,
+    }
 }
 
 /// The copy the location index names (a container block or a dropped item entity). Loaded:
 /// removed now. Not loaded: a deferred action (D12). Returns `(removed now, queued)`.
-fn remove_indexed_copy(server: &Server, jar: JarId, next_epoch: u32) -> (u32, u32) {
+async fn remove_indexed_copy(server: &Server, jar: JarId, next_epoch: u32) -> (u32, u32) {
     let Some(sighting) = state::with_repo(|r| r.sighting(jar).cloned()).flatten() else {
         return (0, 0);
     };
@@ -330,7 +334,13 @@ fn remove_indexed_copy(server: &Server, jar: JarId, next_epoch: u32) -> (u32, u3
                             z: pos[2],
                         })
                         .and_then(deferred::extract_container);
-                    (container.map_or(0, |c| strip_container(&c, jar, None)), 0)
+                    (
+                        match container {
+                            Some(c) => strip_container(&c, jar, None).await,
+                            None => 0,
+                        },
+                        0,
+                    )
                 }
                 None => {
                     deferred::push(
@@ -418,7 +428,7 @@ pub enum DeferredRemoval {
 }
 
 /// `Action::RemoveItemWithJarId`: the chunk is loaded now.
-pub fn apply_remove_item(world: &World, pos: [i32; 3], jar: JarId, below_epoch: u32, attempts: u32) -> DeferredRemoval {
+pub async fn apply_remove_item(world: &World, pos: [i32; 3], jar: JarId, below_epoch: u32, attempts: u32) -> DeferredRemoval {
     let container = world
         .get_block_entity(BlockPos {
             x: pos[0],
@@ -428,7 +438,7 @@ pub fn apply_remove_item(world: &World, pos: [i32; 3], jar: JarId, below_epoch: 
         .and_then(deferred::extract_container);
     match container {
         Some(c) => {
-            let n = strip_container(&c, jar, Some(below_epoch));
+            let n = strip_container(&c, jar, Some(below_epoch)).await;
             if n > 0 {
                 info!("jar {jar}: {n} stale copy/copies removed from the container at {pos:?} (deferred)");
             }
@@ -461,10 +471,10 @@ pub fn apply_remove_entity(world: &World, uuid_hex: &str, attempts: u32) -> Defe
 /// `clearFootprint(jar)` (spec02 §5.7 A.4) with the Java orphan-glass case fixed: glass in a loaded
 /// chunk is replaced by air now, glass in an unloaded chunk (or in a world that is not loaded)
 /// by a deferred `ClearBlocksIf { only_if: glass }`. Non-glass blocks are never touched.
-fn clear_footprint(server: &Server, rec: &JarRecord) {
+async fn clear_footprint(server: &Server, rec: &JarRecord) {
     let cells = footprint_cells(rec.outside_origin(), rec.assembly());
     match crate::worlds::by_key(server, rec.world()) {
-        Some(w) => listener::break_::clear_glass_positions(&w, rec.world(), cells),
+        Some(w) => listener::break_::clear_glass_positions(&w, rec.world(), cells).await,
         None => {
             let mut by_chunk: std::collections::BTreeMap<(i32, i32), Vec<[i32; 3]>> =
                 std::collections::BTreeMap::new();
@@ -491,11 +501,11 @@ fn clear_footprint(server: &Server, rec: &JarRecord) {
 
 /// The new item could not be put into the inventory: the jar appears at the player's position as
 /// soon as that chunk is processed (a persisted `DropItem`), so it is never lost.
-fn defer_drop(player: &Player, jar: JarId, stack: ItemStack) {
+async fn defer_drop(player: &Player, jar: JarId, stack: ItemStack) {
     let p = player.get_position();
     let world_name = crate::worlds::key_of(&player.get_world());
     let pos = [p.0, p.1, p.2];
-    let blob = items::item_stack_to_blob(&stack);
+    let blob = items::item_stack_to_blob(&stack).await;
     deferred::push(&world_name, Action::DropItem { pos, item: blob });
     carrier::note_item_entity(jar, &world_name, pos, None);
     crate::storage::force_save_deferred();
@@ -508,7 +518,7 @@ fn defer_drop(player: &Player, jar: JarId, stack: ItemStack) {
 
 /// A player clicked (or is carrying) a stale jar item while a container window was open: the
 /// container in front of them is swept for stale copies of `jar` (one ray trace, one container).
-pub fn purge_open_container(player: &Player, jar: JarId) {
+pub async fn purge_open_container(player: &Player, jar: JarId) {
     let Some(hit) = player.ray_trace_block(6.0, false) else {
         return;
     };
@@ -524,7 +534,7 @@ pub fn purge_open_container(player: &Player, jar: JarId) {
         return;
     };
     let record = state::with_repo(|r| r.epoch(jar)).flatten();
-    let n = strip_container(&container, jar, record);
+    let n = strip_container(&container, jar, record).await;
     if n > 0 {
         info!("jar {jar}: {n} stale copy/copies removed from the container the player had open");
     }

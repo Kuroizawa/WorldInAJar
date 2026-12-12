@@ -191,7 +191,7 @@ pub fn stats() -> Stats {
 /// `/jar selftest voice`: logs the connection, the table the voice plugin holds, the table the
 /// current state would produce, and (when connected) what the voice plugin answers to `get_state`.
 /// The bot scenarios read these `SELFTEST VOICE` lines.
-pub fn report(server: &Server) {
+pub async fn report(server: &Server) {
     let st = stats();
     info!(
         "SELFTEST VOICE link={} generation={:?} zones={} players={} routes={} messages={} probes={} builds={}",
@@ -213,7 +213,7 @@ pub fn report(server: &Server) {
     let vcfg = with_voice(|v| config_of(&cfg.voice, v));
     let now = build_table(server, &vcfg);
     info!("SELFTEST VOICE computed: {}", voice_routes::describe(&now).replace('\n', " | "));
-    match send(&voice_wire::get_state_request(), "get_state") {
+    match send(&voice_wire::get_state_request(), "get_state").await {
         Ok(bytes) => match voice_wire::parse_state_counts(&bytes) {
             Ok((generation, zones, players, routes)) => {
                 let same = (zones, players, routes) == (st.zones, st.players, st.routes)
@@ -282,7 +282,7 @@ fn clip(text: &str) -> String {
 }
 
 /// Sends one message. Never called with a lock held.
-fn send(request: &[u8], what: &str) -> Result<Vec<u8>, SendError> {
+async fn send(request: &[u8], what: &str) -> Result<Vec<u8>, SendError> {
     MESSAGES.fetch_add(1, Ordering::Relaxed);
     let text = String::from_utf8_lossy(request);
     if what == "heartbeat" || what == "hello" || what == "server_config" {
@@ -290,7 +290,7 @@ fn send(request: &[u8], what: &str) -> Result<Vec<u8>, SendError> {
     } else {
         info!("voice ipc -> {}", clip(&text));
     }
-    match ipc::send_ipc_message(voice_wire::PLUGIN, request) {
+    match ipc::send_ipc_message(voice_wire::PLUGIN.to_owned(), request.to_vec()).await {
         Ok(Ok(reply)) => {
             let text = String::from_utf8_lossy(&reply);
             if what == "heartbeat" || what == "hello" || what == "server_config" {
@@ -324,7 +324,7 @@ enum Action {
 }
 
 /// Tick phase `voice`: probes while not connected, keeps the lease and the table while connected.
-pub fn tick(server: &Server, _budget: &mut Budget) {
+pub async fn tick(server: &Server, _budget: &mut Budget) {
     let now = state::current_tick();
     let enabled = state::config().voice.enabled;
     let action = with_voice(|v| {
@@ -345,16 +345,16 @@ pub fn tick(server: &Server, _budget: &mut Budget) {
     });
     match action {
         Action::Nothing => {}
-        Action::Probe => probe(now),
-        Action::Work => work(server, now),
-        Action::Shutdown => shutdown("voice.enabled is off: the voice routing is cleared"),
+        Action::Probe => probe(now).await,
+        Action::Work => work(server, now).await,
+        Action::Shutdown => shutdown("voice.enabled is off: the voice routing is cleared").await,
     }
 }
 
 /// Sends `hello` (and `server_config`) and updates the link.
-fn probe(now: u64) {
+async fn probe(now: u64) {
     PROBES.fetch_add(1, Ordering::Relaxed);
-    let reply = send(&voice_wire::hello_request(), "hello");
+    let reply = send(&voice_wire::hello_request(), "hello").await;
     let outcome = match reply {
         Err(SendError::NotLoaded) => Err((
             Link::Absent,
@@ -385,7 +385,7 @@ fn probe(now: u64) {
         }),
         Ok(hello) => {
             // The voice distance sets how far a placed jar is heard; a failure keeps the default.
-            let distance = match send(&voice_wire::server_config_request(), "server_config") {
+            let distance = match send(&voice_wire::server_config_request(), "server_config").await {
                 Ok(bytes) => voice_wire::parse_voice_distance(&bytes).ok(),
                 Err(_) => None,
             };
@@ -421,7 +421,7 @@ enum Plan {
 }
 
 /// Connected: recompute when something changed, then send the next message of the plan.
-fn work(server: &Server, now: u64) {
+async fn work(server: &Server, now: u64) {
     // 1. Did anything change? (two cheap lock reads and one atomic)
     let revisions = (
         state::with_sessions(|s| s.revision()).unwrap_or(0),
@@ -472,10 +472,10 @@ fn work(server: &Server, now: u64) {
     let Plan::Send { step, desired } = plan else {
         return;
     };
-    execute(step, &desired, now);
+    execute(step, &desired, now).await;
 }
 
-fn execute(step: Step, desired: &VoiceTable, now: u64) {
+async fn execute(step: Step, desired: &VoiceTable, now: u64) {
     let generation = with_voice(|v| v.sync.generation);
     let (what, request) = match &step {
         Step::Set => ("set", voice_wire::set_request(desired)),
@@ -484,7 +484,7 @@ fn execute(step: Step, desired: &VoiceTable, now: u64) {
         Step::Clear => ("clear", voice_wire::clear_request()),
         Step::Nothing => return,
     };
-    let reply = send(&request, what);
+    let reply = send(&request, what).await;
     let outcome: Result<Applied, Failure> = match reply {
         Err(SendError::NotLoaded) => Err(Failure::Gone(Link::Absent, "PumpkinVoice was unloaded".to_owned())),
         Err(SendError::Old(e)) => Err(Failure::Gone(
@@ -583,11 +583,11 @@ enum Failure {
 // ---------------------------------------------------------------------------------------------
 
 /// Best-effort `clear` (when the voice plugin holds state of ours), then the link is `Disabled`.
-fn shutdown(message: &str) {
+async fn shutdown(message: &str) {
     let hold = with_voice(|v| v.sync.generation.is_some() && v.link == Link::Ready);
     if hold {
         // errors are ignored: the lease expires by itself
-        if let Ok(bytes) = send(&voice_wire::clear_request(), "clear") {
+        if let Ok(bytes) = send(&voice_wire::clear_request(), "clear").await {
             let _ = voice_wire::parse_cleared(&bytes);
         }
     }
@@ -605,9 +605,9 @@ fn shutdown(message: &str) {
 }
 
 /// `on_unload`: clears our state in the voice plugin so nobody is left on stale routes.
-pub fn on_unload() {
+pub async fn on_unload() {
     let hold = with_voice(|v| v.sync.generation.is_some() && v.link == Link::Ready);
-    if hold && let Ok(bytes) = send(&voice_wire::clear_request(), "clear") {
+    if hold && let Ok(bytes) = send(&voice_wire::clear_request(), "clear").await {
         let _ = voice_wire::parse_cleared(&bytes);
     }
     with_voice(|v| {

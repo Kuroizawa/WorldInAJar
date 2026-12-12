@@ -38,7 +38,7 @@ fn test_stack(key: &str, count: u8) -> ItemStack {
 /// `item_tracking_idle`: with nothing tracked and nothing pending the item phase makes **zero**
 /// host calls; pending drops that are not due, and tracked entities with no player near, cost
 /// nothing beyond the shared player cache. Also drives the table through the event rules.
-pub fn check_item_tracking_idle(server: &Server) -> Result<(), String> {
+pub async fn check_item_tracking_idle(server: &Server) -> Result<(), String> {
     // Work on a private table; the real one is restored afterwards.
     let saved = state::with_entity_transfer(|s| {
         (
@@ -47,9 +47,9 @@ pub fn check_item_tracking_idle(server: &Server) -> Result<(), String> {
         )
     })
     .ok_or("entity transfer state missing")?;
-    let result = (|| {
+    let result : Result<(), String> = async {
         let now = state::current_tick();
-        let idle = items::run(server, now);
+        let idle = items::run(server, now).await;
         if idle != 0 {
             return Err(format!("idle phase made {idle} host calls"));
         }
@@ -75,7 +75,7 @@ pub fn check_item_tracking_idle(server: &Server) -> Result<(), String> {
         };
         let evicted = state::with_entity_transfer(|s| s.pending.push(pending));
         drop(evicted);
-        let not_due = items::run(server, now);
+        let not_due = items::run(server, now).await;
         let leftover = state::with_entity_transfer(|s| s.pending.len()).unwrap_or(0);
         if not_due != 0 || leftover != 1 {
             return Err(format!("not-due pending drop: {not_due} host calls, {leftover} pending"));
@@ -126,14 +126,15 @@ pub fn check_item_tracking_idle(server: &Server) -> Result<(), String> {
 
         // A tracked entity with no player anywhere near it makes no counted host call.
         let _ = state::with_entity_transfer(|s| s.items.track(entry(9_000_005, "stone")));
-        let far = items::run(server, now);
+        let far = items::run(server, now).await;
         let still = state::with_entity_transfer(|s| s.items.len()).unwrap_or(0);
         if far != 0 || still != 1 {
             return Err(format!("unreachable entity: {far} host calls, {still} tracked (want 1)"));
         }
         info!("SELFTEST INFO item_tracking_idle: nothing tracked = 0 host calls; tracked entity without a player near = {far}");
         Ok(())
-    })();
+    }
+    .await;
     let (current_items, current_pending) = state::with_entity_transfer(|s| {
         (
             std::mem::replace(&mut s.items, saved.0),
@@ -148,9 +149,9 @@ pub fn check_item_tracking_idle(server: &Server) -> Result<(), String> {
 
 /// `mob_scan_idle`: with no player near a portal the mob phase makes **zero** host calls; an
 /// occupant of a portal jar costs only the anchor lookup.
-pub fn check_mob_scan_idle(server: &Server) -> Result<(), String> {
+pub async fn check_mob_scan_idle(server: &Server) -> Result<(), String> {
     let now = state::current_tick();
-    let none = mobs::run_phase(server, &[], now);
+    let none = mobs::run_phase(server, &[], now).await;
     let far = mobs::run_phase(
         server,
         &[
@@ -158,7 +159,8 @@ pub fn check_mob_scan_idle(server: &Server) -> Result<(), String> {
             snapshot(PlayerId::from_u128(PLAYER_FAR), world::world_name().as_str(), [9_000_000.5, 70.0, 5.5]),
         ],
         now,
-    );
+    )
+    .await;
     if none.host_calls != 0 || far.host_calls != 0 || far.evaluated != 0 {
         return Err(format!("no portal near: no players {none:?}, far players {far:?}"));
     }
@@ -184,11 +186,11 @@ pub fn check_mob_scan_idle(server: &Server) -> Result<(), String> {
             },
         )
     });
-    let result = (|| {
+    let result : Result<(), String> = async {
         let min = geo.min;
         let s = f64::from(SCALE);
         let middle = [f64::from(min[0]) + s / 2.0, f64::from(min[1]) + 2.0, f64::from(min[2]) + s / 2.0];
-        let watched = mobs::run_phase(server, &[snapshot(occupant, &interior_world, middle)], now);
+        let watched = mobs::run_phase(server, &[snapshot(occupant, &interior_world, middle)], now).await;
         info!(
             "SELFTEST INFO mob_scan_idle: no player = {} host calls; far players = {}; occupant of a portal jar (offline test player) = {} host call(s)",
             none.host_calls, far.host_calls, watched.host_calls
@@ -197,26 +199,27 @@ pub fn check_mob_scan_idle(server: &Server) -> Result<(), String> {
             return Err(format!("occupant watch: {watched:?}"));
         }
         Ok(())
-    })();
+    }
+    .await;
     state::with_sessions(|s| s.remove(occupant));
     state::with_repo(|r| r.remove(jar));
     result
 }
 
-fn spawn_test_sheep(server: &Server) -> Result<pumpkin_plugin_api::Entity, String> {
+async fn spawn_test_sheep(server: &Server) -> Result<pumpkin_plugin_api::Entity, String> {
     let world = server
         .get_all_worlds()
         .into_iter()
         .next()
         .ok_or("the server has no world")?;
-    let sheep = world.spawn_entity(EntityType::Sheep, (5_000_000.5, 80.0, 5_000_000.5));
+    let sheep = world.spawn_entity(EntityType::Sheep, (5_000_000.5, 80.0, 5_000_000.5)).await;
     Ok(sheep)
 }
 
 /// `entity_blob_roundtrip`: a real mob is captured, serialized into the deferred blob, decoded,
 /// applied to a second mob and captured again; the copied properties must match. Also checks the
 /// entity type keys against the deferred spawn parser.
-pub fn check_entity_blob_roundtrip(server: &Server) -> Result<(), String> {
+pub async fn check_entity_blob_roundtrip(server: &Server) -> Result<(), String> {
     for t in [
         EntityType::Cow,
         EntityType::ZombifiedPiglin,
@@ -232,10 +235,10 @@ pub fn check_entity_blob_roundtrip(server: &Server) -> Result<(), String> {
         }
     }
 
-    let original = spawn_test_sheep(server)?;
-    let copy = spawn_test_sheep(server)?;
-    let direct = spawn_test_sheep(server)?;
-    let result = (|| {
+    let original = spawn_test_sheep(server).await?;
+    let copy = spawn_test_sheep(server).await?;
+    let direct = spawn_test_sheep(server).await?;
+    let result: Result<(), String> = async {
         original.set_custom_name(TextComponent::text("Dolly"));
         original.set_custom_name_visible(true);
         original.set_glowing(true);
@@ -245,8 +248,8 @@ pub fn check_entity_blob_roundtrip(server: &Server) -> Result<(), String> {
         living.set_health(7.0);
         living.set_absorption(2.0);
         let helmet = ItemStack::new("minecraft:diamond_helmet", 1);
-        helmet.set_custom_name(Some(TextComponent::text("Crown")));
-        living.set_equipment(EquipmentSlot::Head, Some(helmet));
+        helmet.set_custom_name(Some(TextComponent::text("Crown"))).await;
+        living.set_equipment(EquipmentSlot::Head, Some(helmet)).await;
         let mob = original.as_mob().ok_or("sheep is not a mob")?;
         if !mob.set_mob_data(pumpkin_plugin_api::MobData::Sheep(pumpkin_plugin_api::SheepData {
             color: pumpkin_plugin_api::DyeColor::Pink,
@@ -255,7 +258,7 @@ pub fn check_entity_blob_roundtrip(server: &Server) -> Result<(), String> {
             return Err("sheep data rejected".to_owned());
         }
 
-        let cap = mobs::capture(&original).ok_or("capture failed")?;
+        let cap = mobs::capture(&original).await.ok_or("capture failed")?;
         if cap.type_key != "minecraft:sheep"
             || cap.props.custom_name.as_deref() != Some("Dolly")
             || !cap.props.name_visible
@@ -275,8 +278,8 @@ pub fn check_entity_blob_roundtrip(server: &Server) -> Result<(), String> {
 
         // Live path: apply the capture to a fresh mob.
         let world = original.get_world();
-        let live = mobs::spawn_copy(&world, cap, [5_000_000.5, 80.0, 5_000_002.5], 0.0, 0.0);
-        let live_cap = mobs::capture(&live).ok_or("capture of the live copy failed")?;
+        let live = mobs::spawn_copy(&world, cap, [5_000_000.5, 80.0, 5_000_002.5], 0.0, 0.0).await;
+        let live_cap = mobs::capture(&live).await.ok_or("capture of the live copy failed")?;
         compare("live copy", &captured_props, &live_cap.props)?;
         if live_cap.equipment.iter().all(|(slot, _)| slot != "head") {
             return Err("live copy lost its helmet".to_owned());
@@ -284,21 +287,22 @@ pub fn check_entity_blob_roundtrip(server: &Server) -> Result<(), String> {
         live.remove();
 
         // Persisted path: capture -> blob -> JSON-able key/values -> decode -> apply to a bare mob.
-        let cap2 = mobs::capture(&original).ok_or("second capture failed")?;
-        let blob = mobs::to_blob(cap2);
+        let cap2 = mobs::capture(&original).await.ok_or("second capture failed")?;
+        let blob = mobs::to_blob(cap2).await;
         let decoded = mob_blob::decode(&blob.data).ok_or("blob did not decode")?;
         if decoded.equipment.iter().all(|(slot, item)| slot != "head" || item.key.is_empty()) {
             return Err("blob lost the helmet".to_owned());
         }
-        mobs::apply_blob(&copy, 0.0, 0.0, &blob);
-        let copy_cap = mobs::capture(&copy).ok_or("capture of the blob copy failed")?;
+        mobs::apply_blob(&copy, 0.0, 0.0, &blob).await;
+        let copy_cap = mobs::capture(&copy).await.ok_or("capture of the blob copy failed")?;
         compare("blob copy", &captured_props, &copy_cap.props)?;
         if copy_cap.equipment.iter().all(|(slot, _)| slot != "head") {
             return Err("blob copy lost its helmet".to_owned());
         }
         info!("SELFTEST INFO entity_blob_roundtrip: {} blob keys, helmet and name survived both paths", blob.data.len());
         Ok(())
-    })();
+    }
+    .await;
     original.remove();
     copy.remove();
     direct.remove();
@@ -333,17 +337,26 @@ impl Fake {
             slots: RefCell::new(slots.iter().map(|s| s.map(|(k, c)| (k.to_owned(), c))).collect()),
         }
     }
+}
+
+impl containers::SlotStore for Fake {
     fn get(&self, slot: u32) -> Option<ItemStack> {
         let slots = self.slots.borrow();
         let (key, count) = slots.get(usize::try_from(slot).ok()?)?.as_ref()?;
         Some(ItemStack::new(key, *count))
     }
-    fn set(&self, slot: u32, stack: Option<ItemStack>) {
-        let value = stack.map(|s| (s.get_registry_key(), s.get_count()));
+    async fn set(&self, slot: u32, stack: Option<ItemStack>) {
+        let value = match stack {
+            Some(s) => Some((s.get_registry_key().await, s.get_count().await)),
+            None => None,
+        };
         if let Some(cell) = usize::try_from(slot).ok().and_then(|i| self.slots.borrow_mut().get_mut(i).map(|c| std::mem::replace(c, value.clone()))) {
             let _ = cell;
         }
     }
+}
+
+impl Fake {
     fn dump(&self) -> Vec<Option<(String, u8)>> {
         self.slots
             .borrow()
@@ -355,7 +368,7 @@ impl Fake {
 
 /// `hopper_merge_plan`: the pure merge planner and the container insertion built on it
 /// (merge into equal stacks respecting the size limit, then empty slots, remainder returned).
-pub fn check_hopper_merge_plan() -> Result<(), String> {
+pub async fn check_hopper_merge_plan() -> Result<(), String> {
     // Pure plan.
     let plan = plan_insert(&[SlotView::equal(60), SlotView::empty(), SlotView::other(5)], 10, 64);
     if plan.ops != vec![SlotOp::TopUp { slot: 0, new_count: 64 }, SlotOp::Place { slot: 1, count: 6 }] || plan.remainder != 0 {
@@ -364,7 +377,7 @@ pub fn check_hopper_merge_plan() -> Result<(), String> {
 
     // Insertion through the same code the hoppers use.
     let c = Fake::new(&[Some(("stone", 60)), None, Some(("dirt", 10)), None, None]);
-    let rest = containers::insert_stack(5, |s| c.get(s), |s, v| c.set(s, v), test_stack("minecraft:stone", 10));
+    let rest = containers::insert_stack(5, &c, test_stack("minecraft:stone", 10)).await;
     let got = c.dump();
     let want: Vec<Option<(String, u8)>> = vec![
         Some(("stone".into(), 64)),
@@ -379,28 +392,28 @@ pub fn check_hopper_merge_plan() -> Result<(), String> {
 
     // A full container returns the whole stack, untouched.
     let full = Fake::new(&[Some(("dirt", 64)), Some(("dirt", 64))]);
-    let rest = containers::insert_stack(2, |s| full.get(s), |s, v| full.set(s, v), test_stack("minecraft:stone", 5));
+    let rest = containers::insert_stack(2, &full, test_stack("minecraft:stone", 5)).await;
     match rest {
-        Some(r) if r.get_count() == 5 && full.dump() == vec![Some(("dirt".into(), 64)), Some(("dirt".into(), 64))] => {}
+        Some(r) if r.get_count().await == 5 && full.dump() == vec![Some(("dirt".into(), 64)), Some(("dirt".into(), 64))] => {}
         _ => return Err("full container changed or lost the stack".to_owned()),
     }
 
     // A partial fit returns exactly what did not fit.
     let part = Fake::new(&[Some(("stone", 62)), Some(("dirt", 1))]);
-    let rest = containers::insert_stack(2, |s| part.get(s), |s, v| part.set(s, v), test_stack("minecraft:stone", 5));
+    let rest = containers::insert_stack(2, &part, test_stack("minecraft:stone", 5)).await;
     match rest {
-        Some(r) if r.get_count() == 3 && part.dump().first() == Some(&Some(("stone".into(), 64))) => {}
+        Some(r) if r.get_count().await == 3 && part.dump().first() == Some(&Some(("stone".into(), 64))) => {}
         _ => return Err(format!("partial fit: {:?}", part.dump())),
     }
 
     // `max_stack_size = 1` (jar items) never stacks, even with an equal stack present.
-    let jar_like = || {
+    let jar_like = async || {
         let s = ItemStack::new("minecraft:glass", 1);
-        s.set_component(DataComponent::MaxStackSize, &[1]);
+        s.set_component(DataComponent::MaxStackSize, vec![1]).await;
         s
     };
     let one = Fake::new(&[Some(("glass", 1)), None]);
-    let rest = containers::insert_stack(2, |s| one.get(s), |s, v| one.set(s, v), jar_like());
+    let rest = containers::insert_stack(2, &one, jar_like().await).await;
     if rest.is_some() || one.dump() != vec![Some(("glass".into(), 1)), Some(("glass".into(), 1))] {
         return Err(format!("unstackable: {:?}", one.dump()));
     }
@@ -446,7 +459,7 @@ pub fn check_slot_gesture_helpers() -> Result<(), String> {
 /// inside of its door wall (a player standing in that jar, hopper placed by hand), a test stack
 /// is inserted through the real [`containers::insert_into_attached_hoppers`] and taken out again.
 /// Skipped (not failed) when there is no such hopper: chunks are only loaded around players.
-pub fn check_hopper_live(server: &Server) -> Result<bool, String> {
+pub async fn check_hopper_live(server: &Server) -> Result<bool, String> {
     use pumpkin_plugin_api::block_entity::BlockEntityType;
     use pumpkin_plugin_api::world::BlockPos;
 
@@ -460,12 +473,15 @@ pub fn check_hopper_live(server: &Server) -> Result<bool, String> {
     };
     for rec in jars {
         let probe = test_stack("minecraft:cobblestone", 3);
-        let (remainder, used) = containers::insert_into_attached_hoppers(server, &rec, probe);
+        let (remainder, used) = containers::insert_into_attached_hoppers(server, &rec, probe).await;
         let Some(pos) = used else {
             continue;
         };
         // Something took items: it must have been all 3 (an empty hopper) or part of them.
-        let left = remainder.as_ref().map_or(0, ItemStack::get_count);
+        let left = match remainder.as_ref() {
+        Some(s) => s.get_count().await,
+        None => 0,
+    };
         let took = 3u8.saturating_sub(left);
         let Some(BlockEntityType::HopperBlockEntity(hopper)) = interior.get_block_entity(BlockPos {
             x: pos[0],
@@ -484,16 +500,16 @@ pub fn check_hopper_live(server: &Server) -> Result<bool, String> {
             let Some(stack) = container.get_stack(slot) else {
                 continue;
             };
-            if stack.get_registry_key().trim_start_matches("minecraft:") != "cobblestone" {
+            if stack.get_registry_key().await.trim_start_matches("minecraft:") != "cobblestone" {
                 continue;
             }
-            let have = stack.get_count();
+            let have = stack.get_count().await;
             let take = have.min(to_remove);
             if take == have {
-                container.set_stack(slot, None);
+                container.set_stack(slot, None).await;
             } else {
-                stack.set_count(have - take);
-                container.set_stack(slot, Some(stack));
+                stack.set_count(have - take).await;
+                container.set_stack(slot, Some(stack)).await;
             }
             to_remove -= take;
         }
@@ -517,7 +533,7 @@ pub fn check_hopper_live(server: &Server) -> Result<bool, String> {
 /// stack is delivered through [`items::deliver_drop`] next to them: it must become exactly one
 /// item entity at the requested spot with the requested velocity, be tracked again with the
 /// transfer cooldown, and be removed again by the check. Skipped without such a player.
-pub fn check_drop_live(server: &Server) -> Result<bool, String> {
+pub async fn check_drop_live(server: &Server) -> Result<bool, String> {
     let interior_name = world::world_name();
     let Some(player) = server
         .get_all_players()
@@ -545,7 +561,7 @@ pub fn check_drop_live(server: &Server) -> Result<bool, String> {
         None,
         now,
     );
-    if !dropped {
+    if !dropped.await {
         return Err("deliver_drop did not drop next to a player in the interior world".to_owned());
     }
     let after = me.get_nearby_entities(8.0, 8.0, 8.0);

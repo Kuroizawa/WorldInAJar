@@ -36,7 +36,7 @@ fn ensure_built(id: JarId) -> bool {
 }
 
 /// `attach(player, target, clicked, face, held)` (spec03 §A.31, validation steps 1-10 in order).
-pub fn attach(
+pub async fn attach(
     server: &Server,
     player: &Player,
     target: &JarRecord,
@@ -70,7 +70,7 @@ pub fn attach(
         return;
     }
     // 4
-    let source_id = items::jar_id(held);
+    let source_id = items::jar_id(held).await;
     let source: Option<JarRecord> =
         source_id.and_then(|id| state::with_repo(|r| r.by_id(id).cloned()).flatten());
     if source_id.is_some()
@@ -83,7 +83,7 @@ pub fn attach(
     }
     // 5: a blank (id-less) jar item contributes only its assembly.
     let blank_assembly: Option<JarAssembly> = if source.is_none() {
-        items::jar_assembly(held)
+        items::jar_assembly(held).await
     } else {
         None
     };
@@ -154,7 +154,7 @@ pub fn attach(
         clicked,
         candidates,
     };
-    apply_attachment(&input);
+    apply_attachment(&input).await;
 }
 
 struct AttachInput<'a> {
@@ -171,7 +171,7 @@ struct AttachInput<'a> {
 
 /// `applyAttachment` (spec03 §A.31 steps 1-13). Every failure path releases the reservation and
 /// leaves records, snapshots, blocks and the held item exactly as they were.
-fn apply_attachment(input: &AttachInput<'_>) {
+async fn apply_attachment(input: &AttachInput<'_>) {
     let server = input.server;
     let player = input.player;
     let target = input.target;
@@ -180,7 +180,7 @@ fn apply_attachment(input: &AttachInput<'_>) {
     let release = || hooks::release(target.id(), source_id);
 
     // Step 1: the held item still is that jar (the only re-validation that matters here).
-    if !held_unchanged(player, source_id, input.blank_assembly.as_ref()) {
+    if !held_unchanged(player, source_id, input.blank_assembly.as_ref()).await {
         debug!("attach aborted: held item changed");
         release();
         return;
@@ -345,13 +345,13 @@ fn apply_attachment(input: &AttachInput<'_>) {
     combine::register_token(op_id, token);
 
     // Step 8: the held jar is consumed only now that the record and the compose job exist (R9).
-    if !held_unchanged(player, source_id, input.blank_assembly.as_ref()) {
+    if !held_unchanged(player, source_id, input.blank_assembly.as_ref()).await {
         let _ = combine::abort(op_id);
         rollback("held item changed before it could be consumed");
         return;
     }
-    player.set_item_in_hand(Hand::Right, None);
-    if !items::is_empty_stack(player.get_item_in_hand(Hand::Right).as_ref()) {
+    player.set_item_in_hand(Hand::Right, None).await;
+    if !items::is_empty_stack(player.get_item_in_hand(Hand::Right).as_ref()).await {
         let _ = combine::abort(op_id);
         rollback("the held jar could not be consumed");
         return;
@@ -359,7 +359,7 @@ fn apply_attachment(input: &AttachInput<'_>) {
 
     // Step 7 + 9.
     if let Some(src) = source.as_ref() {
-        hooks::spectator::prepare_attachment(server, src, &combined, offsets.source_offset);
+        hooks::spectator::prepare_attachment(server, src, &combined, offsets.source_offset).await;
     }
     hooks::preview::remove(target.id());
 
@@ -380,7 +380,7 @@ fn apply_attachment(input: &AttachInput<'_>) {
                 },
                 glass,
                 no_physics_flags(),
-            );
+            ).await;
             hooks::preview::transport_block(&world_name, pos);
         }
     }
@@ -400,7 +400,7 @@ fn apply_attachment(input: &AttachInput<'_>) {
             drop_pos,
             true,
             items::make_portal_side,
-        );
+        ).await;
     }
     lore::request_refresh(combined.id());
     // Step 13.
@@ -415,7 +415,7 @@ fn apply_attachment(input: &AttachInput<'_>) {
 }
 
 /// The main hand still holds the same jar item (by id, or by assembly for a blank jar).
-fn held_unchanged(
+async fn held_unchanged(
     player: &Player,
     source_id: Option<JarId>,
     blank_assembly: Option<&JarAssembly>,
@@ -423,12 +423,12 @@ fn held_unchanged(
     let Some(now) = player.get_item_in_hand(Hand::Right) else {
         return false;
     };
-    if !items::is_jar(&now) || items::jar_id(&now) != source_id {
+    if !items::is_jar(&now).await || items::jar_id(&now).await != source_id {
         return false;
     }
     match (source_id, blank_assembly) {
         (Some(_), _) => true,
-        (None, Some(expected)) => items::jar_assembly(&now).as_ref() == Some(expected),
+        (None, Some(expected)) => items::jar_assembly(&now).await.as_ref() == Some(expected),
         (None, None) => false,
     }
 }

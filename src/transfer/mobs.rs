@@ -396,7 +396,7 @@ pub struct Captured {
 /// copy is limited to what the getters below return. When upstream adds entity NBT access or a
 /// cross-world `teleport` this whole function disappears.
 #[must_use]
-pub fn capture(entity: &Entity) -> Option<Captured> {
+pub async fn capture(entity: &Entity) -> Option<Captured> {
     let living = entity.as_living()?;
     let entity_type = entity.get_type();
     let mob = living.as_mob();
@@ -437,7 +437,7 @@ pub fn capture(entity: &Entity) -> Option<Captured> {
             continue;
         };
         if let Some(stack) = living.get_equipment(slot)
-            && !items::is_empty_stack(Some(&stack))
+            && !items::is_empty_stack(Some(&stack)).await
         {
             equipment.push((name.to_owned(), stack));
         }
@@ -451,7 +451,7 @@ pub fn capture(entity: &Entity) -> Option<Captured> {
 }
 
 /// Applies `props` (and `equipment`) to a freshly spawned `entity`.
-pub fn apply(
+pub async fn apply(
     entity: &Entity,
     props: &MobProps,
     equipment: Vec<(String, pumpkin_plugin_api::ItemStack)>,
@@ -482,7 +482,7 @@ pub fn apply(
         living.set_age(props.age);
         for (name, stack) in equipment {
             if let Some(slot) = slot_of(&name) {
-                living.set_equipment(slot, Some(stack));
+                living.set_equipment(slot, Some(stack)).await;
             }
         }
         if let Some(mob) = living.as_mob() {
@@ -498,25 +498,26 @@ pub fn apply(
 }
 
 /// Spawns the copy of `cap` at `pos` in `world` and applies the captured properties.
-pub fn spawn_copy(world: &World, cap: Captured, pos: [f64; 3], yaw: f32, pitch: f32) -> Entity {
-    let copy = world.spawn_entity(cap.entity_type, (pos[0], pos[1], pos[2]));
-    apply(&copy, &cap.props, cap.equipment, yaw, pitch);
+pub async fn spawn_copy(world: &World, cap: Captured, pos: [f64; 3], yaw: f32, pitch: f32) -> Entity {
+    let copy = world.spawn_entity(cap.entity_type, (pos[0], pos[1], pos[2])).await;
+    apply(&copy, &cap.props, cap.equipment, yaw, pitch).await;
     copy
 }
 
 /// Turns a capture into the persisted blob (equipment handles become `ItemBlob`s).
 #[must_use]
-pub fn to_blob(cap: Captured) -> EntityBlob {
+pub async fn to_blob(cap: Captured) -> EntityBlob {
     let Captured {
         type_key,
         mut props,
         equipment,
         ..
     } = cap;
-    props.equipment = equipment
-        .iter()
-        .map(|(name, stack)| (name.clone(), items::item_stack_to_blob(stack)))
-        .collect();
+    let mut blobs = Vec::with_capacity(equipment.len());
+    for (name, stack) in &equipment {
+        blobs.push((name.clone(), items::item_stack_to_blob(stack).await));
+    }
+    props.equipment = blobs;
     EntityBlob {
         type_key,
         data: mob_blob::encode(&props),
@@ -525,7 +526,7 @@ pub fn to_blob(cap: Captured) -> EntityBlob {
 
 /// Applies a persisted blob to a deferred `SpawnEntity`'s freshly spawned entity. The new entity
 /// gets the 5-tick transfer cooldown (it arrives inside a door window, like a live transfer).
-pub fn apply_blob(entity: &Entity, yaw: f32, pitch: f32, blob: &EntityBlob) {
+pub async fn apply_blob(entity: &Entity, yaw: f32, pitch: f32, blob: &EntityBlob) {
     mark_cooldown(entity.get_id(), state::current_tick());
     let Some(props) = mob_blob::decode(&blob.data) else {
         warn!("deferred mob blob of '{}' has an unsupported version; spawned bare", blob.type_key);
@@ -534,12 +535,12 @@ pub fn apply_blob(entity: &Entity, yaw: f32, pitch: f32, blob: &EntityBlob) {
     };
     let mut equipment = Vec::new();
     for (name, item) in &props.equipment {
-        match deferred::build_item_stack(item, item.count) {
+        match deferred::build_item_stack(item, item.count).await {
             Ok(stack) => equipment.push((name.clone(), stack)),
             Err(why) => warn!("deferred mob equipment '{name}' dropped: {why}"),
         }
     }
-    apply(entity, &props, equipment, yaw, pitch);
+    apply(entity, &props, equipment, yaw, pitch).await;
 }
 
 /// Entities of this plugin (preview mirrors and sleeping bodies, tagged with the entity custom
@@ -605,7 +606,7 @@ pub struct Ctx<'a> {
 /// Re-creates `entity` at `dest` and removes the original; see the module docs for the order.
 /// Returns `true` when the mob now exists at the destination (or is queued for it) and the
 /// original is gone.
-pub fn recreate(ctx: &Ctx<'_>, entity: &Entity, cap: Captured, dest: &Dest, stats: &mut PhaseStats) -> bool {
+pub async fn recreate(ctx: &Ctx<'_>, entity: &Entity, cap: Captured, dest: &Dest, stats: &mut PhaseStats) -> bool {
     let Ctx { server, anchor, half, now } = *ctx;
     let old_id = entity.get_id();
     stats.calls(2);
@@ -621,7 +622,7 @@ pub fn recreate(ctx: &Ctx<'_>, entity: &Entity, cap: Captured, dest: &Dest, stat
     if loaded {
         // Spawn the copy first; the original is only removed once the copy exists.
         stats.calls(25);
-        let copy = spawn_copy(&target_world, cap, dest.pos, dest.yaw, dest.pitch);
+        let copy = spawn_copy(&target_world, cap, dest.pos, dest.yaw, dest.pitch).await;
         stats.calls(1);
         entity.remove();
         if still_exists(anchor, half, old_id, stats) {
@@ -637,7 +638,7 @@ pub fn recreate(ctx: &Ctx<'_>, entity: &Entity, cap: Captured, dest: &Dest, stat
     }
     // Destination not loaded: persist first, remove the original only afterwards.
     stats.calls(20);
-    let blob = to_blob(cap);
+    let blob = to_blob(cap).await;
     let queued = deferred::push(
         &dest.world,
         Action::SpawnEntity {
@@ -675,7 +676,7 @@ struct Watch {
 
 /// Tick phase: every 2 ticks, discovers mobs at the doors of portals that have a player near
 /// and transfers those that go through.
-pub fn tick(server: &Server, _budget: &mut Budget) {
+pub async fn tick(server: &Server, _budget: &mut Budget) {
     let now = state::current_tick();
     if !now.is_multiple_of(SCAN_INTERVAL_TICKS) {
         return;
@@ -693,7 +694,7 @@ pub fn tick(server: &Server, _budget: &mut Budget) {
         return;
     }
     let players = tick::cached_players(server);
-    let stats = run_phase(server, &players, now);
+    let stats = run_phase(server, &players, now).await;
     state::with_entity_transfer(|s| {
         s.last_mob_tick = now;
         s.last_mob_calls = stats.host_calls;
@@ -702,7 +703,7 @@ pub fn tick(server: &Server, _budget: &mut Budget) {
 
 /// Runs the phase for `players` at tick `now`. Split from [`tick`] so the selftest can feed
 /// synthetic snapshots and read the host-call count.
-pub fn run_phase(server: &Server, players: &[PlayerSnapshot], now: u64) -> PhaseStats {
+pub async fn run_phase(server: &Server, players: &[PlayerSnapshot], now: u64) -> PhaseStats {
     let mut stats = PhaseStats::default();
     if players.is_empty() {
         return stats;
@@ -722,7 +723,7 @@ pub fn run_phase(server: &Server, players: &[PlayerSnapshot], now: u64) -> Phase
         if budget_left == 0 {
             break;
         }
-        scan_watch(server, &watch, now, &mut budget_left, &mut stats);
+        scan_watch(server, &watch, now, &mut budget_left, &mut stats).await;
     }
     stats
 }
@@ -796,7 +797,7 @@ fn is_ignored_type(t: EntityType) -> bool {
     matches!(t, EntityType::Player | EntityType::Item | EntityType::ExperienceOrb)
 }
 
-fn scan_watch(server: &Server, watch: &Watch, now: u64, budget_left: &mut u32, stats: &mut PhaseStats) {
+async fn scan_watch(server: &Server, watch: &Watch, now: u64, budget_left: &mut u32, stats: &mut PhaseStats) {
     stats.calls(1);
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(watch.anchor.id)) else {
         return;
@@ -880,7 +881,7 @@ fn scan_watch(server: &Server, watch: &Watch, now: u64, budget_left: &mut u32, s
                 half,
                 now,
             };
-            if transfer_mob(&ctx, entity, door, width, &cfg.transfer, stats) {
+            if transfer_mob(&ctx, entity, door, width, &cfg.transfer, stats).await {
                 stats.transfers = stats.transfers.saturating_add(1);
             }
             break;
@@ -889,7 +890,7 @@ fn scan_watch(server: &Server, watch: &Watch, now: u64, budget_left: &mut u32, s
 }
 
 /// Moves one mob through `door`.
-fn transfer_mob(
+async fn transfer_mob(
     ctx: &Ctx<'_>,
     entity: &Entity,
     door: &Door,
@@ -911,7 +912,7 @@ fn transfer_mob(
     let Some(dest) = destination(ctx.server, entity, door, width, stats) else {
         return false;
     };
-    let Some(mut cap) = capture(entity) else {
+    let Some(mut cap) = capture(entity).await else {
         return false;
     };
     // The copy never leaves with a velocity that points back at the door it arrives through.
@@ -920,7 +921,7 @@ fn transfer_mob(
         Door::Interior { door, .. } => (door.door, false),
     };
     cap.props.velocity = wiaj_core::transfer::clamp_arrival_velocity(cap.props.velocity, face, arriving_inside);
-    let ok = recreate(ctx, entity, cap, &dest, stats);
+    let ok = recreate(ctx, entity, cap, &dest, stats).await;
     if ok {
         debug!("mob {type_key} went through a portal to {} {:?}", dest.world, dest.pos);
     }

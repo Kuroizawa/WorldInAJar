@@ -149,13 +149,13 @@ pub struct InteriorGenerator;
 impl ChunkGenerator for InteriorGenerator {
     /// Natural spawns fire no event (`pumpkin-workarounds.md` §7): the only control is the
     /// biome. `the_void` has empty spawn lists and no precipitation.
-    fn generate_biomes(&self, buffer: &mut ChunkBuffer) {
+    async fn generate_biomes(&self, buffer: ChunkBuffer) {
         if !MOB_SPAWNING.load(Ordering::Relaxed) {
             buffer.fill_biome(PluginBiome::TheVoid);
         }
     }
 
-    fn generate_noise(&self, buffer: &mut ChunkBuffer) {
+    async fn generate_noise(&self, buffer: ChunkBuffer) {
         let Some(barrier_state) = barrier_state_id() else {
             if !BARRIER_ERR_LOGGED.swap(true, Ordering::Relaxed) {
                 error!(
@@ -274,7 +274,7 @@ impl ChunkGenerator for InteriorGenerator {
                 buffer.fill_cuboid(lx0, fill.min[1], lz0, lx1, fill.max[1], lz1, barrier_state);
             }
 
-            content::generate(geo, *jar_id, cx, cz, buffer);
+            content::generate(geo, *jar_id, cx, cz, &buffer);
             // Shell and content were written while the jar existed: the chunk is materialized
             // (queued under a brief lock; persisted by the tick loop, no I/O here).
             if complete {

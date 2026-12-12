@@ -10,7 +10,7 @@
 //! off hand); no hand memory is needed.
 
 use pumpkin_plugin_api::common::Hand;
-use pumpkin_plugin_api::events::{BlockPlaceEvent, EventData, EventHandler, EventPriority};
+use pumpkin_plugin_api::events::{BlockPlaceEvent, EventHandler, EventPriority};
 use pumpkin_plugin_api::world::BlockPos;
 use pumpkin_plugin_api::{Context, ItemStack, Player, Server, World};
 use tracing::debug;
@@ -33,20 +33,17 @@ pub fn register_events(context: &Context) -> Result<(), String> {
             JarPlaceHandler,
             EventPriority::Highest,
             true,
-        )
-        .map(|_| ())
-        .map_err(|err| format!("Failed to register JarPlaceHandler: {err}"))
+        );
+    Ok(())
 }
 
 struct JarPlaceHandler;
 
 // UPSTREAM V3: place event has no hand/item/against position (missing)
 impl EventHandler<BlockPlaceEvent> for JarPlaceHandler {
-    fn handle(
-        &self,
-        server: Server,
-        event: EventData<BlockPlaceEvent>,
-    ) -> EventData<BlockPlaceEvent> {
+    async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, BlockPlaceEvent>) {
+        let Ok(event) = wiaj_event.get() else { return };
+        let wiaj_out: BlockPlaceEvent = async move {
         // The temporary barrel of `drop::drop_stack` is never a jar block; neither are the writes
         // of the cell materialization.
         if crate::interior::materialize::is_writing()
@@ -73,32 +70,35 @@ impl EventHandler<BlockPlaceEvent> for JarPlaceHandler {
         if event.cancelled {
             return event;
         }
-        let event = handle_glass(&server, event);
+        let event = handle_glass(&server, event).await;
         if event.cancelled {
             // The client already predicted the placement and took one item off its own stack;
             // the host does not correct that for a cancelled event (its stack is unchanged, so it
             // syncs nothing): without this the jar looks gone until the slot is touched.
-            resync_hands(&event.player);
+            resync_hands(&event.player).await;
         }
         event
+    }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
     }
 }
 
 /// Sends the server's content of both hands to the client again (no change on the server).
-fn resync_hands(player: &Player) {
+async fn resync_hands(player: &Player) {
     for hand in [Hand::Right, Hand::Left] {
         let stack = player.get_item_in_hand(hand);
-        player.set_item_in_hand(hand, stack);
+        player.set_item_in_hand(hand, stack).await;
     }
 }
 
-fn handle_glass(server: &Server, mut event: EventData<BlockPlaceEvent>) -> EventData<BlockPlaceEvent> {
+async fn handle_glass(server: &Server, mut event: BlockPlaceEvent) -> BlockPlaceEvent {
     let placed_pos = [event.block_pos.x, event.block_pos.y, event.block_pos.z];
 
     // Step 2 (before step 1's world lookup, which only matters once previews exist): the jar
     // item must be in a hand and its block must be the placed block. Plain glass returns here
     // after at most two hand reads.
-    let Some(stack) = find_placed_jar_hand(&event.player) else {
+    let Some(stack) = find_placed_jar_hand(&event.player).await else {
         if hooks::preview::active() {
             let world_name = crate::worlds::key_of(&event.player.get_world());
             hooks::preview::transport_block(&world_name, placed_pos);
@@ -107,10 +107,10 @@ fn handle_glass(server: &Server, mut event: EventData<BlockPlaceEvent>) -> Event
     };
     // Plan 12 D: a copy of the jar's item made before the jar was recalled is refused and
     // deleted (the placement is cancelled, so the host does not consume it itself).
-    let class = items::classify(&stack);
+    let class = items::classify(&stack).await;
     if let (JarClass::Stale(id), Some(refusal)) = (class, items::placement_refusal(class)) {
         event.cancelled = true;
-        remove_stale_from_hands(&event.player, id);
+        remove_stale_from_hands(&event.player, id).await;
         text::send_player(&event.player, refusal);
         return event;
     }
@@ -121,17 +121,17 @@ fn handle_glass(server: &Server, mut event: EventData<BlockPlaceEvent>) -> Event
     hooks::preview::transport_block(&world_name, placed_pos);
 
     // Step 3: decode item assembly.
-    let Some(mut assembly) = items::jar_assembly(&stack) else {
+    let Some(mut assembly) = items::jar_assembly(&stack).await else {
         event.cancelled = true;
         text::send_player(&event.player, msg::INVALID_ASSEMBLY);
         return event;
     };
 
     // Step 4: item scale (clamped 8..=256).
-    let mut scale = items::jar_scale(&stack);
+    let mut scale = items::jar_scale(&stack).await;
 
     // Step 5: record bound to the item id, if the repository knows it.
-    let stored_id = items::jar_id(&stack);
+    let stored_id = items::jar_id(&stack).await;
     let existing_jar: Option<JarRecord> =
         stored_id.and_then(|id| state::with_repo(|r| r.by_id(id).cloned()).flatten());
     if let Some(id) = stored_id {
@@ -179,7 +179,7 @@ fn handle_glass(server: &Server, mut event: EventData<BlockPlaceEvent>) -> Event
         text::send_player(&event.player, msg::STORAGE_UNAVAILABLE);
         return event;
     }
-    let item_name = items::effective_custom_name(&stack, &assembly);
+    let item_name = items::effective_custom_name(&stack, &assembly).await;
     let player_id = state::player_id_from_uuid(event.player.get_id());
 
     let placed_jar = match existing_jar {
@@ -228,13 +228,13 @@ fn handle_glass(server: &Server, mut event: EventData<BlockPlaceEvent>) -> Event
 
     // Step 13: glass footprint (no physics). The block the player placed is written by the host
     // right after this uncancelled event, so it is skipped; `IntegrityJar` verifies next tick.
-    place_footprint(&world, &world_name, &placed_jar, Some(placed_pos));
+    place_footprint(&world, &world_name, &placed_jar, Some(placed_pos)).await;
     tick::run_later(1, Job::IntegrityJar(placed_jar.id()));
 
     // Step 14: the interior is generator-built (no async build): run the callback hooks now.
     hooks::preview::invalidate(placed_jar.id());
     hooks::preview::refresh(placed_jar.id());
-    hooks::spectator::placed(server, placed_jar.id());
+    hooks::spectator::placed(server, placed_jar.id()).await;
     // A placed jar has no carrier any more (spec03 §B.12 anchor table, plan 07 C1).
     crate::carrier::note_placed(placed_jar.id());
 
@@ -263,22 +263,22 @@ fn sync_name(
 }
 
 /// Deletes every stale copy of jar `jar` from the two hands.
-fn remove_stale_from_hands(player: &Player, jar: wiaj_core::ids::JarId) {
+async fn remove_stale_from_hands(player: &Player, jar: wiaj_core::ids::JarId) {
     for hand in [Hand::Right, Hand::Left] {
         if let Some(stack) = player.get_item_in_hand(hand)
-            && items::classify(&stack) == JarClass::Stale(jar)
+            && items::classify(&stack).await == JarClass::Stale(jar)
         {
-            player.set_item_in_hand(hand, None);
+            player.set_item_in_hand(hand, None).await;
         }
     }
 }
 
 /// Main hand first, then off hand: the first stack that is a jar whose item is glass.
-fn find_placed_jar_hand(player: &Player) -> Option<ItemStack> {
+async fn find_placed_jar_hand(player: &Player) -> Option<ItemStack> {
     for hand in [Hand::Right, Hand::Left] {
         if let Some(stack) = player.get_item_in_hand(hand)
-            && items::normalized_item_key(&stack) == "glass"
-            && items::is_jar(&stack)
+            && items::normalized_item_key(&stack).await == "glass"
+            && items::is_jar(&stack).await
         {
             return Some(stack);
         }
@@ -333,7 +333,7 @@ fn can_place_footprint(
 }
 
 /// `placeFootprint(jar, GLASS)` (spec03 §A.3 step 13).
-fn place_footprint(world: &World, world_name: &str, jar: &JarRecord, skip: Option<[i32; 3]>) {
+async fn place_footprint(world: &World, world_name: &str, jar: &JarRecord, skip: Option<[i32; 3]>) {
     let glass = palette::glass_state_id();
     for pos in footprint_cells(jar.outside_origin(), jar.assembly()) {
         if Some(pos) != skip
@@ -348,7 +348,7 @@ fn place_footprint(world: &World, world_name: &str, jar: &JarRecord, skip: Optio
                 },
                 id,
                 no_physics_flags(),
-            );
+            ).await;
         }
         hooks::preview::transport_block(world_name, pos);
     }

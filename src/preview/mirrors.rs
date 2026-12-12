@@ -830,7 +830,7 @@ fn fetch_handles(
 /// Spawns an NPC of `etype` in `world_name`: tagged, no gravity, invulnerable, silent, AI off,
 /// scaled. Returns the handle (valid for this call frame only).
 #[allow(clippy::too_many_arguments)]
-fn spawn_npc(
+async fn spawn_npc(
     server: &Server,
     world_name: &str,
     etype: EntityType,
@@ -841,8 +841,8 @@ fn spawn_npc(
     cap_calls: &mut u64,
 ) -> Option<Entity> {
     let world = crate::worlds::by_key(server, world_name)?;
-    let entity = world.spawn_entity(etype, (pos[0], pos[1], pos[2]));
-    entity.set_string(TAG_NAMESPACE, TAG_KEY, tag);
+    let entity = world.spawn_entity(etype, (pos[0], pos[1], pos[2])).await;
+    entity.set_string(TAG_NAMESPACE, TAG_KEY, tag).await;
     entity.set_has_gravity(false);
     entity.set_invulnerable(true);
     entity.set_silent(true);
@@ -858,16 +858,16 @@ fn spawn_npc(
     Some(entity)
 }
 
-fn slot_signature(stack: Option<&pumpkin_plugin_api::ItemStack>) -> String {
+async fn slot_signature(stack: Option<&pumpkin_plugin_api::ItemStack>) -> String {
     match stack {
-        Some(s) if !crate::items::is_empty_stack(Some(s)) => format!("{}x{}", s.get_registry_key(), s.get_count()),
+        Some(s) if !crate::items::is_empty_stack(Some(s)).await => format!("{}x{}", s.get_registry_key().await, s.get_count().await),
         _ => String::new(),
     }
 }
 
 /// Copies the visible state of a real player onto its mannequin: name, flags and (when changed)
 /// equipment. Returns the new `(equipment signature, flags)`.
-fn apply_player_props(
+async fn apply_player_props(
     player: &Player,
     mirror: &Entity,
     name: &str,
@@ -888,7 +888,7 @@ fn apply_player_props(
     if flags != old_flags || old_equip.is_empty() {
         mirror.set_sneaking(flags & 1 != 0);
         mirror.set_fall_flying(flags & 2 != 0);
-        mirror.set_swimming(flags & 4 != 0);
+        mirror.set_swimming(flags & 4 != 0).await;
         mirror.set_invisible(flags & 8 != 0);
         mirror.set_glowing(flags & 16 != 0);
         mirror.set_sprinting(flags & 32 != 0);
@@ -904,17 +904,20 @@ fn apply_player_props(
         (EquipmentSlot::Head, player.get_inventory_item(39)),
     ];
     *cap_calls = cap_calls.saturating_add(8);
-    let sig = reads
-        .iter()
-        .map(|(_, s)| slot_signature(s.as_ref()))
-        .collect::<Vec<_>>()
-        .join("|");
+    let mut sigs = Vec::with_capacity(reads.len());
+    for (_, s) in &reads {
+        sigs.push(slot_signature(s.as_ref()).await);
+    }
+    let sig = sigs.join("|");
     if sig != old_equip
         && let Some(living) = mirror.as_living()
     {
         for (slot, stack) in reads {
-            let stack = stack.filter(|s| !crate::items::is_empty_stack(Some(s)));
-            living.set_equipment(slot, stack);
+            let stack = match stack {
+                Some(s) if !crate::items::is_empty_stack(Some(&s)).await => Some(s),
+                _ => None,
+            };
+            living.set_equipment(slot, stack).await;
         }
         *cap_calls = cap_calls.saturating_add(7);
     }
@@ -931,7 +934,7 @@ fn read_skin(player: &Player, cap_calls: &mut u64) -> Option<Skin> {
 
 /// Creates the mirror of `src` for `act`. `handle` is the live source entity for a mob.
 #[allow(clippy::too_many_arguments)]
-fn create_mirror(
+async fn create_mirror(
     server: &Server,
     act: &Activity,
     src: &Src,
@@ -947,7 +950,7 @@ fn create_mirror(
         SrcKind::Player { id, name } => (EntityType::Mannequin, Kind::Player { id: *id, name: name.clone() }),
         SrcKind::Mob { entity_id, etype } => (*etype, Kind::Mob { entity_id: *entity_id }),
     };
-    let Some(entity) = spawn_npc(server, &world_name, etype, want.pos, want, scale, &tag, cap_calls) else {
+    let Some(entity) = spawn_npc(server, &world_name, etype, want.pos, want, scale, &tag, cap_calls).await else {
         return false;
     };
     let uuid = uuid_pair(entity.get_uuid());
@@ -959,7 +962,7 @@ fn create_mirror(
         (SrcKind::Player { id, name }, _) => {
             *cap_calls = cap_calls.saturating_add(2);
             if let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(*id)) {
-                let (sig, flags) = apply_player_props(&player, &entity, name, act.dir, "", 0, cap_calls);
+                let (sig, flags) = apply_player_props(&player, &entity, name, act.dir, "", 0, cap_calls).await;
                 equip_sig = sig;
                 flags_sig = flags;
                 if state::config().preview.markers.skins {
@@ -971,9 +974,9 @@ fn create_mirror(
             }
         }
         (SrcKind::Mob { .. }, Some(source)) => {
-            if let Some(cap) = mobs::capture(source) {
+            if let Some(cap) = mobs::capture(source).await {
                 *cap_calls = cap_calls.saturating_add(40);
-                mobs::apply(&entity, &cap.props, cap.equipment, want.yaw, want.pitch);
+                mobs::apply(&entity, &cap.props, cap.equipment, want.yaw, want.pitch).await;
                 // The mirror is a decoration: keep it inert whatever the source did.
                 entity.set_has_gravity(false);
                 entity.set_invulnerable(true);
@@ -1085,7 +1088,7 @@ struct MoveJob {
 
 /// Tick phase: creates, moves, refreshes and removes mirrors of the active directions. With no
 /// viewer anywhere (and no mirror alive) it returns before any host call.
-pub fn tick(server: &Server, _budget: &mut Budget) {
+pub async fn tick(server: &Server, _budget: &mut Budget) {
     let now = state::current_tick();
     let acts = activities();
     let alive = state::with_mirrors(|m| !m.mirrors.is_empty() || !m.sleepers.is_empty()).unwrap_or(false);
@@ -1129,7 +1132,7 @@ pub fn tick(server: &Server, _budget: &mut Budget) {
         step_demo(now, &mut candidates);
     }
     for act in &acts {
-        step_activity(server, act, &players, &by_id, now, reconcile, &mut call_count, &mut candidates);
+        step_activity(server, act, &players, &by_id, now, reconcile, &mut call_count, &mut candidates).await;
     }
 
     // 3. Movement: the round-robin window of at most 128 updates.
@@ -1145,12 +1148,12 @@ pub fn tick(server: &Server, _budget: &mut Budget) {
                 jobs.push(job);
             }
         }
-        apply_moves(server, &players, jobs, &mut call_count);
+        apply_moves(server, &players, jobs, &mut call_count).await;
     }
 
     // 4. Properties, skins, sweep, registry.
-    refresh_props(server, &acts, &players, now, &mut call_count);
-    send_skins(server, &acts, now, &mut call_count);
+    refresh_props(server, &acts, &players, now, &mut call_count).await;
+    send_skins(server, &acts, now, &mut call_count).await;
     if now.saturating_sub(state::with_mirrors(|m| m.last_sweep).unwrap_or(0)) >= SWEEP_TICKS {
         state::with_mirrors(|m| m.last_sweep = now);
         sweep(server, &players, &mut call_count);
@@ -1212,7 +1215,7 @@ fn step_demo(now: u64, out: &mut Vec<MoveJob>) {
 /// `/jar selftest mirror_demo`: spawns a miniature cow 2 blocks east of the first online player,
 /// moves it for [`DEMO_TICKS`] ticks through the real move path (anchored query, teleport) and
 /// removes it through the real stale-removal path. The bot scenario `mirrors_mobs` watches it.
-pub fn start_demo(server: &Server) -> Result<(), String> {
+pub async fn start_demo(server: &Server) -> Result<(), String> {
     let players = tick::cached_players(server);
     let snap = players.first().ok_or("no player online")?;
     let origin = [snap.pos[0] + 2.0, snap.pos[1], snap.pos[2]];
@@ -1234,7 +1237,7 @@ pub fn start_demo(server: &Server) -> Result<(), String> {
         &uuid_hex(key.source),
         &mut c,
     )
-    .ok_or("could not spawn the demo mirror")?;
+    .await.ok_or("could not spawn the demo mirror")?;
     entity.set_custom_name(TextComponent::text("Mirror demo"));
     entity.set_custom_name_visible(true);
     let uuid = uuid_pair(entity.get_uuid());
@@ -1289,7 +1292,7 @@ fn may_create(now: u64) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn step_activity(
+async fn step_activity(
     server: &Server,
     act: &Activity,
     players: &[PlayerSnapshot],
@@ -1353,7 +1356,7 @@ fn step_activity(
             state::with_mirrors(|m| m.mirrors.keys().copied().collect()).unwrap_or_default();
         for s in &want_players {
             if !existing.contains(&s.key) && may_create(now) {
-                create_mirror(server, act, s, None, now, cap_calls);
+                create_mirror(server, act, s, None, now, cap_calls).await;
             }
         }
         for &i in &want_mobs {
@@ -1361,7 +1364,7 @@ fn step_activity(
                 && !existing.contains(&e.src.key)
                 && may_create(now)
             {
-                create_mirror(server, act, &e.src, Some(&e.entity), now, cap_calls);
+                create_mirror(server, act, &e.src, Some(&e.entity), now, cap_calls).await;
             }
         }
         player_srcs = Vec::new();
@@ -1421,7 +1424,7 @@ fn step_activity(
     }
 }
 
-fn apply_moves(server: &Server, players: &[PlayerSnapshot], jobs: Vec<MoveJob>, cap_calls: &mut u64) {
+async fn apply_moves(server: &Server, players: &[PlayerSnapshot], jobs: Vec<MoveJob>, cap_calls: &mut u64) {
     let mut by_world: HashMap<String, Vec<MoveJob>> = HashMap::new();
     for j in jobs {
         by_world.entry(j.world.clone()).or_default().push(j);
@@ -1439,7 +1442,7 @@ fn apply_moves(server: &Server, players: &[PlayerSnapshot], jobs: Vec<MoveJob>, 
             let Some(world) = crate::worlds::by_key(server, &world_name) else {
                 continue;
             };
-            entity.teleport((job.want.pos[0], job.want.pos[1], job.want.pos[2]), world);
+            entity.teleport((job.want.pos[0], job.want.pos[1], job.want.pos[2]), world).await;
             *cap_calls = cap_calls.saturating_add(2);
             let rot = (job.want.yaw, job.want.pitch);
             if job.from_rot.is_none_or(|r| r.0.to_bits() != rot.0.to_bits() || r.1.to_bits() != rot.1.to_bits()) {
@@ -1473,7 +1476,7 @@ fn apply_moves(server: &Server, players: &[PlayerSnapshot], jobs: Vec<MoveJob>, 
 
 /// Refreshes the properties of up to [`PROPS_PER_TICK`] due mirrors (equipment, flags, name,
 /// skin texture of players; everything `transfer::mobs` can capture for mobs).
-fn refresh_props(server: &Server, acts: &[Activity], players: &[PlayerSnapshot], now: u64, cap_calls: &mut u64) {
+async fn refresh_props(server: &Server, acts: &[Activity], players: &[PlayerSnapshot], now: u64, cap_calls: &mut u64) {
     struct Due {
         key: MirrorKey,
         world: String,
@@ -1532,7 +1535,7 @@ fn refresh_props(server: &Server, acts: &[Activity], players: &[PlayerSnapshot],
                     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(*id)) else {
                         continue;
                     };
-                    let (sig, flags) = apply_player_props(&player, mirror, name, dir, &d.equip, d.flags, cap_calls);
+                    let (sig, flags) = apply_player_props(&player, mirror, name, dir, &d.equip, d.flags, cap_calls).await;
                     let skin = (skins_on && d.skin_due).then(|| read_skin(&player, cap_calls)).flatten();
                     state::with_mirrors(|m| {
                         if let Some(mir) = m.mirrors.get_mut(&d.key) {
@@ -1556,11 +1559,11 @@ fn refresh_props(server: &Server, acts: &[Activity], players: &[PlayerSnapshot],
                     let src_targets = [(*entity_id, d.pos)];
                     let src = fetch_handles(server, players, &src_world, &src_targets, cap_calls);
                     if let Some(source) = src.get(entity_id)
-                        && let Some(cap) = mobs::capture(source)
+                        && let Some(cap) = mobs::capture(source).await
                     {
                         *cap_calls = cap_calls.saturating_add(40);
                         let (yaw, pitch) = (mirror.get_yaw(), mirror.get_pitch());
-                        mobs::apply(mirror, &cap.props, cap.equipment, yaw, pitch);
+                        mobs::apply(mirror, &cap.props, cap.equipment, yaw, pitch).await;
                         mirror.set_has_gravity(false);
                         mirror.set_invulnerable(true);
                         mirror.set_silent(true);
@@ -1580,21 +1583,21 @@ fn refresh_props(server: &Server, acts: &[Activity], players: &[PlayerSnapshot],
 // ---------------------------------------------------------------------------------------------
 
 // UPSTREAM E3: mannequin skin: own metadata packet (core now has a profile; command route untested)
-fn send_profile(java: &JavaPlayer, entity_id: u32, name: &str, player: PlayerId, skin: &Skin) -> bool {
+async fn send_profile(java: &JavaPlayer, entity_id: u32, name: &str, player: PlayerId, skin: &Skin) -> bool {
     let Ok(id) = i32::try_from(entity_id) else {
         return false;
     };
     let Some(spec) = ProfileSpec::new(name, player_pair(player), &skin.value, skin.signature.as_deref()) else {
         return false;
     };
-    java.send_packet(&ClientboundPacket::CSetEntityMetadata(CSetEntityMetadata {
+    java.send_packet(ClientboundPacket::CSetEntityMetadata(CSetEntityMetadata {
         entity_id: id,
         metadata: mannequin_skin_metadata(&spec),
-    }));
+    })).await;
     true
 }
 
-fn send_skins(server: &Server, acts: &[Activity], now: u64, cap_calls: &mut u64) {
+async fn send_skins(server: &Server, acts: &[Activity], now: u64, cap_calls: &mut u64) {
     if !state::config().preview.markers.skins {
         return;
     }
@@ -1673,7 +1676,7 @@ fn send_skins(server: &Server, acts: &[Activity], now: u64, cap_calls: &mut u64)
             });
             if let Some(java) = java {
                 *cap_calls = cap_calls.saturating_add(1);
-                send_profile(java, item.entity_id, &item.name, item.player, &item.skin);
+                send_profile(java, item.entity_id, &item.name, item.player, &item.skin).await;
             }
         }
     }
@@ -1767,7 +1770,7 @@ fn calls_note(n: u64) {
 
 /// Spawns a sleeping body of `player` at `pos` in `world_name`: a mannequin at scale 1 with pitch
 /// 90 that is never updated afterwards. Returns whether it was created.
-fn spawn_sleeper(server: &Server, player: PlayerId, name: &str, world_name: &str, pos: [f64; 3], yaw: f32) -> bool {
+async fn spawn_sleeper(server: &Server, player: PlayerId, name: &str, world_name: &str, pos: [f64; 3], yaw: f32) -> bool {
     wake(server, player);
     let pose = Pose {
         pos,
@@ -1776,7 +1779,7 @@ fn spawn_sleeper(server: &Server, player: PlayerId, name: &str, world_name: &str
     };
     let tag = uuid_hex(player_pair(player));
     let mut c = 0u64;
-    let Some(entity) = spawn_npc(server, world_name, EntityType::Mannequin, pos, pose, 1.0, &tag, &mut c) else {
+    let Some(entity) = spawn_npc(server, world_name, EntityType::Mannequin, pos, pose, 1.0, &tag, &mut c).await else {
         return false;
     };
     let uuid = uuid_pair(entity.get_uuid());
@@ -1784,7 +1787,7 @@ fn spawn_sleeper(server: &Server, player: PlayerId, name: &str, world_name: &str
     let mut skin = None;
     if let Some(p) = server.get_player_by_uuid(state::uuid_from_player_id(player)) {
         // The body keeps what the player looked like when it lay down.
-        let _ = apply_player_props(&p, &entity, name, Dir::Out, "", 0, &mut c);
+        let _ = apply_player_props(&p, &entity, name, Dir::Out, "", 0, &mut c).await;
         if state::config().preview.markers.skins {
             skin = read_skin(&p, &mut c);
         }
@@ -1814,19 +1817,19 @@ fn spawn_sleeper(server: &Server, player: PlayerId, name: &str, world_name: &str
 }
 
 /// `sleepInside`: the sleeping body of `player` inside jar `jar` at `pos` (interior world).
-pub fn sleep_inside(server: &Server, player: PlayerId, name: &str, _jar: JarId, pos: [f64; 3], yaw: f32) -> bool {
-    spawn_sleeper(server, player, name, &world::world_name(), pos, yaw)
+pub async fn sleep_inside(server: &Server, player: PlayerId, name: &str, _jar: JarId, pos: [f64; 3], yaw: f32) -> bool {
+    spawn_sleeper(server, player, name, &world::world_name(), pos, yaw).await
 }
 
 /// `sleepOutside`: the sleeping body of `player` in the outside world `world_name` at `pos`.
-pub fn sleep_outside(server: &Server, player: PlayerId, name: &str, world_name: &str, pos: [f64; 3], yaw: f32) -> bool {
-    spawn_sleeper(server, player, name, world_name, pos, yaw)
+pub async fn sleep_outside(server: &Server, player: PlayerId, name: &str, world_name: &str, pos: [f64; 3], yaw: f32) -> bool {
+    spawn_sleeper(server, player, name, world_name, pos, yaw).await
 }
 
 /// `moveSleeper`: re-creates the body of `player` at the new place (a body is never teleported:
 /// it may change world).
-pub fn move_sleeper(server: &Server, player: PlayerId, name: &str, world_name: &str, pos: [f64; 3], yaw: f32) -> bool {
-    spawn_sleeper(server, player, name, world_name, pos, yaw)
+pub async fn move_sleeper(server: &Server, player: PlayerId, name: &str, world_name: &str, pos: [f64; 3], yaw: f32) -> bool {
+    spawn_sleeper(server, player, name, world_name, pos, yaw).await
 }
 
 /// `wake`: removes the sleeping body of `player` (if any).
@@ -1880,7 +1883,7 @@ pub fn sleeper_count() -> usize {
 /// result is read back: tag, scale attribute `1/S`, no gravity, invulnerable, silent, AI off,
 /// copied name, mapped position, registry entry, `is_mirror`; then moved, then removed.
 /// Returns the number of host calls the move and the removal were counted with.
-pub fn selftest_cycle(server: &Server) -> Result<(u64, u64), String> {
+pub async fn selftest_cycle(server: &Server) -> Result<(u64, u64), String> {
     use wiaj_core::assembly::JarAssembly;
     use wiaj_core::face::Face;
     use wiaj_core::record::JarRecord;
@@ -1912,7 +1915,7 @@ pub fn selftest_cycle(server: &Server) -> Result<(u64, u64), String> {
         cell_min: [7000, 100, 7000],
         viewers: Vec::new(),
     };
-    let source = world.spawn_entity(EntityType::Cow, (7016.0, 101.0, 7016.0));
+    let source = world.spawn_entity(EntityType::Cow, (7016.0, 101.0, 7016.0)).await;
     source.set_custom_name(TextComponent::text("Selftest cow"));
     source.set_custom_name_visible(true);
     let source_id = source.get_id();
@@ -1933,12 +1936,12 @@ pub fn selftest_cycle(server: &Server) -> Result<(u64, u64), String> {
             pitch: 5.0,
         },
     };
-    let result = (|| -> Result<(u64, u64), String> {
+    let result: Result<(u64, u64), String> = async {
         let mut c = 0u64;
         if is_mirror(&source) {
             return Err("the source cow already carries the mirror tag".into());
         }
-        if !create_mirror(server, &act, &src, Some(&source), state::current_tick(), &mut c) {
+        if !create_mirror(server, &act, &src, Some(&source), state::current_tick(), &mut c).await {
             return Err("create_mirror failed".into());
         }
         let (mid, muuid) = state::with_mirrors(|m| m.mirrors.get(&key).map(|x| (x.entity_id, x.uuid)))
@@ -1958,8 +1961,8 @@ pub fn selftest_cycle(server: &Server) -> Result<(u64, u64), String> {
         if !is_mirror(&m) || !crate::transfer::mobs::is_plugin_entity(&m) {
             return Err("the mirror is not recognized as a plugin entity".into());
         }
-        if m.get_string(TAG_NAMESPACE, TAG_KEY) != Some(uuid_hex(key.source)) {
-            return Err(format!("tag {:?}", m.get_string(TAG_NAMESPACE, TAG_KEY)));
+        if m.get_string(TAG_NAMESPACE, TAG_KEY).await != Some(uuid_hex(key.source)) {
+            return Err(format!("tag {:?}", m.get_string(TAG_NAMESPACE, TAG_KEY).await));
         }
         if m.has_gravity() || !m.is_invulnerable() || !m.is_silent() {
             return Err(format!(
@@ -1999,7 +2002,7 @@ pub fn selftest_cycle(server: &Server) -> Result<(u64, u64), String> {
             from_rot: Some((want.yaw, want.pitch)),
         };
         let mut move_calls = 0u64;
-        apply_moves(server, &[], vec![job], &mut move_calls);
+        apply_moves(server, &[], vec![job], &mut move_calls).await;
         let m = find(mid).ok_or("the mirror vanished while moving")?;
         let p = m.get_position();
         let want2 = map_pose(&act, moved);
@@ -2022,10 +2025,11 @@ pub fn selftest_cycle(server: &Server) -> Result<(u64, u64), String> {
             return Err("the source was removed together with its mirror".into());
         }
         Ok((move_calls, rm_calls))
-    })();
+    }
+    .await;
     // Clean up whatever is left, whatever happened.
     for e in world.get_entities() {
-        if e.get_id() == source_id || (is_mirror(&e) && e.get_string(TAG_NAMESPACE, TAG_KEY) == Some(uuid_hex(key.source))) {
+        if e.get_id() == source_id || (is_mirror(&e) && e.get_string(TAG_NAMESPACE, TAG_KEY).await == Some(uuid_hex(key.source))) {
             e.remove();
         }
     }

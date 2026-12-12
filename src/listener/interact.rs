@@ -11,7 +11,7 @@
 
 use pumpkin_plugin_api::common::{GameMode, Hand};
 use pumpkin_plugin_api::events::{
-    EventData, EventHandler, EventPriority, InteractAction, PlayerInteractEvent,
+    EventHandler, EventPriority, PlayerInteractEvent,
 };
 use pumpkin_plugin_api::{BlockDirection, Context, ItemStack, Player, Server};
 use tracing::debug;
@@ -43,21 +43,18 @@ pub fn register_events(context: &Context) -> Result<(), String> {
             JarInteractHandler,
             EventPriority::Highest,
             true,
-        )
-        .map(|_| ())
-        .map_err(|err| format!("Failed to register JarInteractHandler: {err}"))
+        );
+    Ok(())
 }
 
 struct JarInteractHandler;
 
 // UPSTREAM V1: interact event has no face/hand/item, 1-4 per click: ray trace + per-tick dedupe (missing)
 impl EventHandler<PlayerInteractEvent> for JarInteractHandler {
-    fn handle(
-        &self,
-        server: Server,
-        mut event: EventData<PlayerInteractEvent>,
-    ) -> EventData<PlayerInteractEvent> {
-        if !matches!(event.action, InteractAction::RightClickBlock) || event.cancelled {
+    async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerInteractEvent>) {
+        let Ok(mut event) = wiaj_event.get() else { return };
+        let wiaj_out: PlayerInteractEvent = async move {
+        if !matches!(event.action, pumpkin_plugin_api::events_wit::InteractAction::RightClickBlock) || event.cancelled {
             return event;
         }
         let Some(clicked) = event.clicked_pos else {
@@ -103,10 +100,13 @@ impl EventHandler<PlayerInteractEvent> for JarInteractHandler {
             return event;
         }
 
-        let cancel = process_click(&server, &event.player, player_id, pos, &candidates, exit_jar);
+        let cancel = process_click(&server, &event.player, player_id, pos, &candidates, exit_jar).await;
         remember_click(player_id, tick, cancel);
         event.cancelled |= cancel;
         event
+    }
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
     }
 }
 
@@ -136,7 +136,7 @@ pub(crate) fn forget_click(player: PlayerId) {
 
 /// Resolves the context, decides (pure) and performs the decided action.
 /// Returns whether the event must be cancelled.
-fn process_click(
+async fn process_click(
     server: &Server,
     player: &Player,
     player_id: PlayerId,
@@ -168,13 +168,13 @@ fn process_click(
     if let Some(j) = jar.as_ref() {
         // E4: main hand only, read lazily (the click concerns a jar).
         held_stack = player.get_item_in_hand(Hand::Right);
-        held = classify_held(held_stack.as_ref());
+        held = classify_held(held_stack.as_ref()).await;
         sneaking = player.as_entity().is_sneaking();
         jar_ready = !hooks::is_reserved(j.id());
         clicked_portal = is_portal_click(j, face, pos);
     }
 
-    let has_enter_permission = !clicked_portal || permissions::has(player, perm::ENTER);
+    let has_enter_permission = !clicked_portal || permissions::has(player, perm::ENTER).await;
     let interior_built = !clicked_portal || interior::ready();
     let inside_jar_placed = exit_inside.as_ref().is_none_or(JarRecord::placed);
     let on_exit_wall = exit_inside.is_some();
@@ -207,11 +207,11 @@ fn process_click(
         "interact {pos:?} face={} sneaking={sneaking} held={held:?} -> {decision:?}",
         face.name()
     );
-    apply_decision(server, player, decision, jar.as_ref(), pos, face, held_stack);
+    apply_decision(server, player, decision, jar.as_ref(), pos, face, held_stack).await;
     decision.should_cancel()
 }
 
-fn apply_decision(
+async fn apply_decision(
     server: &Server,
     player: &Player,
     decision: ClickDecision,
@@ -233,22 +233,22 @@ fn apply_decision(
         }
         ClickDecision::Enter => {
             if let Some(j) = jar {
-                interior::enter(server, player, j);
+                interior::enter(server, player, j).await;
             }
         }
         ClickDecision::RemovePortal => {
             if let Some(j) = jar {
-                remove_portal(server, player, j, pos);
+                remove_portal(server, player, j, pos).await;
             }
         }
         ClickDecision::InstallPortal => {
             if let Some(j) = jar {
-                install_portal(player, j, pos, face);
+                install_portal(player, j, pos, face).await;
             }
         }
         ClickDecision::Attach => {
             if let (Some(j), Some(stack)) = (jar, held_stack.as_ref()) {
-                listener::attach::attach(server, player, j, pos, face, stack);
+                listener::attach::attach(server, player, j, pos, face, stack).await;
             }
         }
         ClickDecision::ExitCarried => {
@@ -256,7 +256,7 @@ fn apply_decision(
             if let Some(inside) = interior::sync_player_now(server, player)
                 && !inside.placed()
             {
-                match hooks::spectator::try_start(server, player, &inside) {
+                match hooks::spectator::try_start(server, player, &inside).await {
                     SpectatorStart::Started => return,
                     SpectatorStart::Unavailable => {
                         text::send_player(player, msg::SPECTATOR_NOT_AVAILABLE);
@@ -265,38 +265,38 @@ fn apply_decision(
                     SpectatorStart::NoCarrier => {}
                 }
             }
-            exit_now(server, player);
+            exit_now(server, player).await;
         }
         ClickDecision::ExitClogged | ClickDecision::ExitPlaced => {
             let _ = interior::sync_player_now(server, player);
-            exit_now(server, player);
+            exit_now(server, player).await;
         }
     }
 }
 
-fn exit_now(server: &Server, player: &Player) {
-    match interior::exit(server, player) {
+async fn exit_now(server: &Server, player: &Player) {
+    match interior::exit(server, player).await {
         interior::ExitResult::Clogged => text::send_player(player, msg::DOOR_CLOGGED),
         interior::ExitResult::NotReady => text::send_player(player, msg::JAR_NOT_READY),
         interior::ExitResult::Exited | interior::ExitResult::NotInside => {}
     }
 }
 
-fn classify_held(stack: Option<&ItemStack>) -> HeldItemKind {
+async fn classify_held(stack: Option<&ItemStack>) -> HeldItemKind {
     let Some(s) = stack else {
         return HeldItemKind::Empty;
     };
-    if items::is_empty_stack(Some(s)) {
+    if items::is_empty_stack(Some(s)).await {
         HeldItemKind::Empty
-    } else if items::is_jar(s) {
+    } else if items::is_jar(s).await {
         // Plan 12 D: an older copy of a recalled jar is inert (it is refused and deleted when
         // placed): it must not combine with another jar as if it were a blank one.
-        if matches!(items::classify(s), JarClass::Stale(_)) {
+        if matches!(items::classify(s).await, JarClass::Stale(_)) {
             HeldItemKind::Other
         } else {
             HeldItemKind::Jar
         }
-    } else if items::is_portal_side(s) {
+    } else if items::is_portal_side(s).await {
         HeldItemKind::PortalSide
     } else {
         HeldItemKind::Other
@@ -345,7 +345,7 @@ pub(crate) const fn face_from_direction(direction: &BlockDirection) -> Face {
 }
 
 /// `installPortal` (spec03 §A.29).
-fn install_portal(player: &Player, jar: &JarRecord, block: [i32; 3], face: Face) {
+async fn install_portal(player: &Player, jar: &JarRecord, block: [i32; 3], face: Face) {
     let origin = jar.outside_origin();
     let cell = [
         block[0].wrapping_sub(origin[0]),
@@ -381,13 +381,13 @@ fn install_portal(player: &Player, jar: &JarRecord, block: [i32; 3], face: Face)
         text::send_player(player, msg::STORAGE_UNAVAILABLE);
         return;
     }
-    items::consume_main_hand(player);
+    items::consume_main_hand(player).await;
     hooks::preview::refresh(updated.id());
     text::send_player(player, msg::PORTAL_INSTALLED);
 }
 
 /// `removePortal` (spec03 §A.30).
-fn remove_portal(server: &Server, player: &Player, jar: &JarRecord, block: [i32; 3]) {
+async fn remove_portal(server: &Server, player: &Player, jar: &JarRecord, block: [i32; 3]) {
     let Some(old_door) = jar.door() else {
         return;
     };
@@ -420,6 +420,6 @@ fn remove_portal(server: &Server, player: &Player, jar: &JarRecord, block: [i32;
         drop_pos,
         true,
         items::make_portal_side,
-    );
+    ).await;
     text::send_player(player, msg::PORTAL_REMOVED);
 }

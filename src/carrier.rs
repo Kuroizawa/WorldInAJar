@@ -127,7 +127,7 @@ pub fn request_scan(player: PlayerId, hint: ScanHint) {
 
 /// A player dropped a jar with the drop key (`PlayerDropItemEvent`, spec03 §A.27): the item
 /// entity appears at the eye position; spectators following this carrier are released.
-pub fn on_drop_by_player(server: &Server, player: &Player, jar: JarId) {
+pub async fn on_drop_by_player(server: &Server, player: &Player, jar: JarId) {
     let eye = player.as_entity().get_eye_position();
     let pos = if eye.0.is_finite() && eye.1.is_finite() && eye.2.is_finite() {
         [eye.0, eye.1 - DROP_EYE_OFFSET, eye.2]
@@ -136,7 +136,7 @@ pub fn on_drop_by_player(server: &Server, player: &Player, jar: JarId) {
         [p.0, p.1, p.2]
     };
     note_item_entity(jar, &crate::worlds::key_of(&player.get_world()), pos, None);
-    crate::hooks::spectator::carrier_dropped(server, state::player_id_from_uuid(player.get_id()), jar);
+    crate::hooks::spectator::carrier_dropped(server, state::player_id_from_uuid(player.get_id()), jar).await;
 }
 
 /// A player died: every jar attributed to them is now an item entity at the death position
@@ -195,19 +195,19 @@ struct ScanResult {
 // UPSTREAM I11: count/contains match the item id only: own slot scans (v0.2 count-matching)
 /// Reads `player`'s inventory (slots `0..41`) and, when asked, the ender chest. Each stack that
 /// is a jar clears the doomed flag and feeds the anvil-rename sync.
-fn scan_player(player: &Player, include_ender: bool) -> ScanResult {
+async fn scan_player(player: &Player, include_ender: bool) -> ScanResult {
     let mut out = ScanResult::default();
     for slot in 0..PLAYER_SLOTS {
         let Some(stack) = player.get_inventory_item(slot) else {
             continue;
         };
-        match items::classify(&stack) {
+        match items::classify(&stack).await {
             JarClass::Fresh(id) => {
-                sync_item_name(id, &stack);
+                sync_item_name(id, &stack).await;
                 out.inventory.insert(id);
             }
             // Plan 12 D: an older copy of a recalled jar is deleted on sight.
-            JarClass::Stale(id) => items::purge_stale_slot(player, slot, id),
+            JarClass::Stale(id) => items::purge_stale_slot(player, slot, id).await,
             JarClass::NotJar => {}
         }
     }
@@ -217,12 +217,12 @@ fn scan_player(player: &Player, include_ender: bool) -> ScanResult {
             let Some(stack) = player.get_ender_chest_item(slot) else {
                 continue;
             };
-            match items::classify(&stack) {
+            match items::classify(&stack).await {
                 JarClass::Fresh(id) => {
-                    sync_item_name(id, &stack);
+                    sync_item_name(id, &stack).await;
                     out.ender.insert(id);
                 }
-                JarClass::Stale(id) => items::purge_stale_ender_slot(player, slot, id),
+                JarClass::Stale(id) => items::purge_stale_ender_slot(player, slot, id).await,
                 JarClass::NotJar => {}
             }
         }
@@ -233,11 +233,11 @@ fn scan_player(player: &Player, include_ender: bool) -> ScanResult {
 // UPSTREAM K5: /data modify ... from entity broken, no execute store (missing)
 /// Anvil-rename adaptation (spec03 §A.22, plan 05 F2): a custom name on the item that differs
 /// from the stored one renames the jar. A default-named item never clears a stored name.
-fn sync_item_name(id: JarId, stack: &pumpkin_plugin_api::ItemStack) {
-    let Some(assembly) = items::jar_assembly(stack) else {
+async fn sync_item_name(id: JarId, stack: &pumpkin_plugin_api::ItemStack) {
+    let Some(assembly) = items::jar_assembly(stack).await else {
         return;
     };
-    let Some(name) = items::effective_custom_name(stack, &assembly) else {
+    let Some(name) = items::effective_custom_name(stack, &assembly).await else {
         return;
     };
     let changed = state::with_repo(|r| {
@@ -310,13 +310,13 @@ fn apply_promotion(p: &Promote) {
 }
 
 /// `Job::ScanPlayer`: scans `player` now and places the jars named by the triggering click.
-pub fn run_scan_job(server: &Server, pid: PlayerId, hint: &ScanHint) {
+pub async fn run_scan_job(server: &Server, pid: PlayerId, hint: &ScanHint) {
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(pid)) else {
         return;
     };
-    let result = scan_player(&player, hint.container_open);
+    let result = scan_player(&player, hint.container_open).await;
     apply_scan(pid, &result);
-    crate::spectator::on_carrier_scanned(server, pid, &result.inventory);
+    crate::spectator::on_carrier_scanned(server, pid, &result.inventory).await;
     if !hint.jars.is_empty() {
         let located: HashSet<JarId> = result.inventory.union(&result.ender).copied().collect();
         place_hint_jars(&player, hint, &located);
@@ -328,7 +328,7 @@ pub fn run_scan_job(server: &Server, pid: PlayerId, hint: &ScanHint) {
 /// and armor; ender chest on every 5th visit).
 ///
 /// Makes no host call on the other 19 ticks, and none at all while no jar record exists.
-pub fn tick_scan(server: &Server, budget: &mut Budget) {
+pub async fn tick_scan(server: &Server, budget: &mut Budget) {
     let now = state::current_tick();
     let due = state::with_carrier(|c| {
         if now.saturating_sub(c.last_scan_tick) >= SCAN_INTERVAL_TICKS {
@@ -375,9 +375,9 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
         })
         .unwrap_or(1);
         let include_ender = visit % ENDER_EVERY_NTH_VISIT == 0;
-        let result = scan_player(&player, include_ender);
+        let result = scan_player(&player, include_ender).await;
         apply_scan(pid, &result);
-        crate::spectator::on_carrier_scanned(server, pid, &result.inventory);
+        crate::spectator::on_carrier_scanned(server, pid, &result.inventory).await;
     }
 }
 

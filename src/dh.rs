@@ -114,7 +114,7 @@ pub fn stats() -> Stats {
 /// `/jar selftest dh`: logs the connection and the policy held, and (when a policy is held) renews
 /// it, printing how many policies the Distant Horizons plugin says it renewed. The bot scenarios read
 /// these `SELFTEST DH` lines.
-pub fn report() {
+pub async fn report() {
     let st = stats();
     info!(
         "SELFTEST DH link={} messages={} probes={} held={:?}",
@@ -126,7 +126,7 @@ pub fn report() {
     if st.held.is_none() {
         return;
     }
-    match send(&dh_wire::renew_request(), false) {
+    match send(&dh_wire::renew_request(), false).await {
         Ok(bytes) => match dh_wire::parse_renew(&bytes) {
             Ok(n) => info!("SELFTEST DH renewed={n}"),
             Err(e) => info!("SELFTEST DH renew: unusable reply ({e})"),
@@ -152,7 +152,7 @@ fn clip(text: &str) -> String {
     format!("{}…({} bytes)", text.get(..end).unwrap_or(""), text.len())
 }
 
-fn send(request: &[u8], quiet: bool) -> Result<Vec<u8>, SendError> {
+async fn send(request: &[u8], quiet: bool) -> Result<Vec<u8>, SendError> {
     MESSAGES.fetch_add(1, Ordering::Relaxed);
     let text = String::from_utf8_lossy(request);
     if quiet {
@@ -160,7 +160,7 @@ fn send(request: &[u8], quiet: bool) -> Result<Vec<u8>, SendError> {
     } else {
         info!("dh ipc -> {}", clip(&text));
     }
-    match ipc::send_ipc_message(dh_wire::PLUGIN, request) {
+    match ipc::send_ipc_message(dh_wire::PLUGIN.to_owned(), request.to_vec()).await {
         Ok(Ok(reply)) => {
             let text = String::from_utf8_lossy(&reply);
             if quiet {
@@ -190,7 +190,7 @@ enum Action {
 }
 
 /// Tick phase `dh`: probes while not connected; keeps the policy while connected.
-pub fn tick(_server: &Server, _budget: &mut Budget) {
+pub async fn tick(_server: &Server, _budget: &mut Budget) {
     let now = state::current_tick();
     let enabled = state::config().distant_horizons.enabled;
     let action = with_dh(|d| {
@@ -211,15 +211,15 @@ pub fn tick(_server: &Server, _budget: &mut Budget) {
     });
     match action {
         Action::Nothing => {}
-        Action::Probe => probe(now),
-        Action::Work => work(now),
-        Action::Shutdown => shutdown(),
+        Action::Probe => probe(now).await,
+        Action::Work => work(now).await,
+        Action::Shutdown => shutdown().await,
     }
 }
 
-fn probe(now: u64) {
+async fn probe(now: u64) {
     PROBES.fetch_add(1, Ordering::Relaxed);
-    let outcome = match send(&dh_wire::hello_request(), true) {
+    let outcome = match send(&dh_wire::hello_request(), true).await {
         Err(SendError::NotLoaded) => Err((
             Link::Absent,
             "DistantHorizonsSupportPumpkin is not loaded: the interior world keeps its LODs (probing again every 10 s)"
@@ -273,7 +273,7 @@ fn probe(now: u64) {
 }
 
 /// Connected: set the policy when it is not held (or the wanted distance changed), renew it.
-fn work(now: u64) {
+async fn work(now: u64) {
     if !world::ready() {
         return;
     }
@@ -303,15 +303,15 @@ fn work(now: u64) {
         return;
     }
     match step {
-        Step::Renew => renew(now, &wanted),
+        Step::Renew => renew(now, &wanted).await,
         Step::Replace(old) => {
             // another world or distance than the held one: drop the old policy first (best effort)
             if old != name {
-                let _ = send(&dh_wire::clear_world_policy_request(&old), false);
+                let _ = send(&dh_wire::clear_world_policy_request(&old), false).await;
             }
-            set_policy(now, &wanted);
+            set_policy(now, &wanted).await;
         }
-        Step::Set => set_policy(now, &wanted),
+        Step::Set => set_policy(now, &wanted).await,
     }
 }
 
@@ -321,8 +321,8 @@ enum Step {
     Replace(String),
 }
 
-fn set_policy(now: u64, wanted: &(String, i32)) {
-    let reply = send(&dh_wire::set_world_policy_request(&wanted.0, wanted.1), false);
+async fn set_policy(now: u64, wanted: &(String, i32)) {
+    let reply = send(&dh_wire::set_world_policy_request(&wanted.0, wanted.1), false).await;
     with_dh(|d| match reply {
         Err(SendError::NotLoaded) => gone(d, now, Link::Absent, "DistantHorizonsSupportPumpkin was unloaded"),
         Err(SendError::Old(_)) => gone(d, now, Link::TooOld, "DistantHorizonsSupportPumpkin no longer answers the policy API"),
@@ -343,8 +343,8 @@ fn set_policy(now: u64, wanted: &(String, i32)) {
     });
 }
 
-fn renew(now: u64, wanted: &(String, i32)) {
-    let reply = send(&dh_wire::renew_request(), true);
+async fn renew(now: u64, wanted: &(String, i32)) {
+    let reply = send(&dh_wire::renew_request(), true).await;
     with_dh(|d| match reply {
         Err(SendError::NotLoaded) => gone(d, now, Link::Absent, "DistantHorizonsSupportPumpkin was unloaded"),
         Err(SendError::Old(_)) => gone(d, now, Link::TooOld, "DistantHorizonsSupportPumpkin no longer answers the policy API"),
@@ -374,18 +374,18 @@ fn gone(d: &mut Dh, now: u64, link: Link, message: &str) {
 }
 
 /// Best-effort `clear_world_policy` of the held policy.
-fn clear_held() {
+async fn clear_held() {
     let held = with_dh(|d| d.held.take());
     if let Some((world, _)) = held
-        && let Ok(bytes) = send(&dh_wire::clear_world_policy_request(&world), false)
+        && let Ok(bytes) = send(&dh_wire::clear_world_policy_request(&world), false).await
     {
         let _ = dh_wire::parse_clear(&bytes);
     }
 }
 
-fn shutdown() {
+async fn shutdown() {
     let had = with_dh(|d| d.held.is_some());
-    clear_held();
+    clear_held().await;
     with_dh(|d| {
         if d.link != Link::Disabled {
             d.link = Link::Disabled;
@@ -397,7 +397,7 @@ fn shutdown() {
 }
 
 /// `on_unload`: clears our policy so the interior world gets its LODs back.
-pub fn on_unload() {
-    clear_held();
+pub async fn on_unload() {
+    clear_held().await;
     with_dh(|d| d.link = Link::Idle);
 }

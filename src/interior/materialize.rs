@@ -843,7 +843,7 @@ fn push_priority(needs: &[Need]) {
     });
 }
 
-fn tick_guards(server: &Server, world: &World, pitch: i32, now: u64) {
+async fn tick_guards(server: &Server, world: &World, pitch: i32, now: u64) {
     let ids: Vec<GuardRow> = state::with_materialize(|m| {
         m.guards
             .iter()
@@ -962,7 +962,7 @@ fn tick_guards(server: &Server, world: &World, pitch: i32, now: u64) {
             if waiting {
                 continue; // chunks next to the player are still loading
             }
-            if matches!(heal_step(world, &player, id, (bx >> 4, bz >> 4), pitch, now), HealState::Busy) {
+            if matches!(heal_step(world, &player, id, (bx >> 4, bz >> 4), pitch, now).await, HealState::Busy) {
                 continue;
             }
         }
@@ -1042,7 +1042,7 @@ fn heal_boxes(pcx: i32, pcz: i32, pitch: i32, min_y: i32, max_y: i32) -> Vec<[i3
 /// One tick of the re-send for the frozen player `id` standing in chunk `pchunk`: after
 /// [`HEAL_SETTLE_TICKS`] every non-air cell and shell block of the 3x3 chunks is sent to that
 /// player as a block update (budgeted by time and packets), then [`HEAL_RELEASE_TICKS`] pass.
-fn heal_step(
+async fn heal_step(
     world: &World,
     player: &pumpkin_plugin_api::player::Player,
     id: PlayerId,
@@ -1125,10 +1125,10 @@ fn heal_step(
             let state = world.get_block_state_id(BlockPos { x, y, z });
             reads += 1;
             if state != AIR_STATE {
-                java.send_packet(&ClientboundPacket::CBlockUpdate(CBlockUpdate {
+                java.send_packet(ClientboundPacket::CBlockUpdate(CBlockUpdate {
                     location: (x, y, z),
                     state_id: i32::from(state),
-                }));
+                })).await;
                 packets += 1;
                 heal.sent = heal.sent.saturating_add(1);
             }
@@ -1271,7 +1271,7 @@ fn discover(world: &World, players: &[(i32, i32)], vd: i32, pitch: i32) {
 
 /// Tick phase `materialize` (before the scanner): drains the generator's marks, saves dirty maps,
 /// freezes arriving players where needed and writes unmaterialized chunks.
-pub fn tick(server: &Server, budget: &mut Budget) {
+pub async fn tick(server: &Server, budget: &mut Budget) {
     drain_marks();
     flush(false);
 
@@ -1314,7 +1314,7 @@ pub fn tick(server: &Server, budget: &mut Budget) {
     if discovery_due {
         observe_unguarded_players(server, &world, pitch, now);
     }
-    tick_guards(server, &world, pitch, now);
+    tick_guards(server, &world, pitch, now).await;
 
     let priority = state::with_materialize(|m| {
         m.guards.values().any(|g| g.locked_since.is_some())
@@ -1329,7 +1329,7 @@ pub fn tick(server: &Server, budget: &mut Budget) {
     if slice.is_zero() {
         return;
     }
-    let spent = process(&world, start + slice);
+    let spent = process(&world, start + slice).await;
     if priority {
         // Designed exception (like the final scanner pass): not counted as a tick overrun.
         state::with_tick(|t| t.exempt_ns = t.exempt_ns.saturating_add(spent));
@@ -1390,7 +1390,7 @@ enum RunResult {
 }
 
 /// Works through pending chunks until `deadline`. Returns the nanoseconds spent.
-fn process(world: &World, deadline: Instant) -> u64 {
+async fn process(world: &World, deadline: Instant) -> u64 {
     let began = Instant::now();
     let Some(barrier) = generator::barrier_state_id() else {
         return 0;
@@ -1416,7 +1416,7 @@ fn process(world: &World, deadline: Instant) -> u64 {
             break;
         };
         let chunk_start = Instant::now();
-        let result = run_writes(world, &mut job, deadline, barrier, state_limit);
+        let result = run_writes(world, &mut job, deadline, barrier, state_limit).await;
         let ns = u64::try_from(chunk_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         job.ns = job.ns.saturating_add(ns);
         match result {
@@ -1618,7 +1618,7 @@ fn verify_shell(world: &World, job: &ActiveJob, barrier: u16) -> bool {
 /// API, and a mismatch switches the rest of the run to `world.set_block_state` and redoes the
 /// chunk. The snapshot content (any block, lighting, block entities) always uses
 /// `world.set_block_state` with the cheapest flags that still update clients.
-fn run_writes(world: &World, job: &mut ActiveJob, deadline: Instant, barrier: u16, state_limit: u32) -> RunResult {
+async fn run_writes(world: &World, job: &mut ActiveJob, deadline: Instant, barrier: u16, state_limit: u32) -> RunResult {
     WRITING.store(true, Ordering::Relaxed);
     let mut chunk = if job.slow || !FAST_SHELL_OK.load(Ordering::Relaxed) {
         None
@@ -1648,7 +1648,7 @@ fn run_writes(world: &World, job: &mut ActiveJob, deadline: Instant, barrier: u1
                         z: pos[2],
                     };
                     if world.get_block_state_id(bp) != barrier {
-                        world.set_block_state(bp, barrier, cheap_flags());
+                        world.set_block_state(bp, barrier, cheap_flags()).await;
                         job.writes += 1;
                     }
                 }
@@ -1667,7 +1667,7 @@ fn run_writes(world: &World, job: &mut ActiveJob, deadline: Instant, barrier: u1
                     z: pos[2],
                 };
                 if world.get_block_state_id(bp) == barrier {
-                    world.set_block_state(bp, AIR_STATE, cheap_flags());
+                    world.set_block_state(bp, AIR_STATE, cheap_flags()).await;
                     job.writes += 1;
                     job.cleared += 1;
                     if job.cleared.is_multiple_of(WRITES_PER_LOAD_CHECK) && world.get_chunk(job.cx, job.cz).is_none() {
@@ -1687,7 +1687,7 @@ fn run_writes(world: &World, job: &mut ActiveJob, deadline: Instant, barrier: u1
                     z: pos[2],
                 };
                 if world.get_block_state_id(bp) == AIR_STATE && u32::from(state) < state_limit {
-                    world.set_block_state(bp, state, cheap_flags());
+                    world.set_block_state(bp, state, cheap_flags()).await;
                     job.writes += 1;
                     job.content_writes += 1;
                     if job.content_writes.is_multiple_of(WRITES_PER_LOAD_CHECK)

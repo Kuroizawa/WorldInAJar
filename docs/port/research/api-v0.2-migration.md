@@ -441,12 +441,58 @@ IDs from `docs/port/UPSTREAM.md` (written for master `f8a6960`). Status re-check
 | K2 | `require-with-handler-id` traps | still `Err("require_with_handler_id not implemented")` (`crates/pumpkin-wasm-host/src/commands/mod.rs:623-629`) | no | — | keep |
 | S1 | scheduling leaks closures | delayed tasks are freed after running (`crates/pumpkin-plugin-api/src/scheduler.rs`) | yes | — | keep one repeating task anyway (R7) |
 
+### 8.1 The rest of the list (owner's phase 4 rule: complete inventory)
+
+Every `// UPSTREAM <id>` marker in `src/` (47 markers, 46 ids), every PARITY decision and every
+polling loop, stand-in item and packet trick, not only the ones a v0.2 function obviously replaces.
+Source references are to the 0.3.0 tag (`.reference/pumpkin-0.3`).
+
+| ID | Workaround | v0.2 at `0.3.0` | Native now? |
+|---|---|---|---|
+| I7 | plain custom names, `§` lore (styling was flattened) | fixed in core before v0.2 (UPSTREAM.md); text components unchanged in `text.wit` | phase 4: verify, then use styled names |
+| C3 | chunk load/unload/save polled (D12) | `ChunkLoadEvent`/`ChunkSaveEvent`: no fire site; `ChunkUnloadEvent` only in `World::unload_chunk` (`world/mod.rs:9058-9063`), which has no caller (`chunker.rs:149` calls the packet sender's `unload_chunk`) | no: keep polling |
+| C5 | never touch unloaded chunks | by design; avoidable only through C1/C4 | with C1/C4 |
+| C8 | block-entity NBT validated before `set-block-entity-nbt` | invalid NBT still traps | no: keep the validation |
+| C10/C11 | validated state ids, no kept `Chunk` handles | unchanged; `chunk.is-loaded`, `entity.is-valid` exist as extra pre-checks | keep (guards) |
+| E2 | entity state through API getters, no NBT | `world.wit` has no entity NBT read/write | no |
+| E4 | void biome so no natural spawns | `CreatureSpawnEvent` fires only from `World::spawn_creature` (`world/mod.rs:6212`), called by spawn eggs, buckets and dispensers, not by natural spawning | no: keep the void biome |
+| E5 | `entity-spawn.entity_type` id mapping | not re-checked | phase 4: verify |
+| E6 | client-only entities for per-viewer previews | `player.hide-player` / `can-see` (`player.wit:1300-1306`) cover players only; no entity visibility | no |
+| P2 | hand-written metadata bytes | no typed metadata API | no |
+| P3 | per-tick packet budget | sends are non-blocking, 64 MB pending disconnects (host behaviour, not a missing API) | keep |
+| V2 | registration order instead of priority | dispatch runs blocking handlers in order (`plugin/mod.rs:2280-2318`) | phase 4: verify priority |
+| V6 | sweeps for entity-remove, block-fade, multi-place, world-load of created worlds | `EntityRemoveEvent`, `BlockFadeEvent`, `BlockMultiPlaceEvent`: no fire site; `WorldLoadEvent` only for the worlds loaded at startup (`server/mod.rs:518-521`) | no |
+| V8 | spawn-location event + tick re-check for respawn | not re-checked | phase 4: verify |
+| V10 | bed hand told apart by name suffix | interact event has `hand` (`event.wit:190`) | **yes**, with V1 |
+| V11 | world-save name not used | — | nothing to replace |
+| W2 | persisted sessions + rejoin teleport | players still rejoin in the default world (no plugin world persistence, see W1) | no |
+| W3 | DH level key | not re-checked | phase 4: verify |
+| W4 / D9 | per-player weather/time; interior mob-spawning PARTIAL | `create_world` hands every new world the server's `level_info` (`server/mod.rs:591, 640`); `world.set-game-rule` (`world.wit:1186`) writes that shared copy | no |
+| W5 | player-time offset kept in 0..24000 | not re-checked | phase 4: verify |
+| K3 | safe argument types only | not re-checked | phase 4: verify |
+| K5 | no `/data … from entity`, no `execute store` | the plugin no longer uses commands for this | nothing to replace |
+| Q1 / D10 | `WorldInAJar:<node>` names | by design (`context.rs`) | — |
+| S2 | tasks pause during `/tick freeze` | not re-checked | phase 4: verify |
+| S3 / D4 | budgeted queues, one repeating task | one shared root permit still (`wasm-host/src/lib.rs:127`, `executor.rs:286-305`) | no |
+| S4 | panic-free code | a trap still kills the store | no |
+| D2 | interior snapshots | needed while interiors unload (C1 decides) | with C1 |
+| D3 | `create_world` + generator on every load | W1 still missing | no |
+| D5 | real-entity mirrors + supported packets only | see P1, P2, E3, E6 | no (P1 raw packets not needed) |
+| D6 | marker items for recipe outputs | see I9 | no |
+| D7 | barrel/bat drop, helper pickup, hotbar gesture | see I1, I2, G1 | **yes** |
+| D8 | ray trace + dedupe | see V1, V10 | partial |
+| D12 | persistent deferred queue | see C1, C4: force-load and async chunk load exist | **yes**, to design |
+
+
 `execute_command`: the plugin has no call to it (`grep -rn execute_command src` is empty), so there
 is nothing to replace there.
 
 Phase 4 candidates in order of value/risk: I1 (drop-item), C7 (max y), V4 (break world), G4
-(close inventory), I4 (ground lore), V1 (interact face/hand), I11, I5. C1/C4 change the
-architecture (D1/D12) and are out of scope for a port.
+(close inventory), I4 (ground lore), V1/V10 (interact face/hand), I11, I5, I2 (item entity stack),
+G1 (cursor), V5 (explosion/piston block lists), C2 (`is-chunk-loaded`), then C1/C4 (force-load and
+async chunk load in place of the deferred queue). By the owner's rule (plan 16 phase 4) every "yes"
+row is replaced unless a scenario shows the native route failing; C1/C4 change D1/D12 and need their
+own edge-case matrix before any code.
 
 ## 9. Edge cases (plan table, extended)
 

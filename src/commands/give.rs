@@ -14,13 +14,13 @@ use crate::text::{self, msg};
 pub struct GiveUsageHandler;
 
 impl CommandHandler for GiveUsageHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
-        server: Server,
+        _server: Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::GIVE) {
+        if !permissions::sender_has(&sender, perm::GIVE).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
@@ -32,13 +32,13 @@ impl CommandHandler for GiveUsageHandler {
 pub struct GiveHandler;
 
 impl CommandHandler for GiveHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if !permissions::sender_has(&sender, &server, perm::GIVE) {
+        if !permissions::sender_has(&sender, perm::GIVE).await {
             text::send_sender(&sender, msg::NO_PERMISSION);
             return Ok(1);
         }
@@ -53,7 +53,7 @@ impl CommandHandler for GiveHandler {
             text::send_sender(&sender, msg::PLAYER_NOT_ONLINE);
             return Ok(1);
         };
-        if !items::give(&target, items::make_blank_jar) {
+        if !items::give(&target, items::make_blank_jar).await {
             text::send_sender(&sender, msg::INVENTORY_FULL);
             return Ok(1);
         }
@@ -66,7 +66,7 @@ impl CommandHandler for GiveHandler {
 pub struct PlayerNameSuggester;
 
 impl CommandSuggestionHandler for PlayerNameSuggester {
-    fn suggest(
+    async fn suggest(
         &self,
         _sender: CommandSender,
         server: Server,
