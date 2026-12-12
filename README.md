@@ -43,7 +43,8 @@ so never keep only one of the two. Do not edit `jars.json` while the server runs
    Operators and everybody with `WorldInAJar:create` can also use `/jar create`.
 2. **Place** it like a block. Its portal is the side that faces you.
 3. **Right-click the portal side** to enter; **right-click the matching wall inside** (or use
-   `/jar exit`) to leave. Walking into the portal works too.
+   `/jar exit`) to leave. Walking through the portal is off by default; it works once the server
+   owner sets `transfer.players = true` in the config.
 4. **Build** inside. The edges are an unbreakable glass-like boundary.
 5. **Break any glass block** of the jar to pick the whole jar up. The item keeps everything you
    built; its lore lists who is inside.
@@ -60,8 +61,8 @@ More things to do:
 | Rename a jar in an anvil | the name appears in `/jar list`, `/jar admin enter` and `/jar back` |
 | `/jar back` | menu of the jars you held for `jar.last-holder-minutes`; click one to recall it |
 
-Items, mobs and players that walk through a portal arrive on the other side; a hopper touching the
-inside of a portal receives items first.
+Items and mobs that pass through a portal arrive on the other side, and so do players when
+`transfer.players` is on; a hopper touching the inside of a portal receives items first.
 
 ## Commands
 
