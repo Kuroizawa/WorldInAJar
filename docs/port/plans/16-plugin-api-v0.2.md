@@ -291,6 +291,24 @@ stack and re-sends the entity data, `entity.rs:960`), `world.get-entity-by-uuid`
 Scenario `ground_lore` (two bots): B inside, A breaks and drops the jar. On the ground its lore says
 `Players inside (1)`; B quits and the ground item says `Players inside: None`.
 
+### I5: giving a jar (`src/items.rs` `give`, `src/drop.rs` `give_or_defer`)
+
+Old route: read slots `0..36` one by one, put the item into the first empty one, "inventory full"
+when none. Native route: `player-inventory.give-item(item, drop-leftover = false)`
+(`inventory.wit:102-106`, host `inventory.rs:966-1031`), which returns what did not fit.
+
+| Case | Decision |
+|---|---|
+| Slot order | The host merges into equal stacks only for stack sizes above 1 (`max_per_slot > 1`), then fills the first empty slot of `0..36`. A jar has a stack size of 1, so it lands where the old scan put it: the first empty slot, hotbar first, not the selected slot. |
+| Inventory full | The stack comes back: `/jar create` and `/jar give` answer "Your inventory is full." (Java R9) and nothing changes; `give_or_defer` drops or queues the returned stack. |
+| Sync | The host syncs each changed slot (`sync_hand_slot`), as `set-inventory-item` did. |
+| Armor, off hand | Not storage, never filled (as before). |
+| Built item when full | `/jar create` and `/jar give` build a blank jar (no id, no state), so building one that does not fit is harmless; `give_or_defer` keeps using the returned stack. |
+| Drop leftover | Not used: Java refuses instead of dropping. |
+
+Scenario `give_full`: first empty slot with another slot selected; an occupied hotbar slot is
+skipped; 36 full stacks refuse both commands; one free main slot takes the jar.
+
 ## Edge cases to decide and write down (extend this list in phase 0)
 
 | Case | Question |

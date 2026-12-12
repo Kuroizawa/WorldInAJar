@@ -1,0 +1,44 @@
+# I5 (plan 16 phase 4): /jar create and /jar give hand the jar over with the native
+# player-inventory.give-item. A jar (stack size 1) lands in the first empty slot, hotbar first, not in
+# the selected slot; a full storage inventory is refused with "Your inventory is full." and nothing
+# changes; one free main-inventory slot is enough again.
+console op {bot}
+wait 1s
+anchor
+
+# First empty slot, not the selected one: slot 4 selected, the jar goes to hotbar slot 0 (window 36).
+hotbar 4
+cmd jar create
+expect_chat "Created a blank World Jar"
+expect_slot 36 "World in a Jar"
+expect_slot 40 empty
+expect_held_empty
+
+# Hotbar slot 1 taken: /jar give puts the next jar into hotbar slot 2 (window 38).
+console item replace entity {bot} hotbar.1 with minecraft:dirt
+expect_slot 37 "dirt"
+console jar give {bot}
+expect_log "Gave a World Jar to"
+expect_slot 38 "World in a Jar"
+
+# Full storage inventory (36 stacks of stone; the off hand stays empty): both commands refused.
+console clear {bot}
+expect_no_inv "World in a Jar"
+console give {bot} minecraft:stone 2304
+expect_slot 36 "stone"
+expect_slot 35 "stone"
+expect_slot 9 "stone"
+cmd jar create
+expect_chat "Your inventory is full."
+expect_no_chat "Created a blank World Jar"
+console jar give {bot}
+expect_log "inventory is full"
+expect_no_inv "World in a Jar"
+expect_slot 45 empty
+
+# One free main-inventory slot (inventory.11 = window 20): the jar lands there.
+console item replace entity {bot} inventory.11 with minecraft:air
+expect_slot 20 empty
+cmd jar create
+expect_chat "Created a blank World Jar"
+expect_slot 20 "World in a Jar"

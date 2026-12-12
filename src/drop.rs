@@ -177,14 +177,17 @@ pub async fn give_or_defer(
     pos: [f64; 3],
     make: impl AsyncFn() -> ItemStack,
 ) -> Option<u64> {
-    if let Some(p) = player
-        && items::give(p, &make).await
-    {
-        // The jar is in the inventory now: let the next scan record the holder (plan 07 C1).
-        carrier::request_scan(state::player_id_from_uuid(p.get_id()), carrier::ScanHint::default());
-        return None;
+    let mut stack = make().await;
+    if let Some(p) = player {
+        match items::give_stack(p, stack).await {
+            None => {
+                // The jar is in the inventory now: let the next scan record the holder (plan 07 C1).
+                carrier::request_scan(state::player_id_from_uuid(p.get_id()), carrier::ScanHint::default());
+                return None;
+            }
+            Some(leftover) => stack = leftover,
+        }
     }
-    let stack = make().await;
     if let Some(jar) = items::jar_id(&stack).await {
         // Deferred drop: the item will appear at `pos` once its chunk loads.
         carrier::note_item_entity(jar, world_name, pos, None);

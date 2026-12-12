@@ -346,22 +346,20 @@ pub async fn item_stack_to_blob(stack: &ItemStack) -> wiaj_core::deferred::ItemB
     }
 }
 
-async fn is_empty_slot(item: Option<ItemStack>) -> bool {
-    is_empty_stack(item.as_ref()).await
+// UPSTREAM I5 (replaced, plan 16 phase 4): native `player-inventory.give-item`.
+/// Gives `stack` to `player` with the host's vanilla insertion (`give-item`, no drop). A jar has a
+/// stack size of 1, so it lands in the first empty slot in `0..36` (hotbar first), the order the
+/// old slot scan used. Returns the stack when the storage inventory is full (nothing changed).
+pub async fn give_stack(player: &Player, stack: ItemStack) -> Option<ItemStack> {
+    player.get_inventory().give_item(stack, false).await
 }
 
-// UPSTREAM I5: give with overflow: scan slots 0..36 (v0.2 player-inventory.give-item)
-/// Places a freshly built item into the first empty slot in `0..36` (hotbar first).
+/// Builds an item with `make` and gives it to `player` ([`give_stack`]).
 ///
-/// Returns `false` without creating an item if the player's storage inventory is full.
+/// Returns `false` if the player's storage inventory is full; the built item is discarded then
+/// (the callers build items that carry no state: a blank jar).
 pub async fn give(player: &Player, make: impl AsyncFn() -> ItemStack) -> bool {
-    for slot in 0..PLAYER_STORAGE_SLOTS {
-        if is_empty_slot(player.get_inventory_item(slot)).await {
-            player.set_inventory_item(slot, Some(make().await)).await;
-            return true;
-        }
-    }
-    false
+    give_stack(player, make().await).await.is_none()
 }
 
 /// Reads slots `0..36` plus offhand (`40`), performing exactly one host call per slot.
