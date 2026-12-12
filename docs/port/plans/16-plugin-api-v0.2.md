@@ -1,0 +1,149 @@
+# Plan 16: move to plugin API v0.2 (Pumpkin 0.3.0, Minecraft 26.4)
+
+## Why
+
+Upstream removed plugin API v0.1 (`78a398a`, 2026-12-10), ported the server to Minecraft 26.4
+(`206526e`) and released `0.3.0+26.4-26.70` (2026-12-12). The marketplace no longer accepts v0.1
+plugins. The plugin as released (1.2.0) is compiled against tag `0.2.2+26.3-26.60` (v0.1) and will
+not load on a current server. This plan supersedes the earlier decision to stay on v0.1.
+
+Target: API crate `pumpkin-plugin-api` at tag `0.3.0+26.4-26.70`, server binary of that release.
+Result: World in a Jar **1.3.0**, same features, same data, same commands.
+
+## What is known before starting (verify each, do not trust)
+
+- v0.1 is gone from the tree; `pumpkin-plugin-api-v0_2` was renamed `pumpkin-plugin-api`, the WIT
+  lives in `crates/pumpkin-plugin-wit/v0.2/`.
+- The API is **async**: `Plugin::on_load`, `on_unload`, `handle_ipc_message` are `async fn`, and so
+  are the event, command, suggestion and task entry points (`wit-bindgen` with the `async` feature).
+- `417e282` removed the WASI 0.2 host bindings. Find out what that means for the build target
+  (`wasm32-wasip2` today), for `std::fs`, time and random inside the plugin.
+- The server has a "native-wit" loader besides the Wasm one (`ada412f`). We stay a Wasm component.
+- v0.2 has modules v0.1 did not have: `display`, `persistent_data`, `forms`, `inventory`,
+  `java-dialogs`, `block-entity`, `boss-bar`, more events (protection events, `39f5c38`), entity
+  body yaw (`87a544a`, after the tag).
+- This plugin has about 16 000 lines of glue in `src/` and uses, by number of imports: `world`,
+  `events`, `common`, `command(s)`, `player`, `data_components`, `block_entity`, `text`,
+  `java_packets`, `uuid`, `item_stack`, `worldgen`, `scheduler`, `recipe`, `permission`, `gui`.
+- The bot (`tools/wiaj-bot`) takes its packet codecs from the `pumpkin_protocol` crate of the
+  pinned source, so it has to move to the 26.4 protocol with the same change.
+
+## Rules
+
+- `AGENTS.md` and both skills apply. Exception: work on a new branch `api-v0.2` and **commit after
+  every phase** (message ends with `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`).
+  Never push.
+- Never write under `/tmp`. Scratch: `~/.cache/wiaj-scratch/api-v0.2/` or `target/`.
+- Always `--release`; never `cargo clean`.
+- `playtest/` belongs to the owner's running server: do not touch it or its process. Use `run/`.
+  Never kill a process by name. The `pumpkin` binary starts a server whatever flag it gets.
+- No feature is dropped. If v0.2 cannot do something v0.1 could, find the workaround; "not
+  possible" needs proof from the source (file and line) and goes into the report, not silently
+  into the code.
+- Prefer a native API call over `execute_command`.
+- Nothing personal in committed files (no user names, no home paths: write `~`).
+- The third-party integration plugins (voice chat, Distant Horizons support) are not ported by
+  this plan. Their hooks must keep compiling and must stay soft (absent plugin = one INFO line,
+  no error).
+
+## Phase 0: references and inventory (no plugin code changes)
+
+1. Add the new source as `.reference/pumpkin-0.3` (a checkout of tag `0.3.0+26.4-26.70`; the old
+   two references stay, the docs cite them). Get the release server binary into `run/` next to
+   the old one, without replacing `run/pumpkin` until phase 2 boots.
+2. Write `docs/port/research/api-v0.2-migration.md`:
+   - every host function, type, event and packet this plugin uses today (grep `src/`), each with
+     its v0.2 counterpart: same / renamed / signature changed / async now / gone / replaced by
+     something better. File and line in the new source for every row.
+   - build facts: target triple, toolchain, `register_plugin!` form, how permissions are declared,
+     how the data folder and filesystem are reached, what happens to blocking code in an async
+     handler, whether handlers can run concurrently and what that means for the plugin's global
+     state (`Mutex` use, re-entrancy: a host call inside a handler that fires another handler).
+   - protocol 26.3 → 26.4 differences that touch what the plugin sends itself (`java_packets`:
+     block displays and the miniature preview, entity metadata indexes, item components, the
+     knowledge-book stand-in, particle and sound ids) and what the bot decodes.
+   - data: do block state ids, item ids, entity type ids or the chunk format change between 26.3
+     and 26.4? The plugin stores interiors (WJS2/WJM2) and a void world on disk. State exactly
+     what an existing 1.2.0 installation needs so that no jar loses content.
+   - the list of v0.1 workarounds in this plugin (search `docs/port/PARITY.md`, the plans and the
+     code comments for "v0.1", "cannot", "workaround", "host does not"), each with: can v0.2 do it
+     natively now, how much work, risk.
+3. Update `.agents/skills/pumpkin-plugin-dev/SKILL.md` to v0.2 (it is the API reference every
+   later task reads). Mark what was verified by compiling.
+
+Commit: research + skill.
+
+## Phase 1: compile on v0.2
+
+- `Cargo.toml` to the new tag, toolchain and target as found. `crates/wiaj-core` stays free of
+  Pumpkin types and should need no change; if it does, say why.
+- Port `src/` module by module in dependency order (state and util first, then world/blocks,
+  packets and preview, events, commands, GUI, recipes, scheduler/tick, integrations, selftest).
+  Keep the structure; this is a port, not a rewrite. Where a signature turned async, decide per
+  call path whether state locks may be held across an `.await` (they must not).
+- `scripts/dev.sh test` (553 unit tests) and `scripts/dev.sh build` pass, no new warnings.
+
+Commit.
+
+## Phase 2: boot, selftest, old data
+
+- `scripts/dev.sh` and `scripts/playtest.sh` point at the new target path and binary name.
+- `SMOKE_COMMANDS=$'jar selftest' scripts/dev.sh smoke` : 85/85 as before. A selftest that cannot
+  pass for an API reason is a finding to solve, not to delete.
+- Old data: copy the jars of a 1.2.0 data folder (take a copy of `playtest/plugins/data/WorldInAJar`
+  and its interior world from the backup at `~/.cache/wiaj-scratch/playtest-backup-pre-showcase-1207-2017`
+  or copy, never move, from `playtest/`) into `run/`, boot, and check that every jar loads, the
+  interiors are intact block for block (compare a sample with the stored structure data) and the
+  miniature of a jar is built from the same blocks.
+
+Commit.
+
+## Phase 3: the bot and the scenarios
+
+- `tools/wiaj-bot` to the 26.4 protocol (its `pumpkin_protocol` dependency moves with the tag;
+  fix what breaks, check the login/configuration sequence and every packet the scenarios assert).
+- `scripts/bot-test.sh`: all scenarios. Scenarios that need the third-party plugins (`# plugins:`
+  with a path that no longer loads on the new server) are skipped by the existing rule; list them.
+- Flaky is not passed: a scenario that fails once is run three times and explained.
+
+Commit.
+
+## Phase 4: workarounds that v0.2 makes unnecessary
+
+From the phase 0 list. For each candidate write the edge-case matrix first, then replace the
+workaround only when the native route is verified in the source and by a scenario; otherwise leave
+the workaround and record why. Expected candidates (verify): the knowledge-book stand-in for the
+crafting result, position polling instead of move events, window handling, anything that used
+`execute_command`. Each replacement is its own commit, so one can be reverted alone.
+
+## Phase 5: docs and version
+
+- Version 1.3.0 in `Cargo.toml` files; `README.md` requirements (Pumpkin 0.3.0 or later, Minecraft
+  26.4), `CHANGELOG`/release notes text in the report, `docs/port/PARITY.md` decisions,
+  `docs/BOT_TESTING.md`, `AGENTS.md` (reference paths, commands).
+- State the upgrade path for server owners in the README: which Pumpkin version, what happens to
+  existing jars, whether a 1.2.0 → 1.3.0 step needs anything.
+
+Commit.
+
+## Edge cases to decide and write down (extend this list in phase 0)
+
+| Case | Question |
+|---|---|
+| Handler concurrency | Can two events of this plugin run at once now? Is the tick task still serialised with events? |
+| Re-entrancy | A host call inside a handler that synchronously fires another of our handlers (place block → block event). Deadlock on our own state lock? |
+| Await while locked | Any state lock held across a host call that is now async. |
+| Unload during work | `on_unload` while tasks or awaits are pending: are interiors flushed, players returned? |
+| Old world on new server | 26.3 chunks of the interior world opened by 26.4: upgraded, refused, or silently emptied? |
+| Stored block states | WJS2/WJM2 store states by name or by id? If by id, a remap table is needed. |
+| Players inside a jar during the upgrade | Their saved position is in the interior world; first join on 1.3.0. |
+| Carried jar items | Item component layout of 26.4: do jar items held in inventories and chests survive? |
+| Miniature packets | Entity ids, metadata indexes and display entity fields on 26.4. |
+| Integrations absent | Voice and DH plugins will not load on the new server until they are ported: link state must be `absent`, no error, no retry storm. |
+| Permissions | Declaration format and the host permission names in v0.2. |
+
+## Report
+
+What was verified by running (with the numbers), what only by reading source, every deviation
+from 1.2.0 behaviour, the workarounds replaced and kept, the scenarios skipped and why, the commit
+list, and what a real client still has to confirm.
