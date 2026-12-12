@@ -25,7 +25,7 @@ use wiaj_core::pending_ops::{OpData, PendingOpRecord};
 use crate::combine::{self, OldCell, OpKind, PendingOp};
 use crate::interior::content::{self, ComposeSource};
 use crate::interior::{palette, scanner};
-use crate::listener::{no_physics_flags, world_max_y};
+use crate::listener::no_physics_flags;
 use crate::text::{self, msg};
 use crate::{drop, hooks, interior, items, lore, state};
 
@@ -116,8 +116,11 @@ pub async fn attach(
     let layout = interior::active_layout();
     let maximum = state::config().maximum_combined_size();
     let maximum_interior_size = layout.maximum_interior_size();
-    let maximum_interior_height =
-        layout.maximum_interior_height(world_max_y(&interior::world_name()));
+    // UPSTREAM C7 (replaced, plan 16 phase 4): the interior world's own height; the generator's
+    // observed value while the world is not loaded.
+    let interior_max_y = crate::worlds::by_key(server, &interior::world_name())
+        .map_or_else(interior::generator::interior_max_y, |w| w.get_max_y());
+    let maximum_interior_height = layout.maximum_interior_height(interior_max_y);
     let candidates: Vec<AttachmentCandidate> = match source_assembly.normalized() {
         Ok(normalized) => CombinationPlanner::attachment_candidates(
             target,
@@ -198,7 +201,6 @@ async fn apply_attachment(input: &AttachInput<'_>) {
     let plan = input.candidates.iter().find(|c| {
         attachment_space_clear(
             &world,
-            &world_name,
             &input.source_assembly,
             [c.source_origin_x(), c.source_origin_y(), c.source_origin_z()],
             &mut space_cache,
@@ -444,13 +446,12 @@ struct SpaceCache {
 /// build height, in a loaded chunk (R3) and is air.
 fn attachment_space_clear(
     world: &World,
-    world_name: &str,
     assembly: &JarAssembly,
     origin: [i32; 3],
     cache: &mut SpaceCache,
 ) -> bool {
     let min_y = world.get_min_y();
-    let max_y = world_max_y(world_name);
+    let max_y = world.get_max_y();
     for c in assembly.cells() {
         let pos = [
             origin[0].wrapping_add(c.x),

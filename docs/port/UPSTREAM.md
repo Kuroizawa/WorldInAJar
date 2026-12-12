@@ -53,7 +53,7 @@ Status values:
 | ID | Workaround / limit | Our mechanism / file | Upstream status on master | Replace now? |
 |---|---|---|---|---|
 | **Items** |||||
-| I1 | Drop an arbitrary `ItemStack` at a position (D7) | bat death-drop + `doMobLoot` check + deferred `drop_item`: `src/drop.rs`, `crates/wiaj-core/src/deferred.rs` | v0.2 ONLY: `world.drop-item`, `drop-item-naturally`, `drop-stack`, `player.drop-item` | after migration |
+| I1 | Drop an arbitrary `ItemStack` at a position (D7) | bat death-drop + `doMobLoot` check + deferred `drop_item`: `src/drop.rs`, `crates/wiaj-core/src/deferred.rs` | v0.2 ONLY: `world.drop-item`, `drop-item-naturally`, `drop-stack`, `player.drop-item` | **replaced** in plan 16 phase 4 (1.3.0): `world.drop-item` / `drop-item-naturally` |
 | I2 | Read the stack of an item entity (D7) | helper-mob pickup / `execute if data` oracle: `src/carrier.rs`, `src/transfer/` | v0.2 ONLY: `entity.get-item-stack` | after migration |
 | I3 | Item events carry no stack (item-spawn, player-drop-item, entity-pickup-item, inventory-pickup-item) | event + inventory re-scan: `src/listener/mod.rs`, `src/carrier.rs` | STILL MISSING (v0.1 and v0.2) | no |
 | I4 | Lore of jar items on the ground cannot be refreshed | rebuilt on pickup: `src/lore.rs` | v0.2 ONLY: `entity.set-item-stack` (syncs to clients) | after migration |
@@ -79,7 +79,7 @@ Status values:
 | C4 | No async chunk load / block access on unloaded chunks | deferred queue (D12) | v0.2 ONLY: `load-chunk`, `get-chunk-at-async`, `is-chunk-generated` | after migration |
 | C5 | Writes to unloaded chunks vanish, reads return air | never touch unloaded chunks | STILL (by design); avoidable with C1/C4 | — |
 | C6 | Bulk block read/write | per-block `get_block_state_id` scans: `src/interior/scanner.rs` | STILL MISSING (no region get/set, no section access). v0.2 chunk-buffer gained `fill-range`/`fill-cuboid` for generators only | no |
-| C7 | World max height not readable (320 assumed) | `DEFAULT_WORLD_MAX_Y = 320`: `src/listener/mod.rs:21` | v0.1 STILL MISSING (only `get-min-y`); v0.2 ONLY: `get-max-y`, `get-height`, `get-logical-height` | after migration |
+| C7 | World max height not readable (320 assumed) | `DEFAULT_WORLD_MAX_Y = 320`: `src/listener/mod.rs:21` | v0.1 STILL MISSING (only `get-min-y`); v0.2 ONLY: `get-max-y`, `get-height`, `get-logical-height` | **replaced** in plan 16 phase 4 (1.3.0): `world.get-max-y` |
 | C8 | `set_block_entity_nbt` on a loaded block entity was not applied; we patch x/y/z | `src/deferred.rs`, `crates/wiaj-core/src/deferred.rs` | v0.1 FIXED (5cba962): now swaps in a new block entity. Invalid NBT **still traps** | keep validation; re-test restores |
 | C9 | `resolve_block_state` with a wrong property key crashes the server | property whitelist: `src/interior/palette.rs` | STILL (both) | no |
 | C10 | Invalid state id in `set_block_state` traps | validated ids | STILL (both) | no |

@@ -166,6 +166,25 @@ Scenarios: `jar_lifecycle` (break drops the jar), `jar_combine` (detach drops a 
 `jar_portal` (portal side drop), `items_portal` (exact drop with velocity through a portal),
 selftests `drop_stack_creates_item` / `drop_into_unloaded`.
 
+### C7: the build height of a world (`src/listener/mod.rs`)
+
+Old route: `world_max_y(name)` assumed 320 for every world, 256 for the nether and the end, and the
+height the interior generator saw in its `ChunkBuffer` for the interior world.
+Native route: `world.get-max-y` (`world.wit:1087`; host `world.rs:1139-1142`: `min_y +
+dimension.height`, exclusive, the same convention as before).
+
+| Case | Decision |
+|---|---|
+| Vanilla overworld, nether, end | Same values as the assumption (320, 256, 256): no change. |
+| A world with another height (custom dimension, a plugin's world) | Now the real height; the assumption refused or allowed placements wrongly there. |
+| Placement / attachment / drop checks (`place.rs`, `attach.rs`, `drop.rs`) | They hold the `World` already: `world.get-max-y()`. |
+| Combined-jar height limit (`attach.rs`, interior world) | The interior `World` when it is loaded; else the generator's observed value, as before (the interior world exists whenever a jar is placed). |
+| Interior content generation (`content.rs`, generator context, no `World` handle) | Keeps the value read from its `ChunkBuffer`: that is a native read already, not an assumption. |
+| Lower bound | Unchanged (`get-min-y`). |
+
+Scenarios: `place_refused` (placement at the build limit), `jar_combine` / `jar_combine_shell`
+(combination height), `selftest` (85 checks).
+
 ## Edge cases to decide and write down (extend this list in phase 0)
 
 | Case | Question |

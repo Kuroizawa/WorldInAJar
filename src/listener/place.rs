@@ -21,7 +21,7 @@ use wiaj_core::item_codec::JarClass;
 use wiaj_core::record::JarRecord;
 
 use crate::interior::palette;
-use crate::listener::{no_physics_flags, world_max_y};
+use crate::listener::no_physics_flags;
 use crate::text::{self, msg};
 use crate::tick::{self, Job};
 use crate::{hooks, items, state};
@@ -295,7 +295,7 @@ fn can_place_footprint(
     placed_pos: [i32; 3],
 ) -> bool {
     let min_y = world.get_min_y();
-    let max_y = world_max_y(world_name);
+    let max_y = world.get_max_y();
     let cells: Vec<[i32; 3]> = footprint_cells(origin, assembly).collect();
     if cells.iter().any(|p| p[1] < min_y || p[1] >= max_y) {
         return false;

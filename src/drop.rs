@@ -13,7 +13,7 @@ use pumpkin_plugin_api::{Entity, ItemStack, Player, Server};
 use tracing::{debug, warn};
 use wiaj_core::deferred::Action;
 
-use crate::{carrier, deferred, items, listener, state};
+use crate::{carrier, deferred, items, state};
 
 /// Outcome of attempting to drop an item stack into a world (Plan 05 B1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,7 +101,7 @@ pub async fn drop_stack_ex(
     let Some(world) = crate::worlds::by_key(server, world_name) else {
         return DropOutcome::failed(format!("world '{world_name}' is not loaded"));
     };
-    if block[1] < world.get_min_y() || block[1] >= listener::world_max_y(world_name) {
+    if block[1] < world.get_min_y() || block[1] >= world.get_max_y() {
         return DropOutcome::failed(format!("drop position {pos:?} is outside the build height"));
     }
     // The host would spawn into an unloaded chunk too; the deferred queue handles those (D12).

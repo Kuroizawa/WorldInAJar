@@ -1,0 +1,57 @@
+# Plan 16 phase 4 C7: the build height comes from the world (`world.get-max-y`, exclusive: 320 in
+# the overworld) instead of an assumed value. A jar goes into the top block (y 319); a part attached
+# on top of it would be at y 320 and is refused (the held jar stays); the same attachment one block
+# lower (onto a jar at y 318, the new part at y 319) succeeds.
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+# a stone platform at y 317..318 around the bot; one block of it lowered to y 317 for jar C
+cmd fill ~-3 317 ~-4 ~3 318 ~2 minecraft:stone
+wait 5t
+cmd setblock ~2 318 ~-2 minecraft:air
+wait 5t
+cmd tp ~ 319 ~
+wait 10t
+anchor
+move ~0.5 ~ ~0.5
+wait 10t
+cmd jar create
+expect_chat "Created a blank World Jar."
+cmd jar create
+expect_chat "Created a blank World Jar."
+cmd jar create
+expect_chat "Created a blank World Jar."
+
+# --- A (hotbar 0) in the top block: y 319 is inside the build height
+hotbar 0
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+soft expect_block ~0 ~ ~-2 glass
+
+# --- B (hotbar 1) on top of A would be at y 320: refused, B stays in the hand
+hotbar 1
+expect_held "World in a Jar"
+sneak on
+wait 2t
+use_on ~0 ~ ~-2 up
+expect_chat "does not fit"
+sneak off
+expect_held "World in a Jar"
+
+# --- C (hotbar 2) one block lower (y 318); B on top of C is at y 319: attached
+hotbar 2
+expect_held "World in a Jar"
+use_on ~2 ~-2 ~-2 up
+expect_chat "Jar placed."
+hotbar 1
+expect_held "World in a Jar"
+sneak on
+wait 2t
+use_on ~2 ~-1 ~-2 up
+expect_chat "Jar attached. Its interior is being prepared in the background."
+sneak off
+expect_held_empty
+soft expect_block ~2 ~ ~-2 glass
+expect_no_log "SELFTEST FAIL"
