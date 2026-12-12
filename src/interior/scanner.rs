@@ -173,7 +173,7 @@ impl EventHandler<BlockBreakEvent> for InteriorBlockBreakHandler {
 }
 
 fn mark_block_hot(pos: BlockPos) {
-    // The temporary barrel of `drop::drop_stack` and the cell materialization writes are not
+    // A temporary plugin block (the selftest scratch barrel) and the cell materialization writes are not
     // player edits.
     if materialize::is_writing() || crate::drop::is_temp_block([pos.x, pos.y, pos.z]) {
         return;
@@ -295,7 +295,7 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
     if idle {
         return;
     }
-    // A temporary drop barrel is in the world: never snapshot it (retry next tick).
+    // A temporary plugin block (the selftest scratch barrel) is in the world: never snapshot it (retry next tick).
     if crate::drop::any_in_flight() {
         return;
     }

@@ -125,7 +125,7 @@ const WORLD_HEIGHT: i32 = 384;
 static WRITING: AtomicBool = AtomicBool::new(false);
 
 /// Whether the plugin itself is writing materialization blocks right now: block handlers must
-/// ignore such writes (like the temporary drop barrel).
+/// ignore such writes (like the selftest scratch barrel).
 #[must_use]
 pub fn is_writing() -> bool {
     WRITING.load(Ordering::Relaxed)

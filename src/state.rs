@@ -301,14 +301,12 @@ pub struct CombineState {
     pub journal: PendingOps,
 }
 
-/// Runtime state for the native container-scatter item drop (`crate::drop`).
+/// Temporary plugin blocks (`crate::drop`).
 #[derive(Debug, Default)]
 pub struct DropState {
-    /// Cached default state id of `minecraft:barrel`, resolved once with no properties.
-    pub barrel_state: Option<u16>,
-    /// `(world name, block position)` of temporary drop barrels currently placed. Set before the
-    /// first write and cleared after the last; our own handlers, the integrity sweep and the
-    /// interior scanner ignore these positions.
+    /// `(world name, block position)` of temporary plugin blocks currently placed (the selftest's
+    /// scratch barrel; the item drop used one per drop up to 1.2.0). Our own handlers, the
+    /// integrity sweep and the interior scanner ignore these positions.
     pub in_flight: HashSet<(String, [i32; 3])>,
 }
 

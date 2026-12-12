@@ -137,6 +137,35 @@ plugin does through a workaround, the workaround is replaced.
 
 Commit.
 
+## Phase 4 edge-case matrices (written before each replacement)
+
+### I1 / D7: drop an item stack (`src/drop.rs`)
+
+Old route: a temporary barrel in a free loaded air block, the stack moved into it, the barrel
+replaced so the host scatters it; exact drops then search and teleport the new entities.
+Native route: `world.drop-item` (exact, zero velocity) and `world.drop-item-naturally` (random
+offset 0.25..0.75 inside the block) (`world.wit:1117-1120`, host `pumpkin-wasm-host/src/world.rs:2032-2089`),
+which are Java's `dropItem` / `dropItemNaturally`.
+
+| Case | Decision |
+|---|---|
+| World not loaded | `Failed`, stack not built; callers fall back (give or deferred `DropItem`), as before. |
+| Chunk not loaded | `Failed` before the stack is built (`world.is-chunk-loaded`, C2), as before: the host would spawn into an unloaded chunk. |
+| Non-finite or out-of-range position | `Failed`, as before. |
+| Empty / air stack | `Failed("empty stack")`, no host call (a barrel refused it before). |
+| Another plugin cancels the `EntitySpawnEvent` | The host returns the entity anyway. A copy (`item-stack.clone`) is taken first; when `world.get-entity-by-id` does not find the entity the drop is `Failed` and the copy goes to the fallback: never lost (the barrel lost it silently). |
+| Stack over 10 items | One entity (the scatter split it into several). Java does the same as the new route. |
+| Exact drop with velocity (portal transfer) | `drop-item` then `entity.set-velocity`, the same call 1.2.0 made after its teleport. |
+| Natural drop position | The callers keep passing what 1.2.0 passed (the jar block or the portal-side block). The plugin hands the host the corner of the block that contains the point (`floor`), and the host adds Java's 0.25..0.75 offset, so the item lands inside that block as in 1.2.0. Java's portal-side drop starts at the block centre, half a block further; 1.2.0 already used the block, so nothing changes for players. |
+| Copy for tracking (Plan 08 A4) | `entity.get-item-stack` of the new entity (one entity, always). |
+| Jar location index (Plan 07 C1) | note the entity's uuid as before. |
+| Re-entry | `drop-item` fires `EntitySpawnEvent`; the plugin has no handler for it and holds no lock across the await. |
+| Barrel bookkeeping (`barrel_state`, relocation radius) | Removed with the barrel. `in_flight` stays: the selftest's scratch barrel (`selftest_back.rs`) still uses it so that the listeners skip its block events. |
+
+Scenarios: `jar_lifecycle` (break drops the jar), `jar_combine` (detach drops a part),
+`jar_portal` (portal side drop), `items_portal` (exact drop with velocity through a portal),
+selftests `drop_stack_creates_item` / `drop_into_unloaded`.
+
 ## Edge cases to decide and write down (extend this list in phase 0)
 
 | Case | Question |

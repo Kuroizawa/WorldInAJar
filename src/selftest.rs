@@ -2468,7 +2468,7 @@ async fn check_lore_idle(server: &Server) -> Result<(), String> {
 }
 
 /// Failed → fallback path of `drop::drop_stack`: an unloaded chunk must yield `Failed` (stack not
-/// consumed, no barrel placed) and the fallback must persist a deferred `DropItem` (never lost).
+/// built) and the fallback must persist a deferred `DropItem` (never lost).
 async fn check_drop_stack_failure_defers(server: &Server) -> Result<(), String> {
     let world = server
         .get_all_worlds()
@@ -2513,8 +2513,8 @@ async fn check_drop_stack_failure_defers(server: &Server) -> Result<(), String> 
     Ok(())
 }
 
-/// Native container-scatter drop. Needs a loaded chunk (an online player); returns `Ok(false)`
-/// (skipped) when none is available, e.g. in the headless smoke run.
+/// Native drop (`world.drop-item-naturally`). Needs a loaded chunk (an online player); returns
+/// `Ok(false)` (skipped) when none is available, e.g. in the headless smoke run.
 async fn check_drop_stack_creates_item(server: &Server) -> Result<bool, String> {
     use pumpkin_plugin_api::EntityType;
 
@@ -2559,7 +2559,7 @@ async fn check_drop_stack_creates_item(server: &Server) -> Result<bool, String> 
         return Err(format!("{created_n} item entities created, expected 1"));
     }
     if world.get_block_state_id(bp) != original || world.get_block_entity(bp).is_some() {
-        return Err("temporary barrel left behind".to_owned());
+        return Err("the drop changed the block at the drop position".to_owned());
     }
     if crate::drop::any_in_flight() {
         return Err("in-flight drop position leaked".to_owned());

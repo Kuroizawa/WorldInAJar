@@ -44,7 +44,7 @@ impl EventHandler<BlockPlaceEvent> for JarPlaceHandler {
     async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, BlockPlaceEvent>) {
         let Ok(event) = wiaj_event.get() else { return };
         let wiaj_out: BlockPlaceEvent = async move {
-        // The temporary barrel of `drop::drop_stack` is never a jar block; neither are the writes
+        // A temporary plugin block (the selftest scratch barrel) is never a jar block; neither are the writes
         // of the cell materialization.
         if crate::interior::materialize::is_writing()
             || crate::drop::is_temp_block([event.block_pos.x, event.block_pos.y, event.block_pos.z])

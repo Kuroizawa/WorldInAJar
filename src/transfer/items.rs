@@ -11,7 +11,7 @@
 //!   still holds the whole stack and a **copy handle** of it is taken; one tick later the hand
 //!   delta confirms how many items left and the single new item entity near the eye is bound to
 //!   the copy), and
-//! * the plugin's own drops ([`crate::drop`]), whose barrel yields a copy of the dropped stack.
+//! * the plugin's own drops ([`crate::drop`]), whose new item entity yields a copy of the dropped stack.
 //!
 //! It is lost — the entity is untracked and simply stays an ordinary item — on any pickup event
 //! that may concern it, any item-merge event naming it, a hopper below or a hopper minecart
@@ -1123,7 +1123,7 @@ pub async fn deliver_drop(
     jar: Option<JarId>,
     now: u64,
 ) -> bool {
-    // The persisted fallback is prepared **before** the stack is moved into the barrel: a
+    // The persisted fallback is prepared **before** the stack is handed to the host: a
     // failure after that point must still not lose it. (Re-serialization is only used for this
     // persisted path; the live path keeps the original components.)
     let blob = items::item_stack_to_blob(&stack).await;
