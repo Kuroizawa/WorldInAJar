@@ -346,6 +346,28 @@ moving out of the jar leaves with exactly 7; the old code moved none), `recall_d
 jar is removed from the ground by the recall). `items_portal`, `items_named`, `items_hopper`,
 `items_carried`, `items_styled`, `jar_back` must stay green.
 
+### E7 / E8: an entity by id or uuid, the entities in a box (`src/carrier.rs`, `src/recall.rs`, `src/preview/mirrors.rs`)
+
+Old route: no lookup by id or uuid and no box query: walk `world.get-entities()` (every entity
+of the world, two host calls per entity), or `get-nearby-entities` around the player nearest to
+the box (none near: nothing, or the whole world list). Native route: `world.get-entity-by-id`,
+`get-entity-by-uuid` (`world.wit:1132-1135`, host `world.rs:1248-1278`), `get-entities-in-box`
+(`world.wit:1138`, host `world.rs:1280-1306`).
+
+| Case | Decision |
+|---|---|
+| Dropped jar position (carrier), recall of a dropped jar with a known uuid | `get-entity-by-uuid`; the item type is still checked before a removal. |
+| A uuid that is a player | The host answers players first (`world.rs:1268`): the item type check refuses it. |
+| Mirror handles (move, props, removal, sleepers, startup cleanup) | `get-entity-by-id` per mirror: exact, independent of where players stand. The whole-world fallback for "the anchored query missed a fresh spawn" is gone: the id lookup does not lag. |
+| Entity id range | Ids are `i32` in the host; an id that does not fit is "not found". |
+| Mirror sources (`entity_sources`) and deferred mirror removal | One `get-entities-in-box` over the region: the outside of a jar is searched even when no player stands near it (before: nothing), only loaded chunks hold entities. The callers keep their own position filter (the host tests bounding boxes). |
+| Orphan sweep around players | Kept (`get-nearby-entities` around each player is what it means: tagged entities near players). |
+| Selftest cleanup | Kept: it removes every tagged test entity of the world. |
+| Cost | Fewer calls: one per looked-up entity instead of two per entity of the world. |
+
+Scenarios: `mirrors_mobs`, `mobs_portal`, `mobs_gear`, `preview_*`, `jar_back`, `recall_dropped`,
+`items_carried`, and the mirror selftests must stay green.
+
 ## Edge cases to decide and write down (extend this list in phase 0)
 
 | Case | Question |

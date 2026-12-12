@@ -871,6 +871,16 @@ pub fn player_id_from_uuid(id: uuid::Uuid) -> PlayerId {
     PlayerId::from_u128((u128::from(id.high) << 64) | u128::from(id.low))
 }
 
+/// Converts the 128 bits of a UUID to a Pumpkin WIT [`uuid::Uuid`].
+#[must_use]
+pub fn wit_uuid(bits: u128) -> uuid::Uuid {
+    #[allow(clippy::cast_possible_truncation)]
+    uuid::Uuid {
+        high: (bits >> 64) as u64,
+        low: bits as u64,
+    }
+}
+
 /// Converts a [`PlayerId`] to a Pumpkin WIT [`uuid::Uuid`].
 #[must_use]
 pub fn uuid_from_player_id(id: PlayerId) -> uuid::Uuid {

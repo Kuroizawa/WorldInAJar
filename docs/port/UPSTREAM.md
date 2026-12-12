@@ -91,6 +91,8 @@ Status values:
 | E4 | Natural spawns fire no event | void biome: `src/interior/generator.rs:116` | STILL MISSING | no |
 | E5 | `entity-spawn.entity_type` is a numeric id string | id mapping | STILL | no |
 | E6 | No per-player entity visibility; `hide/show_player` dead | client-only packets | STILL MISSING (both) | no |
+| E7 | An entity by id or uuid only by walking `world.get-entities()` | own scans: `src/carrier.rs`, `src/recall.rs`, `src/preview/mirrors.rs` | v0.2 ONLY: `world.get-entity-by-id`, `get-entity-by-uuid` (`world.wit:1132-1135`) | **replaced** in plan 16 phase 4 (1.3.0) |
+| E8 | Entities in a box only around a player (`get-nearby-entities`) or by walking the world's list | anchor player / full list: `src/preview/mirrors.rs` | v0.2 ONLY: `world.get-entities-in-box` (`world.wit:1138`) | **replaced** in plan 16 phase 4 (1.3.0): mirrors; the item phase and the recall use it too |
 | **Packets** |||||
 | P1 | No raw packets; teleport-entity, attributes, player-info, equipment, bundle, multi-block silently dropped (D5) | real NPC mirrors + supported packets only (preview plans 07/08) | v0.2 ONLY: `java-player.send-raw-packet(id, bytes)` (cc64f12). The serializer arms are **STILL missing** in both hosts | after migration (raw) |
 | P2 | Entity metadata only as hand-written bytes | own encoder | STILL MISSING (no typed metadata API) | no |

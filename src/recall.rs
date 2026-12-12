@@ -432,20 +432,17 @@ async fn remove_jar_items_near(world: &World, pos: [f64; 3], jar: JarId) -> u32 
     removed
 }
 
-/// Removes the item entity with `uuid` from a world whose chunk is loaded. Only entities of the
-/// item type are touched.
+// UPSTREAM E7 (replaced, plan 16 phase 4): native `world.get-entity-by-uuid`.
+/// Removes the item entity with `uuid` from a world whose chunk is loaded. Only an entity of the
+/// item type is touched.
 pub fn remove_item_entity(world: &World, uuid: u128) -> bool {
-    for e in world.get_entities() {
-        if !matches!(e.get_type(), EntityType::Item) {
-            continue;
-        }
-        let id = e.get_uuid();
-        if (u128::from(id.high) << 64) | u128::from(id.low) == uuid {
+    match world.get_entity_by_uuid(state::wit_uuid(uuid)) {
+        Some(e) if matches!(e.get_type(), EntityType::Item) => {
             e.remove();
-            return true;
+            true
         }
+        _ => false,
     }
-    false
 }
 
 // ---------------------------------------------------------------------------------------------

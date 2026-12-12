@@ -18,8 +18,8 @@
 //! * a slow sweep removes tagged entities that are not in the live table.
 //!
 //! No `Entity` handle is kept across ticks: a mirror (or a mobbed source) is looked up by entity
-//! id through one `get_nearby_entities` query from the nearest player of its world (or one
-//! `get_entities` for the small interior world / when nobody is near).
+//! id (`world.get-entity-by-id`), the sources of a direction with one `world.get-entities-in-box`
+//! (plan 16 phase 4, UPSTREAM E7 / E8).
 //!
 //! The skin of a player mirror is a per-viewer metadata packet (see
 //! `wiaj_core::preview::wire::mannequin_skin_metadata`).
@@ -60,8 +60,6 @@ type MirrorRef = (u32, (u64, u64));
 
 /// Ticks between debounced registry saves.
 const SAVE_DEBOUNCE_TICKS: u64 = 20;
-/// Furthest anchor player a handle query may use (blocks).
-const MAX_ANCHOR_DISTANCE: f64 = 280.0;
 /// Mirrors created per tick.
 const MAX_CREATES_PER_TICK: u32 = 1;
 /// Margin added to the query box around the targets.
@@ -358,13 +356,14 @@ pub fn on_unload(server: &Server) {
         let Some(world) = crate::worlds::by_key(server, &world_name) else {
             continue;
         };
-        let want: HashSet<u32> = ids.iter().map(|(i, _)| *i).collect();
+        // UPSTREAM E7 (replaced, plan 16 phase 4): one lookup per id, not the world's entity list.
         let mut removed: HashSet<u32> = HashSet::new();
-        for e in world.get_entities() {
-            let id = e.get_id();
-            if want.contains(&id) && is_mirror(&e) {
+        for (id, _) in &ids {
+            if let Some(e) = entity_by_id(&world, *id)
+                && is_mirror(&e)
+            {
                 e.remove();
-                removed.insert(id);
+                removed.insert(*id);
             }
         }
         state::with_mirrors(|m| {
@@ -670,7 +669,7 @@ fn entity_sources(server: &Server, act: &Activity, players: &[PlayerSnapshot], c
         (region_max[1] - region_min[1]) / 2.0 + QUERY_MARGIN,
         (region_max[2] - region_min[2]) / 2.0 + QUERY_MARGIN,
     ];
-    let raw = query_entities(server, players, &anchor_world, center, half, matches!(act.dir, Dir::Out), cap_calls);
+    let raw = query_entities(server, &anchor_world, center, half, cap_calls);
     let by_id: HashMap<PlayerId, &PlayerSnapshot> = players.iter().map(|s| (s.id, s)).collect();
     let viewer_pos = viewer_positions(act, &by_id);
     let mut out: Vec<(f64, EntSrc)> = Vec::new();
@@ -728,97 +727,43 @@ fn entity_sources(server: &Server, act: &Activity, players: &[PlayerSnapshot], c
     out
 }
 
-/// `get_nearby_entities` from the player of `world_name` nearest to `center`, or (when allowed
-/// and nobody is near) the full entity list of the world filtered by the box.
-fn query_entities(
-    server: &Server,
-    players: &[PlayerSnapshot],
-    world_name: &str,
-    center: [f64; 3],
-    half: [f64; 3],
-    allow_world_scan: bool,
-    cap_calls: &mut u64,
-) -> Vec<Entity> {
-    let anchor = players
-        .iter()
-        .filter(|s| s.world_name == world_name && s.pos.iter().all(|c| c.is_finite()))
-        .map(|s| (dist2(s.pos, center), s))
-        .min_by(|a, b| a.0.total_cmp(&b.0));
-    if let Some((d2, snap)) = anchor
-        && d2.sqrt() <= MAX_ANCHOR_DISTANCE
-    {
-        let reach = |i: usize| -> f64 {
-            (snap.pos.get(i).copied().unwrap_or(0.0) - center.get(i).copied().unwrap_or(0.0)).abs()
-                + half.get(i).copied().unwrap_or(0.0)
-        };
-        *cap_calls = cap_calls.saturating_add(3);
-        let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(snap.id)) else {
-            return Vec::new();
-        };
-        return player
-            .as_entity()
-            .get_nearby_entities(reach(0).min(512.0), reach(1).min(512.0), reach(2).min(512.0));
-    }
-    if !allow_world_scan {
-        return Vec::new();
-    }
+// UPSTREAM E8 (replaced, plan 16 phase 4): native `world.get-entities-in-box`; before, the
+// entities around the nearest player (`get_nearby_entities`), or the world's whole entity list.
+/// The entities whose box meets `center ± half` in `world_name` (two host calls).
+fn query_entities(server: &Server, world_name: &str, center: [f64; 3], half: [f64; 3], cap_calls: &mut u64) -> Vec<Entity> {
     *cap_calls = cap_calls.saturating_add(2);
     let Some(world) = crate::worlds::by_key(server, world_name) else {
         return Vec::new();
     };
-    let lo = [center[0] - half[0], center[1] - half[1], center[2] - half[2]];
-    let hi = [center[0] + half[0], center[1] + half[1], center[2] + half[2]];
-    world
-        .get_entities()
-        .into_iter()
-        .filter(|e| {
-            let p = e.get_position();
-            in_box([p.0, p.1, p.2], lo, hi)
-        })
-        .collect()
+    world.get_entities_in_box(
+        (center[0] - half[0], center[1] - half[1], center[2] - half[2]),
+        (center[0] + half[0], center[1] + half[1], center[2] + half[2]),
+    )
 }
 
+/// The entity with runtime id `id` in `world` (native `world.get-entity-by-id`).
+fn entity_by_id(world: &pumpkin_plugin_api::World, id: u32) -> Option<Entity> {
+    world.get_entity_by_id(i32::try_from(id).ok()?)
+}
+
+// UPSTREAM E7 (replaced, plan 16 phase 4): native `world.get-entity-by-id`.
 /// Handles of the entities `targets` (`id`, last position) in `world_name`, by id.
-fn fetch_handles(
-    server: &Server,
-    players: &[PlayerSnapshot],
-    world_name: &str,
-    targets: &[(u32, [f64; 3])],
-    cap_calls: &mut u64,
-) -> HashMap<u32, Entity> {
+fn fetch_handles(server: &Server, world_name: &str, targets: &[(u32, [f64; 3])], cap_calls: &mut u64) -> HashMap<u32, Entity> {
     let mut found: HashMap<u32, Entity> = HashMap::new();
     if targets.is_empty() {
         return found;
     }
-    let mut lo = [f64::INFINITY; 3];
-    let mut hi = [f64::NEG_INFINITY; 3];
-    for (_, p) in targets {
-        for i in 0..3 {
-            let v = p.get(i).copied().unwrap_or(0.0);
-            if let Some(l) = lo.get_mut(i) {
-                *l = l.min(v);
-            }
-            if let Some(h) = hi.get_mut(i) {
-                *h = h.max(v);
-            }
-        }
-    }
-    let center = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
-    let half = [
-        (hi[0] - lo[0]) / 2.0 + QUERY_MARGIN,
-        (hi[1] - lo[1]) / 2.0 + QUERY_MARGIN,
-        (hi[2] - lo[2]) / 2.0 + QUERY_MARGIN,
-    ];
-    let want: HashSet<u32> = targets.iter().map(|(i, _)| *i).collect();
-    let listed = query_entities(server, players, world_name, center, half, true, cap_calls);
-    let k = listed.len();
-    for e in listed {
+    *cap_calls = cap_calls.saturating_add(1);
+    let Some(world) = crate::worlds::by_key(server, world_name) else {
+        return found;
+    };
+    for (id, _) in targets {
         *cap_calls = cap_calls.saturating_add(1);
-        let id = e.get_id();
-        if want.contains(&id) {
-            found.insert(id, e);
+        if let Some(e) = entity_by_id(&world, *id) {
+            found.insert(*id, e);
         }
     }
+    let k = found.len();
     state::with_mirrors(|m| m.last_query_len = k);
     found
 }
@@ -1016,7 +961,7 @@ async fn create_mirror(
 }
 
 /// Removes the mirrors `keys` (host calls); the mirror table and the registry forget them.
-fn remove_mirrors(server: &Server, players: &[PlayerSnapshot], keys: &[MirrorKey], cap_calls: &mut u64) {
+fn remove_mirrors(server: &Server, keys: &[MirrorKey], cap_calls: &mut u64) {
     if keys.is_empty() {
         return;
     }
@@ -1032,29 +977,13 @@ fn remove_mirrors(server: &Server, players: &[PlayerSnapshot], keys: &[MirrorKey
     }
     let mut gone: HashSet<u32> = HashSet::new();
     for (w, targets) in &by_world {
-        let handles = fetch_handles(server, players, w, targets, cap_calls);
+        let handles = fetch_handles(server, w, targets, cap_calls);
         for (id, e) in handles {
             if is_mirror(&e) {
                 e.remove();
                 *cap_calls = cap_calls.saturating_add(2);
             }
             gone.insert(id);
-        }
-        // An entity the anchored query did not list (the spatial index lags a tick behind a
-        // fresh spawn) must not stay behind: look for it in the whole world list once.
-        let missing: HashSet<u32> = targets.iter().map(|(i, _)| *i).filter(|i| !gone.contains(i)).collect();
-        if !missing.is_empty()
-            && let Some(world) = crate::worlds::by_key(server, w)
-        {
-            *cap_calls = cap_calls.saturating_add(2);
-            for e in world.get_entities() {
-                *cap_calls = cap_calls.saturating_add(1);
-                let id = e.get_id();
-                if missing.contains(&id) && is_mirror(&e) {
-                    e.remove();
-                    gone.insert(id);
-                }
-            }
         }
     }
     debug!("mirrors removed: {} ({} found and removed in the world)", infos.len(), gone.len());
@@ -1124,7 +1053,7 @@ pub async fn tick(server: &Server, _budget: &mut Budget) {
             .collect()
     })
     .unwrap_or_default();
-    remove_mirrors(server, &players, &stale, &mut call_count);
+    remove_mirrors(server, &stale, &mut call_count);
 
     // 2. Per active direction: reconcile the sources and collect the poses.
     let mut candidates: Vec<MoveJob> = Vec::new();
@@ -1148,11 +1077,11 @@ pub async fn tick(server: &Server, _budget: &mut Budget) {
                 jobs.push(job);
             }
         }
-        apply_moves(server, &players, jobs, &mut call_count).await;
+        apply_moves(server, jobs, &mut call_count).await;
     }
 
     // 4. Properties, skins, sweep, registry.
-    refresh_props(server, &acts, &players, now, &mut call_count).await;
+    refresh_props(server, &acts, now, &mut call_count).await;
     send_skins(server, &acts, now, &mut call_count).await;
     if now.saturating_sub(state::with_mirrors(|m| m.last_sweep).unwrap_or(0)) >= SWEEP_TICKS {
         state::with_mirrors(|m| m.last_sweep = now);
@@ -1350,7 +1279,7 @@ async fn step_activity(
                 .collect()
         })
         .unwrap_or_default();
-        remove_mirrors(server, players, &drop_keys, cap_calls);
+        remove_mirrors(server, &drop_keys, cap_calls);
         // Create what is new.
         let existing: HashSet<MirrorKey> =
             state::with_mirrors(|m| m.mirrors.keys().copied().collect()).unwrap_or_default();
@@ -1420,18 +1349,18 @@ async fn step_activity(
     // or `reconcile` triggered it) and did not list it.
     if !vanished.is_empty() {
         debug!("mirror sources gone for jar {} {:?}: {} (reconcile {reconcile})", act.jar, act.dir, vanished.len());
-        remove_mirrors(server, players, &vanished, cap_calls);
+        remove_mirrors(server, &vanished, cap_calls);
     }
 }
 
-async fn apply_moves(server: &Server, players: &[PlayerSnapshot], jobs: Vec<MoveJob>, cap_calls: &mut u64) {
+async fn apply_moves(server: &Server, jobs: Vec<MoveJob>, cap_calls: &mut u64) {
     let mut by_world: HashMap<String, Vec<MoveJob>> = HashMap::new();
     for j in jobs {
         by_world.entry(j.world.clone()).or_default().push(j);
     }
     for (world_name, list) in by_world {
         let targets: Vec<(u32, [f64; 3])> = list.iter().map(|j| (j.entity_id, j.from)).collect();
-        let handles = fetch_handles(server, players, &world_name, &targets, cap_calls);
+        let handles = fetch_handles(server, &world_name, &targets, cap_calls);
         let mut lost: Vec<MirrorKey> = Vec::new();
         for job in list {
             let Some(entity) = handles.get(&job.entity_id) else {
@@ -1476,7 +1405,7 @@ async fn apply_moves(server: &Server, players: &[PlayerSnapshot], jobs: Vec<Move
 
 /// Refreshes the properties of up to [`PROPS_PER_TICK`] due mirrors (equipment, flags, name,
 /// skin texture of players; everything `transfer::mobs` can capture for mobs).
-async fn refresh_props(server: &Server, acts: &[Activity], players: &[PlayerSnapshot], now: u64, cap_calls: &mut u64) {
+async fn refresh_props(server: &Server, acts: &[Activity], now: u64, cap_calls: &mut u64) {
     struct Due {
         key: MirrorKey,
         world: String,
@@ -1523,7 +1452,7 @@ async fn refresh_props(server: &Server, acts: &[Activity], players: &[PlayerSnap
     }
     for (world_name, list) in by_world {
         let targets: Vec<(u32, [f64; 3])> = list.iter().map(|d| (d.entity_id, d.pos)).collect();
-        let handles = fetch_handles(server, players, &world_name, &targets, cap_calls);
+        let handles = fetch_handles(server, &world_name, &targets, cap_calls);
         for d in list {
             let Some(mirror) = handles.get(&d.entity_id) else {
                 continue;
@@ -1557,7 +1486,7 @@ async fn refresh_props(server: &Server, acts: &[Activity], players: &[PlayerSnap
                         None => continue,
                     };
                     let src_targets = [(*entity_id, d.pos)];
-                    let src = fetch_handles(server, players, &src_world, &src_targets, cap_calls);
+                    let src = fetch_handles(server, &src_world, &src_targets, cap_calls);
                     if let Some(source) = src.get(entity_id)
                         && let Some(cap) = mobs::capture(source).await
                     {
@@ -1745,10 +1674,9 @@ pub fn remove_entity_near(server: &Server, world_name: &str, pos: [f64; 3], uuid
     let Some(target) = uuid_from_hex(uuid) else {
         return false;
     };
-    let players = tick::cached_players(server);
     let mut calls = 0u64;
     let half = [24.0, 384.0, 24.0];
-    let found = query_entities(server, &players, world_name, pos, half, true, &mut calls);
+    let found = query_entities(server, world_name, pos, half, &mut calls);
     let mut removed = false;
     for e in found {
         if uuid_pair(e.get_uuid()) == target && is_mirror(&e) {
@@ -1837,9 +1765,8 @@ pub fn wake(server: &Server, player: PlayerId) {
     let Some(s) = state::with_mirrors(|m| m.sleepers.remove(&player)).flatten() else {
         return;
     };
-    let players = tick::cached_players(server);
     let mut c = 0u64;
-    let handles = fetch_handles(server, &players, &s.world, &[(s.entity_id, s.pos)], &mut c);
+    let handles = fetch_handles(server, &s.world, &[(s.entity_id, s.pos)], &mut c);
     let found = handles.get(&s.entity_id).is_some_and(|e| {
         if is_mirror(e) {
             e.remove();
@@ -1950,7 +1877,7 @@ pub async fn selftest_cycle(server: &Server) -> Result<(u64, u64), String> {
         if mid == source_id {
             return Err("the mirror is the source".into());
         }
-        let find = |id: u32| world.get_entities().into_iter().find(|e| e.get_id() == id);
+        let find = |id: u32| entity_by_id(&world, id);
         let m = find(mid).ok_or("the mirror entity does not exist")?;
         let want = map_pose(&act, src.pose);
         let p = m.get_position();
@@ -2002,7 +1929,7 @@ pub async fn selftest_cycle(server: &Server) -> Result<(u64, u64), String> {
             from_rot: Some((want.yaw, want.pitch)),
         };
         let mut move_calls = 0u64;
-        apply_moves(server, &[], vec![job], &mut move_calls).await;
+        apply_moves(server, vec![job], &mut move_calls).await;
         let m = find(mid).ok_or("the mirror vanished while moving")?;
         let p = m.get_position();
         let want2 = map_pose(&act, moved);
@@ -2014,7 +1941,7 @@ pub async fn selftest_cycle(server: &Server) -> Result<(u64, u64), String> {
         }
         drop(m);
         let mut rm_calls = 0u64;
-        remove_mirrors(server, &[], &[key], &mut rm_calls);
+        remove_mirrors(server, &[key], &mut rm_calls);
         if find(mid).is_some() {
             return Err("the mirror survived its removal".into());
         }
