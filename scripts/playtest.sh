@@ -69,7 +69,9 @@ case "${1:-pumpkin-port}" in
     git -C "$WT" checkout -q --detach "$commit"
     git -C "$WT" reset -q --hard "$commit"
     ( cd "$WT" && CARGO_TARGET_DIR="$TARGET" cargo build --release 2>&1 | tail -2 )
-    wasm="$TARGET/wasm32-wasip2/release/world_in_a_jar.wasm"
+    # The build target comes from the branch (wasm32-wasip2 up to 1.2.0, wasm32-wasip3 from 1.3.0).
+    triple="$(sed -n 's/^target *= *"\(.*\)"/\1/p' "$WT/.cargo/config.toml" | head -1)"
+    wasm="$TARGET/${triple:-wasm32-wasip3}/release/world_in_a_jar.wasm"
     [ -f "$wasm" ] || { echo "build produced no wasm" >&2; exit 1; }
     stop_server
     # The server binary runs under its own process name so that a stray `pkill pumpkin` from a
