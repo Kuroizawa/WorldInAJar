@@ -107,7 +107,7 @@ Actions:
 | `sneak on\|off`, `sprint on\|off`, `jump on\|off` | input flags |
 | `hotbar <0-8>` | select a hotbar slot |
 | `hotbar_find <text> [3s]` | select the hotbar slot whose item description contains `<text>` (FAIL when none): the server auto-collects stray drops, e.g. decaying leaves of the random-seed world, into the first free slot, so a returned item does not always land in slot 0 |
-| `use_on <block> <face> [cursor=x,y,z]` | right-click a face (`down up north south west east`): looks at the face centre (or `cursor`, 0..1 in the block) first, as the plugin resolves clicks by ray trace |
+| `use_on <block> <face> [cursor=x,y,z] [hand=off]` | right-click a face (`down up north south west east`): looks at the face centre (or `cursor`, 0..1 in the block) first, as a client does; the face sent is `<face>` (the plugin uses the face of the event since 1.3.0, no ray trace); `hand=off` clicks with the off hand |
 | `use_item` | right-click the air |
 | `break <block> [face=up] [ticks=12]` | survival digging: start, wait, finish (glass by hand needs ~7 ticks) |
 | `drop [stack]` | Q / Ctrl-Q with the held item (the bot predicts the removal locally, like the vanilla client) |
@@ -263,6 +263,7 @@ iteration of the plugin API, the scenario is **SKIPPED, loudly** (a `SKIP` line,
 | `place_refused` | a 2x1x1 jar placed where its second block is occupied: the refusal message twice, the item still held, then a normal placement once the obstacle is gone (the client-side re-sync of the hand needs a real client) |
 | `build_limit` | plan 16 C7: the build height is the world's (`world.get-max-y`, 320 in the overworld): a jar is placed in the top block (y 319), a part attached on top of it (y 320) is refused with "does not fit" and stays in the hand, the same attachment one block lower (onto a jar at y 318) succeeds |
 | `break_world` | plan 16 V4: the break event names its world (`target-world`): with a jar in the nether, `/setblock ... destroy` at the same coordinates in the overworld is a normal break (no "non-player break of jar block"; 1.2.0 cancelled it), the same command on the jar's own glass in the nether is cancelled and the glass returns |
+| `click_hands` | plan 16 V1/V10: the interact event's `clicked-face` and `hand`: an off-hand click on the portal decides nothing, a click sent as `east` while looking at the east face does not enter, the same look sent as `south` (the portal) enters (1.2.0 entered on the off-hand click and ray-traced the east face for the last one; both checks fail on the old handler) |
 | `portal_touch_off` | default config (`transfer.players = false`): walking into the portal face and into the inner door wall moves nobody, the right-click still enters and leaves (`jar_portal` runs the touch behaviour with the key on) |
 | `preview_replace_occupied` | two bots: a jar is broken and placed again while the other bot is inside; the miniature (a gold block + the portal face) is drawn again for the bot outside, also after walking away and back |
 | `combine_occupied` | two bots: a jar is grown (attach) and shrunk (detach) while the other bot is inside; the occupant is frozen, gets the blocks around them again (floor + own build), stays an occupant; dropping below the floor puts them back |

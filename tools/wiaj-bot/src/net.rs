@@ -541,7 +541,7 @@ impl Bot {
     /// Right-click a block face, as a client does: look at the face centre, then use-item-on.
     /// `cursor` overrides the clicked point inside the block (0..1 per axis; default: the
     /// face centre).
-    pub async fn use_on(&self, block: BlockPos, face: u8, cursor: Option<Vector3<f32>>) -> Result<(), String> {
+    pub async fn use_on(&self, block: BlockPos, face: u8, cursor: Option<Vector3<f32>>, off_hand: bool) -> Result<(), String> {
         let (_, default_cursor) = face_geometry(face);
         let cursor = cursor.unwrap_or(default_cursor);
         let centre = Vector3::new(
@@ -553,11 +553,11 @@ impl Bot {
         tokio::time::sleep(Duration::from_millis(60)).await;
         let seq = self.next_seq();
         self.transcript.log(&format!(
-            ">> use_on {} {} {} face={face} (yaw {yaw:.1} pitch {pitch:.1}) seq={seq}",
-            block.0.x, block.0.y, block.0.z
+            ">> use_on {} {} {} face={face}{} (yaw {yaw:.1} pitch {pitch:.1}) seq={seq}",
+            block.0.x, block.0.y, block.0.z, if off_hand { " hand=off" } else { "" }
         ));
         send(&self.writer, &SUseItemOn {
-            hand: VarInt(0),
+            hand: VarInt(i32::from(off_hand)),
             position: block,
             face: VarInt(i32::from(face)),
             cursor_pos: cursor,

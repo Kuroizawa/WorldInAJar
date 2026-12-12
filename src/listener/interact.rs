@@ -1,15 +1,15 @@
 //! Click handling (`PlayerInteractEvent`, Plan 05 E, spec03 §A.6 / §A.7 / §A.29 / §A.30).
 //!
-//! # Reach constant (Plan 05 E1 open question)
+//! The clicked face and the hand come with the event (plugin API v0.2, `clicked-face`, `hand`).
+//! Up to 1.2.0 neither was known: the plugin ray-traced from the eyes to find the face (UPSTREAM
+//! V1, replaced in plan 16 phase 4).
 //!
-//! `pumpkin-core/src/entity/player.rs` `Player::block_interaction_range`:
-//! `if self.gamemode.load() == GameMode::Creative { 5.0 } else if is_bedrock { attr.max(5.0) }
-//! else { living_entity.get_attribute_value(&Attributes::BLOCK_INTERACTION_RANGE) }` (vanilla
-//! default attribute 4.5). The ray trace therefore uses 5.0 in creative and 4.5 otherwise.
-//!
-//! The event fires 1-4 times per click: results are de-duplicated per `(player, tick)`.
+//! Only a main-hand event decides, as in Java (`hand == HAND`). One click can still fire the
+//! event twice for the main hand (`use_item_on`, then `use_item` with the host's own ray trace),
+//! so the decision is remembered per `(player, tick)`; the off-hand event of that tick repeats
+//! it, so the off-hand item is not used on a click that was already handled.
 
-use pumpkin_plugin_api::common::{GameMode, Hand};
+use pumpkin_plugin_api::common::Hand;
 use pumpkin_plugin_api::events::{
     EventHandler, EventPriority, PlayerInteractEvent,
 };
@@ -20,7 +20,7 @@ use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::item_codec::JarClass;
 use wiaj_core::interaction::{
     ClickContext, ClickDecision, HeldItemKind, PortalInstallValidation, decide_click,
-    face_from_eye, validate_portal_install,
+    validate_portal_install,
 };
 use wiaj_core::record::JarRecord;
 
@@ -28,13 +28,6 @@ use crate::spectator::SpectatorStart;
 use crate::permissions::{self, perm};
 use crate::text::{self, msg};
 use crate::{drop, hooks, interior, items, listener, state};
-
-/// Survival block interaction range (vanilla default attribute value).
-const REACH_SURVIVAL: f64 = 4.5;
-/// Creative block interaction range.
-const REACH_CREATIVE: f64 = 5.0;
-/// Approximate standing / sneaking eye heights used when the eye position cannot be read.
-const FALLBACK_EYE_HEIGHT: f64 = 1.62;
 
 /// Registers the blocking `PlayerInteractEvent` handler.
 pub fn register_events(context: &Context) -> Result<(), String> {
@@ -49,7 +42,7 @@ pub fn register_events(context: &Context) -> Result<(), String> {
 
 struct JarInteractHandler;
 
-// UPSTREAM V1: interact event has no face/hand/item, 1-4 per click: ray trace + per-tick dedupe (missing)
+// UPSTREAM V1 / V10 (replaced, plan 16 phase 4): `clicked-face` and `hand` come with the event
 impl EventHandler<PlayerInteractEvent> for JarInteractHandler {
     async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerInteractEvent>) {
         let Ok(mut event) = wiaj_event.get() else { return };
@@ -61,12 +54,23 @@ impl EventHandler<PlayerInteractEvent> for JarInteractHandler {
             return event;
         };
         let pos = [clicked.x, clicked.y, clicked.z];
+        let player_id = state::player_id_from_uuid(event.player.get_id());
+        let tick = state::current_tick();
+        if !matches!(event.hand, Hand::Right) {
+            // Off hand: never decides (Java `hand == HAND`); repeats this tick's main-hand decision.
+            if let Some(cancelled) = recall_click(player_id, tick) {
+                event.cancelled |= cancelled;
+            }
+            return event;
+        }
+        // Every right-click-block fire site sets the face (`use_item_on.rs`, `use_item.rs`).
+        let Some(face) = event.clicked_face.as_ref().map(face_from_direction) else {
+            return event;
+        };
 
         // §A.19 (LOW, before the enter/exit logic): a bed inside a jar sets the jar's respawn
         // point. Names are compared by suffix; the check is a string test, no host call.
         if event.block.ends_with("_bed") {
-            let player_id = state::player_id_from_uuid(event.player.get_id());
-            let tick = state::current_tick();
             if let Some(cancelled) = recall_click(player_id, tick) {
                 event.cancelled |= cancelled;
                 return event;
@@ -93,14 +97,12 @@ impl EventHandler<PlayerInteractEvent> for JarInteractHandler {
         }
 
         // De-duplicate per (player, tick).
-        let player_id = state::player_id_from_uuid(event.player.get_id());
-        let tick = state::current_tick();
         if let Some(cancelled) = recall_click(player_id, tick) {
             event.cancelled |= cancelled;
             return event;
         }
 
-        let cancel = process_click(&server, &event.player, player_id, pos, &candidates, exit_jar).await;
+        let cancel = process_click(&server, &event.player, player_id, pos, face, &candidates, exit_jar).await;
         remember_click(player_id, tick, cancel);
         event.cancelled |= cancel;
         event
@@ -141,6 +143,7 @@ async fn process_click(
     player: &Player,
     player_id: PlayerId,
     pos: [i32; 3],
+    face: Face,
     candidates: &[(JarId, String)],
     exit_jar: Option<JarRecord>,
 ) -> bool {
@@ -157,8 +160,6 @@ async fn process_click(
     if jar.is_none() && exit_inside.is_none() {
         return false;
     }
-
-    let face = resolve_face(player, pos);
 
     let mut held_stack: Option<ItemStack> = None;
     let mut held = HeldItemKind::Empty;
@@ -307,29 +308,6 @@ async fn classify_held(stack: Option<&ItemStack>) -> HeldItemKind {
 /// face and the block is the door block.
 fn is_portal_click(jar: &JarRecord, face: Face, pos: [i32; 3]) -> bool {
     jar.door() == Some(face) && jar.door_block() == Some(pos)
-}
-
-/// Resolves the clicked face: the ray trace when it agrees with the event's block, otherwise
-/// the face the eye position looks at (`face_from_eye`).
-fn resolve_face(player: &Player, pos: [i32; 3]) -> Face {
-    let reach = if matches!(player.get_gamemode(), GameMode::Creative) {
-        REACH_CREATIVE
-    } else {
-        REACH_SURVIVAL
-    };
-    if let Some(hit) = player.ray_trace_block(reach, false)
-        && [hit.pos.x, hit.pos.y, hit.pos.z] == pos
-    {
-        return face_from_direction(&hit.face);
-    }
-    let eye = player.as_entity().get_eye_position();
-    let eye = if eye.0.is_finite() && eye.1.is_finite() && eye.2.is_finite() {
-        [eye.0, eye.1, eye.2]
-    } else {
-        let p = player.get_position();
-        [p.0, p.1 + FALLBACK_EYE_HEIGHT, p.2]
-    };
-    face_from_eye(eye, pos)
 }
 
 /// Maps the host block direction to the core [`Face`].

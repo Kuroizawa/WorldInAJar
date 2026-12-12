@@ -245,6 +245,29 @@ Scenario `break_world`: a jar in the nether. In the overworld at the same coordi
 `/setblock … destroy` breaks normally (no "non-player break of jar block"). In the nether the same
 command on the jar's glass is cancelled, and the glass returns.
 
+### V1 / V10: the clicked face and hand of an interact event (`src/listener/interact.rs`)
+
+Old route: the event had neither face nor hand. The plugin ray-traced from the eyes to find the
+face (falling back to the eye direction) and handled every event of a tick once (1-4 events per
+click).
+Native route: `player-interact-event.clicked-face` and `hand` (`event.wit:190-198`). The face
+comes from the client's packet (`use_item_on.rs:30-50`), or from the host's own ray trace for
+`use_item` (`use_item.rs:40-70`).
+
+| Case | Decision |
+|---|---|
+| Face | `clicked-face`: what the client clicked, Java's `getBlockFace`. The ray trace and eye fallback are removed. |
+| Hand | Only a main-hand event decides (Java: `hand == HAND`, spec03 §A.6, §A.7, §A.19). |
+| Off-hand event in the same tick as a main-hand decision | Repeats that decision (cancels when it cancelled), as 1.2.0 did. Otherwise the off-hand item could be used on a jar click that was already handled. Java leaves the off-hand event alone. Kept for safety; it changes nothing a player sees. |
+| Off-hand event without a main-hand decision in that tick | Left alone (Java). |
+| A second main-hand event in the same tick (`use_item_on` then `use_item`) | The per-tick dedupe stays: `use_item` fires again with the host's ray-traced face. |
+| `clicked-face` missing on a right-click-block event | Not produced by any fire site (`use_item_on.rs`, `use_item.rs`); the event is left alone. |
+| Bed inside a jar (§A.19) | Main hand only, like the rest. |
+
+Scenarios: every click scenario (`jar_lifecycle`, `jar_portal`, `jar_combine*`, `place_refused`,
+`build_limit`, `slot_insert`, `spectate_*`, `items_*`), plus a check that an off-hand click does not
+decide.
+
 ## Edge cases to decide and write down (extend this list in phase 0)
 
 | Case | Question |

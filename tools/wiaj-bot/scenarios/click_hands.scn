@@ -1,0 +1,46 @@
+# Plan 16 phase 4 V1 / V10: the interact event carries the clicked face and the hand.
+#   * an off-hand right-click on the portal face decides nothing (Java: `hand == HAND`): no enter;
+#   * the face is the one the client sent, not a ray trace from the eyes: the bot looks at the
+#     jar's east face but sends `south` (the portal) and enters; the same look with `east` does not.
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 10t
+expect_held_empty
+
+# --- off hand on the portal face: nothing happens
+mark
+use_on ~0 ~ ~-2 south hand=off
+expect_no_world_change 2s
+expect_no_log "face=SOUTH"                    # no decision at all for the off hand
+
+# --- stand east of the jar, where only its east face can be seen
+move ~2.5 ~ ~-1.5
+wait 10t
+# --- looking at the east face and clicking `east`: not the portal, nothing happens
+use_on ~0 ~ ~-2 east cursor=1.0,0.5,0.5
+expect_no_world_change 2s
+expect_no_log "-> Enter"
+
+# --- the same look, but the packet says `south` (the portal): the bot enters (1.2.0 ray-traced
+# from the eyes, saw the east face and did nothing)
+use_on ~0 ~ ~-2 south cursor=1.0,0.5,0.5
+expect_world_change
+expect_log "face=SOUTH"
+expect_log "-> Enter"
+cmd jar exit
+expect_world_change
+expect_near $outside 2.5
+expect_no_log "SELFTEST FAIL"

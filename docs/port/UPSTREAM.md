@@ -96,7 +96,7 @@ Status values:
 | P2 | Entity metadata only as hand-written bytes | own encoder | STILL MISSING (no typed metadata API) | no |
 | P3 | Packet sends were awaited (backpressure) | budgeted packet queues | CHANGED for v0.1 too (0dceae3): sends are non-blocking; more than 64 MB pending **disconnects** the client | keep budgets |
 | **Events** |||||
-| V1 | `player-interact-event`: no face/hand/item, 1–4 events per click (D8) | ray trace + per-tick dedupe: `src/listener/interact.rs` | STILL (both) | no |
+| V1 | `player-interact-event`: no face/hand/item, 1–4 events per click (D8) | ray trace + per-tick dedupe: `src/listener/interact.rs` | STILL (both) | **replaced** in plan 16 phase 4 (1.3.0): `clicked-face`, `hand`; the per-tick dedupe stays (`use_item` repeats the event) |
 | V2 | Event priority ignored | registration order | STILL | no |
 | V3 | `block-place-event`: no hand/item/against-position | read held item ourselves: `src/listener/place.rs` | STILL | no |
 | V4 | `block-break-event`: no world; non-player breaks world-blind; explosions don't fire it | `src/listener/break_.rs`, `src/listener/protect.rs` | STILL | **replaced** in plan 16 phase 4 (1.3.0): `block-break-event.target-world` |
@@ -105,7 +105,7 @@ Status values:
 | V7 | `player-teleport-event`: `to` not applied, no world | cancel + corrective teleport next tick: `src/listener/isolation.rs` | STILL | no |
 | V8 | `set-respawn-location` dead; spawn-location event fires on respawn only | `PlayerSpawnLocationEvent` + tick re-check: `src/listener/isolation.rs` | STILL | no |
 | V9 | No cheap move event | per-tick polling: `src/transfer/players.rs` | STILL (`player-move-event` fires per packet on the tick) | no |
-| V10 | Bed hand cannot be told apart | name suffix `_bed` | STILL (= V1) | no |
+| V10 | Bed hand cannot be told apart | name suffix `_bed` | STILL (= V1) | **replaced** in plan 16 phase 4 (1.3.0): `hand` |
 | V11 | `world-save` `world_name` is a Debug dump | not used | STILL | — |
 | **Worlds** |||||
 | W1 | Custom worlds not reloaded on restart; generator not remembered (D3) | `create_world` + `set_chunk_generator` on every load: `src/interior/world.rs` | STILL MISSING | no |

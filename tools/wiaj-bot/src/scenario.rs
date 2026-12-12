@@ -447,18 +447,23 @@ impl Ctx {
             }
             "use_on" => {
                 let (b, n) = self.block_arg(&a, 0)?;
-                let face = face_id(a.get(n).ok_or("use_on <x y z> <face> [cursor=x,y,z]")?)?;
-                let cursor = match a.get(n + 1).and_then(|c| c.strip_prefix("cursor=")) {
-                    Some(c) => {
+                let face = face_id(a.get(n).ok_or("use_on <x y z> <face> [cursor=x,y,z] [hand=off]")?)?;
+                let mut cursor = None;
+                let mut off_hand = false;
+                for opt in a.iter().skip(n + 1) {
+                    if let Some(c) = opt.strip_prefix("cursor=") {
                         let v: Vec<f32> = c.split(',').filter_map(|t| t.parse().ok()).collect();
-                        match v.as_slice() {
+                        cursor = match v.as_slice() {
                             [x, y, z] => Some(Vector3::new(*x, *y, *z)),
                             _ => return Err(format!("bad cursor '{c}' (cursor=0.5,0.8,1.0)")),
-                        }
+                        };
+                    } else if opt == "hand=off" {
+                        off_hand = true;
+                    } else if opt != "hand=main" {
+                        return Err(format!("unknown use_on option '{opt}' (cursor=x,y,z or hand=off)"));
                     }
-                    None => None,
-                };
-                bot.use_on(b, face, cursor).await?;
+                }
+                bot.use_on(b, face, cursor, off_hand).await?;
                 Ok(Outcome::Ok)
             }
             "use_item" => {
