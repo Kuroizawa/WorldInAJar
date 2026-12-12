@@ -28,6 +28,8 @@
 #     because it was built for another plugin API, the scenario is SKIPPED, loudly;
 #     `# plugins: dhfixture` builds tools/wiaj-bot/fixtures/dh-fixture into target/dh-fixture/: a
 #     tiny plugin named DistantHorizonsSupportPumpkin that answers the documented messages).
+#     Before the bot joins, mob spawning is turned off and every non-player entity is removed
+#     (Pumpkin 0.3.0 spawns animals with new chunks); `# wild-mobs: on` keeps them.
 #   env: BOT_PORT (default 25600), BOT_NAME (default WiajBot), BOT_RUST_LOG (server log filter,
 #        default "info,pumpkin_wasm_host::logging=debug,pumpkin_wasm_host_common=debug" so the plugin's debug lines are visible)
 #
@@ -363,6 +365,17 @@ for scn in "${scenarios[@]}"; do
     stop_server
     exec 3>&- 2>/dev/null || true
     continue
+  fi
+  # Pumpkin 0.3.0 spawns animals with new chunks and over time (natural_spawner.rs:630). A wild
+  # animal standing on a block a scenario uses blocks the placement, and an `@e[type=...]` selector
+  # can pick it, so mob spawning is turned off and the spawn area is emptied before the bot joins.
+  # A scenario with the header `# wild-mobs: on` keeps them.
+  if ! grep -qE '^#[[:space:]]*wild-mobs:[[:space:]]*on' "$scn"; then
+    printf 'gamerule spawn_mobs false\nkill @e[type=!player]\n' >&3
+    for _ in $(seq 1 40); do
+      if sed 's/\x1b\[[0-9;]*m//g' "$OUT/server.log" | grep -qE '^(Killed [0-9]+ entit|No entity was found)'; then break; fi
+      sleep 0.25
+    done
   fi
   set +e
   "$BOT_BIN" --scenario "$scn" --port "$PORT" --name "$NAME" \

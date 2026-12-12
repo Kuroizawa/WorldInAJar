@@ -46,7 +46,7 @@ wait 20t
 expect_inv "cobblestone x20"
 echo "all 20 arrived inside (exactly 20, no duplicate)"
 # now throw them back out against the inner door wall
-hotbar 0
+hotbar_find "cobblestone x20"               # stray drops pulled along by the tp may take slot 0
 expect_held "cobblestone x20"
 look 0 25
 wait 3t
