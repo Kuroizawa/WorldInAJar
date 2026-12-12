@@ -32,7 +32,7 @@ pub fn register_events(context: &Context) -> Result<(), String> {
 
 struct JarBreakHandler;
 
-// UPSTREAM V4: break event has no world, non-player breaks are world-blind (missing)
+// UPSTREAM V4 (replaced, plan 16 phase 4): the event names its world (`target-world`)
 impl EventHandler<BlockBreakEvent> for JarBreakHandler {
     async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, BlockBreakEvent>) {
         let Ok(mut event) = wiaj_event.get() else { return };
@@ -64,26 +64,25 @@ impl EventHandler<BlockBreakEvent> for JarBreakHandler {
         };
         if candidates.is_empty() && boundary.is_none() {
             // Not a jar block: only the preview notification (spec03 §A.5).
-            if hooks::preview::active()
-                && let Some(player) = event.player.as_ref()
-            {
-                hooks::preview::transport_block(&crate::worlds::key_of(&player.get_world()), pos);
+            if hooks::preview::active() && event.player.is_some() {
+                hooks::preview::transport_block(&crate::worlds::key_of(&event.target_world), pos);
             }
             return event;
         }
 
+        let world_name = crate::worlds::key_of(&event.target_world);
         let Some(player) = event.player.as_ref() else {
-            // Non-player break. A jar can only be picked up by a player: cancel and verify.
-            if let Some((jar_id, _)) = candidates.first() {
+            // Non-player break. A jar can only be picked up by a player: cancel and verify. Only a
+            // jar of the event's own world counts (up to 1.2.0 the world was unknown and a jar at
+            // the same coordinates in any world was enough).
+            if let Some((jar_id, _)) = candidates.iter().find(|(_, world)| *world == world_name) {
                 event.cancelled = true;
                 tick::run_later(1, Job::IntegrityJar(*jar_id));
-                debug!("non-player break of jar block {pos:?} cancelled");
+                debug!("non-player break of jar block {pos:?} in {world_name} cancelled");
             }
             // A barrier shell block cannot be broken by fluids/pistons/explosions.
             return event;
         };
-
-        let world_name = crate::worlds::key_of(&player.get_world());
 
         // Step 2: not a placed-jar block of this world -> boundary protection.
         let jar_here = candidates

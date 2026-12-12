@@ -1,0 +1,54 @@
+# Plan 16 phase 4 V4: a block-break event now names its world (`target-world`). A break without a
+# player (here `/setblock ... destroy`) at the coordinates of a jar in ANOTHER world is not
+# touched (1.2.0 knew no world and cancelled it); the same break of the jar's own block is still
+# cancelled, and the integrity sweep puts the glass back.
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+
+# --- a jar in the nether at (40, 100, 38)
+cmd execute in minecraft:the_nether run tp {bot} 40 100 40
+expect_world_change 10s
+expect_dimension minecraft:the_nether
+wait 40t
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+move ~0.5 ~ ~0.5
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+soft expect_block ~0 ~ ~-2 glass
+
+# --- the overworld, same coordinates: a stone block broken by /setblock destroy is a normal break
+cmd execute in minecraft:overworld run tp {bot} 40 100 40
+expect_world_change 10s
+expect_dimension minecraft:overworld
+wait 40t
+cmd setblock 40 99 40 minecraft:stone
+cmd setblock 40 100 38 minecraft:stone
+wait 5t
+mark
+cmd setblock 40 100 38 minecraft:dirt destroy
+wait 10t
+expect_no_log "non-player break of jar block"
+soft expect_block ~0 ~ ~-2 dirt
+
+# --- back in the nether: the same break of the jar's own glass is cancelled and the glass returns
+cmd execute in minecraft:the_nether run tp {bot} 40 100 40
+expect_world_change 10s
+expect_dimension minecraft:the_nether
+wait 40t
+mark
+cmd setblock 40 100 38 minecraft:air destroy
+expect_log "non-player break of jar block" 5s
+wait 20t
+expect_block ~0 ~ ~-2 glass
+cmd jar list
+expect_chat "World jars (1):"
+expect_no_log "SELFTEST FAIL"

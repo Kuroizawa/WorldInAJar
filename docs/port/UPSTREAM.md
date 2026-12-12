@@ -99,7 +99,7 @@ Status values:
 | V1 | `player-interact-event`: no face/hand/item, 1–4 events per click (D8) | ray trace + per-tick dedupe: `src/listener/interact.rs` | STILL (both) | no |
 | V2 | Event priority ignored | registration order | STILL | no |
 | V3 | `block-place-event`: no hand/item/against-position | read held item ourselves: `src/listener/place.rs` | STILL | no |
-| V4 | `block-break-event`: no world; non-player breaks world-blind; explosions don't fire it | `src/listener/break_.rs`, `src/listener/protect.rs` | STILL | no |
+| V4 | `block-break-event`: no world; non-player breaks world-blind; explosions don't fire it | `src/listener/break_.rs`, `src/listener/protect.rs` | STILL | **replaced** in plan 16 phase 4 (1.3.0): `block-break-event.target-world` |
 | V5 | Explosion/piston events: no block list, no world | integrity repair sweep + push-line check: `src/listener/protect.rs` | STILL; `entity-explode.entity_id` is now filled in for sourced explosions (c331e9a) | no |
 | V6 | Not fired: entity-remove, block-multi-place, block-fade, world-load for `create_world`, chunk load/unload | polling / sweeps | STILL | no |
 | V7 | `player-teleport-event`: `to` not applied, no world | cancel + corrective teleport next tick: `src/listener/isolation.rs` | STILL | no |

@@ -224,6 +224,27 @@ Scenarios: `jar_back` (recall of a placed jar closes the menu; reopen with `/jar
 recall), `jar_back_pages` (recall from page 3 closes the menu; the full-inventory refusal closes it
 too).
 
+### V4: the world of a block break (`src/listener/break_.rs`)
+
+Old route: the event had no world. A player's break used the player's world; a break without a
+player (`/setblock … destroy`, `/fill … destroy`, buckets, ravagers, sheep eating grass) was
+cancelled whenever **any** world had a jar block at those coordinates.
+Native route: `block-break-event.target-world` (`event.wit:251`; set from `World::break_block`'s
+own world, `world/mod.rs:6715`).
+
+| Case | Decision |
+|---|---|
+| Player break | The event's world. For a player it is the player's world, as before. |
+| Non-player break of a jar block in that world | Cancelled and the jar's integrity job queued, as before. |
+| Non-player break at a jar's coordinates in another world | No longer cancelled (1.2.0 cancelled it: a wrong refusal in an unrelated world). |
+| Non-player break of an interior barrier shell block | Unchanged (not cancelled by us; the barrier itself is unbreakable). |
+| Preview notification | Still sent for player breaks only, as before. A non-player change reaches the miniature through the block refresh. |
+| `/setblock … destroy` places its block even when the break is cancelled (`setblock.rs:52-68`) | Same as 1.2.0: the integrity job puts the glass back. |
+
+Scenario `break_world`: a jar in the nether. In the overworld at the same coordinates,
+`/setblock … destroy` breaks normally (no "non-player break of jar block"). In the nether the same
+command on the jar's glass is cancelled, and the glass returns.
+
 ## Edge cases to decide and write down (extend this list in phase 0)
 
 | Case | Question |
