@@ -1,46 +1,61 @@
 ---
 name: pumpkin-plugin-dev
-description: Must be read before writing or changing any Pumpkin plugin code in this repo (src/, Cargo.toml, scripts/dev.sh); it gives the exact Rust API paths, runtime rules and verified pitfalls of Pumpkin 0.2.2+26.3-26.60 (plugin API WIT v0.1).
+description: Must be read before writing or changing any Pumpkin plugin code in this repo (src/, Cargo.toml, scripts/dev.sh); it gives the exact Rust API paths, runtime rules and verified pitfalls of Pumpkin 0.3.0+26.4-26.70 (plugin API WIT v0.2, async, wasm32-wasip3).
 ---
 
-# Writing a Pumpkin plugin (Pumpkin 0.2.2+26.3-26.60, Java protocol 777, plugin API WIT v0.1)
+# Writing a Pumpkin plugin (Pumpkin 0.3.0+26.4-26.70, Java protocol 778 / MC 26.4, plugin API WIT v0.2)
 
 Labels used in this skill:
-- **[RUN]**: executed against `run/pumpkin` (this exact server build).
-- **[COMPILED]**: the snippet compiles against the pinned `pumpkin-plugin-api`.
-- **[SRC]**: read from the pinned source in `.reference/pumpkin` but not executed.
+- **[RUN]**: executed against the release server `run/pumpkin` (`0.3.0+26.4-26.70`). Labels carried over
+  from the v0.1 era say **[RUN v0.1]**: they were true on 26.60/26.63 and are kept where the host code
+  did not change; re-check before relying on them for something new.
+- **[COMPILED]**: the snippet compiles against the pinned `pumpkin-plugin-api` (tag `0.3.0+26.4-26.70`).
+- **[SRC]**: read from the pinned source in `.reference/pumpkin-0.3` but not executed.
 - **UNVERIFIED**: could not be confirmed. Treat it as a hypothesis and test it before relying on it.
 
 Do not guess API names. If a function is not written in this skill or in its references, look it up:
-- WIT: `.reference/pumpkin/crates/pumpkin-plugin-wit/v0.1/*.wit`. Never use `v0.2`.
-- Re-exports: `.reference/pumpkin/crates/pumpkin-plugin-api/src/lib.rs`.
-- wit-bindgen naming: kebab-case functions become snake_case, types become PascalCase, and `r-type` becomes `r_type`. A WIT `string` parameter becomes `&str`. A record that contains strings or lists is passed as `&Record`. A record made only of scalars (`BlockPos`, `Uuid`) is passed by value. An owned resource parameter (`ItemStack`, `TextComponent`, `World`, `Gui`, `Entity`) is **moved and consumed**. `TextComponent`, `Command` and `CommandNode` methods that return nothing are chainable: they take `self` and return `Self`.
+- WIT: `.reference/pumpkin-0.3/crates/pumpkin-plugin-wit/v0.2/*.wit` (the only version left; v0.1 was deleted upstream).
+- SDK: `.reference/pumpkin-0.3/crates/pumpkin-plugin-api/src/` (`lib.rs`, `events.rs`, `commands.rs`, `scheduler.rs`, `worldgen.rs`).
+- Host behaviour: `.reference/pumpkin-0.3/crates/pumpkin-wasm-host/src/` and `crates/pumpkin-core/src/`.
+- What changed from v0.1, per function, event, packet and workaround: `docs/port/research/api-v0.2-migration.md`.
+- wit-bindgen naming: kebab-case functions become snake_case, types become PascalCase, and `r-type` becomes `r_type`. A WIT `string` parameter becomes `&str`. A record that contains strings or lists is passed as `&Record`. A record made only of scalars (`BlockPos`, `Uuid`) is passed by value. An owned resource parameter (`ItemStack`, `TextComponent`, `World`, `Gui`, `Entity`) is **moved and consumed**. `TextComponent`, `Command` and `CommandNode` methods that return nothing are chainable: they take `self` and return `Self`. **An `async func` in the WIT is an `async fn` in Rust: call it with `.await`.**
 
-> **TARGET SERVER CHANGED (2026-12-05): the project now targets Pumpkin master / nightly** (binary `run/pumpkin`
-> = `0.2.2+26.3-26.63`, commit `f8a6960`). The plugin is still built against the `0.2.2+26.3-26.60` API crate (WIT v0.1,
-> `wasm32-wasip2`), which the nightly server loads. Source of the RUNNING server: `.reference/pumpkin-master` (use it for host
-> behavior and event firing sites); source matching the API crate we compile against: `.reference/pumpkin` (use it for
-> signatures). Facts in this skill tagged [RUN]/[SRC] were established on 26.60; where behavior matters re-check it in
-> `.reference/pumpkin-master`. `docs/port/UPSTREAM.md` lists what changed upstream and which workarounds have official
-> replacements.
->
-> Command suggestion handlers (`CommandNode::suggest(..)`, `CommandSuggestionHandler`) crashed the whole server on 26.60
-> when a player pressed TAB; this is fixed on master (`baf84cb`) and verified with a real client on the nightly binary, so
-> they are allowed again. Keep them cheap: they run on the server tick.
+> **The references (`references/*.md`) were written for v0.1.** Their facts about host behaviour still
+> hold unless section 0 below or the migration document says otherwise; their *signatures* do not:
+> every function listed as async in section 0 needs `.await`, event handlers use `EventRef`, and
+> command/task/generator callbacks are `async fn`.
 
-> **Events fire BEFORE the host applies the change, and our tick can run in that gap** [RUN, bot]. `BlockBreakEvent` is
+> **Events fire BEFORE the host applies the change, and our tick can run in that gap** [RUN v0.1, bot]. `BlockBreakEvent` is
 > fired on the network task and the block becomes air only after the handler returns; `PlayerDropItemEvent` fires before
 > the hand is emptied and before the item entity exists. The plugin's tick task runs on another task and may start
 > between the event and the change. Never conclude "the action was cancelled" from one look at the world on the next
 > tick: re-check for a few ticks (see `wiaj_core::interaction::break_follow_up`, `item_track::drop_progress`), and do not
 > read the world inside the event handler expecting the new state.
 
+## 0. What v0.2 changed (read first)
+
+| Topic | v0.2 rule | Source |
+|---|---|---|
+| Target | `wasm32-wasip3`, Rust **1.100.1** pinned in `rust-toolchain.toml` (stable 1.99 has no prebuilt std for it). The host links only WASI 0.3. | `crates/pumpkin-wasm-host/src/runtime.rs:372-376` [SRC], [BUILD] |
+| `std::fs`, `Instant`, `SystemTime` | work as before, through WASI 0.3 | probe build [BUILD] |
+| Plugin trait | `fn new()`, `fn metadata()` sync; `async fn on_load(&self, Context)`, `async fn on_unload`, `async fn handle_ipc_message` | `pumpkin-plugin-api/src/lib.rs:177-247` [SRC] |
+| Events | `impl EventHandler<PlayerJoinEvent> for H { async fn handle(&self, server: Server, event: EventRef<'_, PlayerJoinEvent>) }`; read `event.get()` (builds the record, call once), write `event.set(rec)` (only in a `blocking = true` handler; a notification gets `Err(EventAccessError)`). `context.register_event_handler::<E, _>(h, prio, blocking)` returns `u32` (no `Result`). Records lost the `-data` suffix. | `events.rs` [SRC] |
+| Commands | `CommandHandler::handle` and `CommandSuggestionHandler::suggest` are `async fn`. `context.register_command(cmd, perm).await`. `sender.has_permission(node).await` (no server argument). | `commands.rs`, `command.wit:134`, `context.wit:49` [SRC] |
+| Scheduler | `pumpkin_plugin_api::scheduler::schedule_repeating_task(delay, period, \|server\| async move { .. })` (free function, `SchedulerExt` is gone), `schedule_delayed_task`, `cancel_task(task_id)`. Delayed closures are freed after they run. | `scheduler.rs` [SRC] |
+| Generators | `ChunkGenerator::generate_*(&self, chunk: ChunkBuffer)` are `async fn`, the buffer is owned and `set_block(&self, ..)` | `worldgen.rs:49-58` [SRC] |
+| Async host calls | **reads are sync; writes, item stacks, GUIs, inventories, teleports, spawns, permission checks, packet sends and anything that can fire an event are `async`.** All `item-stack` methods except the constructor are async, getters included. All `gui` methods are async. Full list: migration document section 4. | WIT [SRC] |
+| Forgotten `.await` | an un-awaited host call **does nothing** and only warns. The crate root has `#![deny(unused_must_use)]`: keep it. | [SRC] |
+| Concurrency | still one root guest call at a time across all Wasm plugins (shared 1-permit admission held until the call returns, awaits included). Re-entry happens at an `.await` of a host call that fires one of our handlers (same chain, nested, depth ≤ 64). | `pumpkin-plugin-runtime/src/chain.rs:31-81`, `executor.rs:286-305, 705-716` [SRC] |
+| Locks | never hold a `Mutex`/`RwLock` guard or a `RefCell` borrow across an `.await`. The `std` mutex still traps on a second lock attempt (no threads). | R2, [SRC] |
+| Closures | an `async` host call cannot be made from a sync closure (`iter().filter(..)`, `sort_by`, `with_state(\|s\| ..)`): turn the closure into a loop, or collect first and await after. | [SRC] |
+| Recursion | a recursive `async fn` needs `Box::pin`; avoid recursion on async paths. | [SRC] |
+
 ## 1. Mental model (read this even if you read nothing else)
 
-1. **A plugin is a WASM component.** It is built for `wasm32-wasip2` (not wasip3). It is a `cdylib` that calls `pumpkin_plugin_api::register_plugin!(T)`, and it is dropped into `run/plugins/`. There is exactly one instance per plugin and one wasmtime Store.
-2. **Every guest call is serialized, server-wide.** One semaphore admits a single root guest call at a time across *all* WASM plugins [SRC]. Your code never runs in parallel with itself or with another WASM plugin.
+1. **A plugin is a WASM component.** It is built for `wasm32-wasip3` (WASI 0.3; `wasip2` components no longer link). It is a `cdylib` that calls `pumpkin_plugin_api::register_plugin!(T)`, and it is dropped into `run/plugins/`. There is exactly one instance per plugin and one wasmtime Store (a concurrent store: async exports, `call_concurrent`).
+2. **Every root guest call is serialized, server-wide.** One semaphore admits a single root guest call at a time across *all* WASM plugins and is held until the call returns, *including its awaits* [SRC]. Your code never runs in parallel with itself or with another WASM plugin; the only interleaving is re-entry from a host call you are awaiting (item 7).
 3. **Handlers stall the server.** Event and command handlers are awaited by the thread that fired them, and for player actions that thread is the tick. A `blocking = false` handler is awaited too: "non-blocking" only means the returned event is ignored. Scheduled tasks are not awaited by the tick, but they hold the global permit while they run. Keep every handler O(small) and spread large work over ticks.
-4. **No threads.** `std::thread::Builder::new().spawn(..)` returns `Err` [RUN]. There is no async runtime. `std::time::Instant`/`SystemTime` work [RUN]. `pumpkin_plugin_api::uuid::generate()` gives random UUIDs.
+4. **No threads.** `std::thread::Builder::new().spawn(..)` returns `Err` [RUN v0.1]. The export futures are driven by `wit-bindgen`'s async support; do not bring an executor. `std::time::Instant`/`SystemTime` work [BUILD]. `pumpkin_plugin_api::uuid::generate()` gives random UUIDs.
 5. **A trap kills the plugin until it is reloaded.** A guest panic, or *any* host function that returns an error, permanently fails the Store. Every later call into the plugin fails with `Wasm plugin store failed during a guest call` [RUN]. Things verified to kill the plugin [RUN]:
    - an index out of bounds
    - re-locking a `std::sync::Mutex` (`cannot recursively acquire mutex`)
@@ -52,11 +67,11 @@ Do not guess API names. If a function is not written in this skill or in its ref
    From the source [SRC]: a stale `Chunk` handle (`Chunk unloaded`), `JavaPlayer` calls on a disconnected player (`Not a java player`), and an invalid block-state id passed to `world.set_block_state`. **Never `unwrap`/`expect`/index/divide by zero. Use checked or saturating arithmetic** (the release profile wraps on overflow, debug builds panic).
    Recovery: `/plugin unload <Name>` + `/plugin load <file>`, or a server restart.
 6. **Some host bugs crash the whole server.** Example [RUN]: `world::resolve_block_state("minecraft:stone", &[("facing".into(), "east".into())])` hits a host panic. Pumpkin then writes a crash report and **shuts down**. Only pass properties that the block really has (see `references/world-blocks-entities.md`).
-7. **Re-entrancy is real.** Many host calls run your *own* event handlers synchronously and nested, before they return.
+7. **Re-entrancy is real.** Many host calls (in v0.2: the `async` ones) run your *own* event handlers nested, while you are suspended at the `.await`.
    - Verified [RUN]: `world.spawn_entity` fires `EntitySpawnEvent` into your own handler.
    - From the source [SRC], about 60 imports re-enter. Among them: `world.set_block*`, `player.teleport*`, `open_gui`, `has_permission`, `set_gamemode`, `server.execute_command`, `server.create_world` and `send_ipc_message`.
    - The nesting limit is 64 levels.
-   **Rule: never hold a lock guard, or a `RefCell` borrow, across ANY host call.** [RUN] A command held a `Mutex` while it called `spawn_entity`. The nested `EntitySpawnEvent` handler then locked the same `Mutex`, panicked, and killed the plugin.
+   **Rule: never hold a lock guard, or a `RefCell` borrow, across ANY host call or `.await`.** [RUN] A command held a `Mutex` while it called `spawn_entity`. The nested `EntitySpawnEvent` handler then locked the same `Mutex`, panicked, and killed the plugin.
 
 Correct global-state pattern [COMPILED]: lock, copy out or plan, unlock, then make host calls.
 
@@ -95,7 +110,7 @@ If your own host call must not be handled by your own handler (for example your 
 
 ## 2. Project and build facts (this repo)
 
-- Workspace: `Cargo.toml` (crate `world-in-a-jar`, `crate-type = ["cdylib"]`, release `panic = "abort"`, `lto`). `.cargo/config.toml` sets `target = "wasm32-wasip2"`. Dependency: `pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", tag = "0.2.2+26.3-26.60" }` plus `tracing = "0.1"`. Do not change the tag. Do not switch to crates.io `0.2.x`: gourd-perms uses that and it is not the same API.
+- Workspace: `Cargo.toml` (crate `world-in-a-jar`, `crate-type = ["cdylib"]`, release `panic = "abort"`, `lto`). `.cargo/config.toml` sets `target = "wasm32-wasip3"`; `rust-toolchain.toml` pins Rust `1.100.1` with that target. Dependency: `pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", tag = "0.3.0+26.4-26.70" }` plus `tracing = "0.1"`. Do not switch to crates.io versions of the crate: they are not this API. The output is `target/wasm32-wasip3/release/world_in_a_jar.wasm`.
 - `crates/wiaj-core`: pure logic with **no** Pumpkin dependency. It is unit-tested natively (`scripts/dev.sh test`). Put geometry, planning, serialization and state machines there. The plugin crate (`src/`) is a thin layer that makes host calls.
 - `scripts/dev.sh`:
   - `test`: native tests of wiaj-core.
@@ -106,13 +121,13 @@ If your own host call must not be handled by your own handler (for example your 
 - **No Minecraft client is available.** Anything that needs a real player cannot be tested automatically: joins, clicks, GUIs, packets to players, teleports. Test logic in `wiaj-core`. Test host calls that need no player through a console command plus `smoke`. A console sender is `CommandSender` with `is_console() == true`, `as_player() == None`, and it has every permission.
 - Metadata: `PluginMetadata.name = "WorldInAJar"`. It is the data-folder name, the permission namespace, and the IPC id. Keep it exactly.
 - Data folder:
-  - `context.get_data_folder()` returns `"data"` [RUN]. That is a WASI preopen of `run/plugins/data/WorldInAJar/`.
+  - `context.get_data_folder()` returns `"data"` [RUN v0.1, SRC unchanged: `pumpkin-wasm-host/src/context.rs:723-727`]. That is a WASI preopen of `run/plugins/data/WorldInAJar/` (`runtime.rs:499-511`).
   - It requires `permissions: vec!["fs.read.data".into(), "fs.write.data".into()]` (constants `pumpkin_plugin_api::permissions::{FS_READ_DATA, FS_WRITE_DATA}`).
   - `run/pumpkin.toml` has `[plugins] ask_permission_confirmation = false`, so these are approved automatically.
   - Use `std::fs` on paths like `"data/jars.json"`. Write to a `.tmp` file then `std::fs::rename` for atomic saves. Do large I/O off the hot path, because it holds the global permit.
 - Permission nodes must be `"WorldInAJar:<rest>"`. `context.register_permission` returns `Err("Permission foo.bar must use the plugin's namespace (WorldInAJar)")` otherwise [RUN]. Registering the same node twice returns `Err("... is already registered")` [RUN]. On re-registration use `let _ =` (or log), not `?`.
 - Logging: `tracing::{info!, warn!, error!}` work out of the box. Every log call is serialized to the host, so keep them out of per-tick hot loops.
-- Pumpkin does **not** reload plugin-created worlds on restart. In `on_load` (or before players can reach it), call `server.create_world(name, Dimension::Overworld)` and then `world.set_chunk_generator(id)` again. See `references/world-blocks-entities.md`.
+- Pumpkin does **not** reload plugin-created worlds on restart. In `on_load` (or before players can reach it), call `server.create_world(name, Dimension::Overworld).await` and then `world.set_chunk_generator(id)` again. See `references/world-blocks-entities.md`.
 
 ## 3. Reference files: read the one you need *before* coding that area
 
@@ -151,3 +166,6 @@ If your own host call must not be handled by your own handler (for example your 
 24. [ ] Player state that must survive a relog (which custom world the player was in) is persisted by you and restored on `PlayerJoinEvent`. Players rejoin in the default world of the same dimension.
 25. [ ] Never use `server.execute_command` for gameplay mechanics: ops see the command feedback in chat. Items are dropped through the native container scatter (temporary barrel, see `references/items-gui-commands-permissions.md` section 2), not through a helper mob or `/give`.
 26. [ ] Anything new that needs a real client is labelled UNVERIFIED in comments or docs, and its failure mode is harmless (no trap, no server crash).
+27. [ ] (v0.2) Every async host call is awaited (`#![deny(unused_must_use)]` at the crate root catches a forgotten one).
+28. [ ] (v0.2) No lock guard, `RefCell` borrow or `with_state` closure spans an `.await`; state read before an `.await` is re-read after it if it could have changed.
+29. [ ] (v0.2) Event writes go through `event.set(..)` in a handler registered with `blocking = true`; read the record once with `event.get()`.

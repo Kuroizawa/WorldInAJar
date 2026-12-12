@@ -1,5 +1,12 @@
 # Lifecycle, events, scheduler
 
+> **Written for plugin API v0.1 (Pumpkin 0.2.2+26.3).** The project now targets v0.2 (Pumpkin
+> 0.3.0+26.4-26.70). Host *behaviour* described here still applies unless `../SKILL.md` section 0 or
+> `docs/port/research/api-v0.2-migration.md` says otherwise. *Signatures* changed: async host calls
+> need `.await` (all `item-stack` and `gui` methods, block writes, spawns, teleports, packet sends,
+> permission checks), event handlers take `EventRef`, and callbacks are `async fn`.
+
+
 > **When to read this.** Read it before you:
 > - edit `impl Plugin` (`on_load`/`on_unload`/`metadata`)
 > - register or modify any event handler, or rely on an event firing or being cancellable

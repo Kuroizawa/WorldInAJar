@@ -1,5 +1,12 @@
 # Raw packets and client-only ("virtual") entities
 
+> **Written for plugin API v0.1 (Pumpkin 0.2.2+26.3).** The project now targets v0.2 (Pumpkin
+> 0.3.0+26.4-26.70). Host *behaviour* described here still applies unless `../SKILL.md` section 0 or
+> `docs/port/research/api-v0.2-migration.md` says otherwise. *Signatures* changed: async host calls
+> need `.await` (all `item-stack` and `gui` methods, block writes, spawns, teleports, packet sends,
+> permission checks), event handlers take `EventRef`, and callbacks are `async fn`.
+
+
 > **When to read this.** Read it before you call `JavaPlayer::send_packet` or build client-only entities (block/text/item display, interaction, mannequin) for one player.
 > Also read it before you write entity-metadata bytes, handle clicks on such entities, or register `PacketReceivedEvent`/`PacketSentEvent`.
 > None of this can be tested here, because there is no Minecraft client. Everything that depends on client behaviour is UNVERIFIED, and wire formats come from the pinned source.
