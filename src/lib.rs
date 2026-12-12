@@ -88,6 +88,7 @@ impl Plugin for WorldInAJar {
         voice::on_unload().await;
         dh::on_unload().await;
         interior::materialize::on_unload(&context.get_server());
+        deferred::release_all_tickets(&context.get_server());
         storage::force_save();
         info!("WorldInAJar {} unloaded", env!("CARGO_PKG_VERSION"));
         Ok(())

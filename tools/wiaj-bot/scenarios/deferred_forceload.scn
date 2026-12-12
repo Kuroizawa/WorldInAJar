@@ -1,0 +1,111 @@
+# C1/C4 (plan 16 phase 4): a deferred action for an unloaded chunk that only touches blocks, block
+# entities or drops a stack no longer waits for a player: the chunk is force-loaded
+# (`world.set-chunk-force-loaded`), the action runs, the ticket is released.
+#   A. a stack leaves a jar while the bot is inside and the outside is unloaded: it is dropped
+#      outside at once (1.2.0: when a player came near again), exactly once;
+#   B. a bound jar lies in a chest far away; the /jar back recall removes that old copy from the
+#      chest at once (1.2.0: when a player came near the chest), and the chest stays empty.
+# Mob spawns and entity removals still wait for a player (core unit test
+# `ticket_work_skips_entity_actions_and_forced_chunks_roundtrip`).
+# config: jar.last-holder-minutes=0.05
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+cmd tp ~800 ~ ~800
+wait 4s
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+
+# --- a bound jar (placed once, picked up again) is held past the 3 s threshold, then put into a
+# chest next to the site
+cmd jar create
+expect_held "World in a Jar"
+use_on ~2 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+break ~2 ~ ~-2 south 12
+expect_item_entity ~2.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_slot 36 "World in a Jar"
+wait 4s
+move ~0.5 ~ ~0.5
+wait 10t
+cmd setblock ~-3 ~ ~ minecraft:chest
+wait 5t
+hotbar 5
+use_on ~-3 ~ ~ east                        # the side: a chest is 14/16 tall, its top is below the cube face
+expect_window "Chest"
+expect_window_slot 54 "World in a Jar"
+click_window 54 0 0
+wait 3t
+click_window 0 0 0
+wait 5t
+expect_window_slot 0 "World in a Jar"
+close_window
+wait 10t
+expect_no_inv "World in a Jar"
+
+# --- A. a second jar; the bot goes in, the outside unloads, a stack leaves through the door
+hotbar 0
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 5s                                   # the only player is inside: the outside unloads
+mark
+cmd summon minecraft:item ~ ~0.5 ~0.1 "{Item:{id:\"minecraft:gold_ingot\",count:7},Motion:[0.0,0.05,0.3],PickupDelay:40}"
+expect_log "left jar" 5s
+expect_log "queued for later" 5s
+expect_log "force-loading chunk" 5s
+expect_log "deferred action(s) applied, ticket released" 5s
+echo "the stack was dropped outside while the bot is still inside"
+wait 10t
+cmd jar exit
+expect_world_change
+wait 15t
+console tp @e[type=item] {bot}
+wait 20t
+expect_inv "gold_ingot x7"
+echo "it is there, exactly 7"
+
+# --- B. far from the chest, the bound jar is recalled: the copy in the chest goes at once
+cmd tp ~800 ~ ~800
+wait 5s
+cmd jar back
+expect_window "Retrieve Your Jars"
+expect_window_slot 0 "Loose as an item"
+expect_window_slot 1 empty
+mark
+click_window 0
+expect_chat "Retrieved a world jar into your inventory."
+expect_log "force-loading chunk" 5s
+expect_log "stale copy/copies removed from the container" 5s
+expect_log "deferred action(s) applied, ticket released" 5s
+expect_inv "World in a Jar"
+echo "the old copy left the far chest while the bot stayed away"
+
+# --- back at the chest: empty; the only copy is the one in the inventory
+cmd tp {bot} {ax} {ay} {az}
+wait 4s
+move ~0.5 ~ ~0.5
+wait 10t
+hotbar 5
+use_on ~-3 ~ ~ east                        # the side: a chest is 14/16 tall, its top is below the cube face
+expect_window "Chest"
+expect_window_slot 0 empty
+close_window
+wait 5t
+cmd clear {bot} minecraft:glass 0
+expect_chat "Found 1 matching item(s)"
+expect_no_log "SELFTEST FAIL"

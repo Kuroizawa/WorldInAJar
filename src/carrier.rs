@@ -176,7 +176,8 @@ fn place_hint_jars(player: &Player, hint: &ScanHint, located: &HashSet<JarId>) {
         };
     }
     for jar in missing {
-        state::with_repo(|r| r.record_sighting(jar, holder.clone(), now));
+        let recorded = state::with_repo(|r| r.record_sighting(jar, holder.clone(), now)).unwrap_or(false);
+        debug!("jar {jar} named by a click, not in the inventory: {holder:?} (recorded {recorded})");
     }
 }
 

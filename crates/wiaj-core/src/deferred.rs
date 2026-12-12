@@ -3,7 +3,7 @@
 //!
 //! Plan 04 Requirements E1, E3 (NBT patcher), and E4.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -473,6 +473,19 @@ impl Action {
             }
         }
     }
+
+    /// Plan 16 C1: `true` for the actions that must not run in a chunk loaded only by a force
+    /// ticket. A ticket loads blocks and block entities but not the chunk's saved entities (they
+    /// become live only for a player's view), so `RemoveEntity` / `RemoveItemEntity` would not
+    /// find their entity; and a mob spawned with no player within its despawn distance is removed
+    /// on its first tick, so `SpawnEntity` waits for a player as in 1.2.0.
+    #[must_use]
+    pub const fn needs_player_nearby(&self) -> bool {
+        matches!(
+            self,
+            Self::SpawnEntity { .. } | Self::RemoveEntity { .. } | Self::RemoveItemEntity { .. }
+        )
+    }
 }
 
 #[inline]
@@ -525,6 +538,9 @@ pub struct Queue {
     next_id: u64,
     total_len: usize,
     dirty: bool,
+    /// Plan 16 C1: chunks the plugin holds a force ticket on, as `(world, cx, cz)`. Persisted so a
+    /// ticket left behind by a crash is released on the next start.
+    forced: BTreeSet<(String, i32, i32)>,
 }
 
 impl Queue {
@@ -539,6 +555,7 @@ impl Queue {
             next_id: 1,
             total_len: 0,
             dirty: false,
+            forced: BTreeSet::new(),
         }
     }
 
@@ -625,6 +642,48 @@ impl Queue {
                     matches!(&e.action, Action::SetBlockEntity { pos: p, .. } if *p == pos)
                 })
             })
+    }
+
+    /// Plan 16 C1: `true` if chunk `(cx, cz)` of `world` has a pending action that may run in a
+    /// chunk loaded by a force ticket (see [`Action::needs_player_nearby`]).
+    #[must_use]
+    pub fn has_ticket_work(&self, world: &str, cx: i32, cz: i32) -> bool {
+        let Some(&wid) = self.world_ids.get(world) else {
+            return false;
+        };
+        self.chunks
+            .get(&(wid, cx, cz))
+            .is_some_and(|entries| entries.iter().any(|e| !e.action.needs_player_nearby()))
+    }
+
+    /// Plan 16 C1: records a force ticket the plugin took. Returns `false` if it was already recorded.
+    pub fn note_forced(&mut self, world: &str, cx: i32, cz: i32) -> bool {
+        let added = self.forced.insert((world.to_owned(), cx, cz));
+        if added {
+            self.dirty = true;
+        }
+        added
+    }
+
+    /// Plan 16 C1: forgets a force ticket the plugin released. Returns `false` if unknown.
+    pub fn forget_forced(&mut self, world: &str, cx: i32, cz: i32) -> bool {
+        let removed = self.forced.remove(&(world.to_owned(), cx, cz));
+        if removed {
+            self.dirty = true;
+        }
+        removed
+    }
+
+    /// Plan 16 C1: the force tickets the plugin holds (or held when it stopped), sorted.
+    #[must_use]
+    pub fn forced(&self) -> Vec<(String, i32, i32)> {
+        self.forced.iter().cloned().collect()
+    }
+
+    /// Plan 16 C1: `true` if the plugin holds no force ticket.
+    #[must_use]
+    pub fn forced_is_empty(&self) -> bool {
+        self.forced.is_empty()
     }
 
     /// Removes and returns all pending entries for `(world, cx, cz)` in push order.
@@ -778,11 +837,21 @@ impl Queue {
             })
             .collect();
 
+        let forced = self
+            .forced
+            .iter()
+            .map(|(world, cx, cz)| WireForced {
+                world: world.clone(),
+                cx: *cx,
+                cz: *cz,
+            })
+            .collect();
         let doc = WireQueue {
             version: JSON_VERSION,
             next_id: self.next_id,
             entries,
             stuck,
+            forced,
         };
         serde_json::to_string_pretty(&doc)
             .map_err(|e| CoreError::Parse(format!("failed to serialize deferred.json: {e}")))
@@ -832,6 +901,11 @@ impl Queue {
             });
         }
 
+        for wf in doc.forced {
+            q.forced
+                .insert((crate::world_key::canonical(&wf.world), wf.cx, wf.cz));
+        }
+
         q.next_id = doc.next_id.max(max_id.saturating_add(1)).max(1);
         q.dirty = false;
         Ok(q)
@@ -847,6 +921,16 @@ struct WireQueue {
     entries: Vec<WireEntry>,
     #[serde(default)]
     stuck: Vec<WireStuckEntry>,
+    /// Plan 16 C1: force tickets held by the plugin (absent in files written before 1.3.0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    forced: Vec<WireForced>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireForced {
+    world: String,
+    cx: i32,
+    cz: i32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1428,5 +1512,43 @@ mod tests {
             })
             .collect();
         assert_eq!(velocities, vec![Some([0.0, 0.05, -0.18]), None]);
+    }
+
+    #[test]
+    fn ticket_work_skips_entity_actions_and_forced_chunks_roundtrip() {
+        let w = "world|minecraft:overworld";
+        let mut q = Queue::new();
+        q.push(w, Action::RemoveItemEntity { pos: [1.0, 64.0, 1.0], uuid: "00".repeat(16) });
+        q.push(
+            w,
+            Action::SpawnEntity {
+                pos: [2.0, 64.0, 2.0],
+                yaw: 0.0,
+                pitch: 0.0,
+                entity: EntityBlob { type_key: "minecraft:zombie".to_owned(), data: Vec::new() },
+            },
+        );
+        assert!(q.has_pending(w, 0, 0));
+        assert!(!q.has_ticket_work(w, 0, 0), "entity actions alone never take a ticket");
+        q.push(w, Action::SetBlock { pos: [3, 64, 3], state: "minecraft:stone".to_owned() });
+        assert!(q.has_ticket_work(w, 0, 0));
+        assert!(!q.has_ticket_work(w, 5, 5));
+        assert!(!q.has_ticket_work("other", 0, 0));
+
+        // An old file has no `forced` key; an empty set writes none.
+        assert!(!q.to_json().unwrap().contains("forced"));
+        assert!(q.forced_is_empty());
+        let _ = q.take_dirty();
+        assert!(q.note_forced(w, 0, 0));
+        assert!(!q.note_forced(w, 0, 0));
+        assert!(q.note_forced(w, -3, 7));
+        assert!(q.take_dirty());
+        let back = Queue::from_json(&q.to_json().unwrap()).unwrap();
+        assert_eq!(back.forced(), vec![(w.to_owned(), -3, 7), (w.to_owned(), 0, 0)]);
+        let mut back = back;
+        assert!(back.forget_forced(w, 0, 0));
+        assert!(!back.forget_forced(w, 0, 0));
+        assert_eq!(back.forced(), vec![(w.to_owned(), -3, 7)]);
+        assert_eq!(back.len(), 3, "entries survive next to the forced list");
     }
 }

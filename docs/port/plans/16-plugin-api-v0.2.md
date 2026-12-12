@@ -423,6 +423,53 @@ Scenario `protect_blast`: a piston that would push the jar is cancelled, the sam
 pushes; a TNT explosion next to the jar destroys a plain glass block beside it but not the jar, and
 nothing is repaired afterwards.
 
+### C1 / C4: deferred actions in unloaded chunks (`src/deferred.rs`)
+
+Old route (D12): an action for an unloaded chunk waited in `deferred.json` until the chunk was
+seen loaded within a player's view distance. Java loads the chunk on demand (Bukkit `getChunkAt`)
+and acts at once. Native route: `world.set-chunk-force-loaded` (`world.wit:932`, host
+`world.rs:761-789`, the `/forceload` ticket at FULL level, `chunk_loading.rs:179-192`), and
+`world.is-chunk-generated` (`world.wit:915`, host `world.rs:1863-1876`). Not used: `load-chunk` /
+`get-chunk-at-async`. They put the chunk into `loaded_chunks` without a ticket and return a weak
+handle (`world.rs:1878-1905`, `level.rs:762-777`); the force ticket loads the chunk through the
+chunk system, which publishes it to the same map (`schedule.rs:101`) and unloads it after the
+ticket is gone.
+
+What a force ticket does **not** load: the chunk's saved entities. They become live only for a
+player's view (`world/mod.rs:5330-5338` `spawn_world_entity_chunks`, player-driven). A spawned
+entity is merged into the saved records on unload, keeping the others (`world/mod.rs:919-962`,
+`merge_entity_records` `:9415-9427`). Entity chunks without a watcher or ticket are written and
+dropped by the 100-tick cleanup (`world/mod.rs:2583-2594`, `6330-6356`).
+
+| Case | Decision |
+|---|---|
+| Chunk loaded (player near, or loaded for any reason) | Applied as before. Without a player near: only the actions a ticket can serve (below), without taking one. |
+| World loaded, chunk generated, not loaded, no player near | Force ticket. One probe (10 ticks) after the chunk is first seen loaded, the actions run: the world tick moves its block entities in only after the load (`world/mod.rs:659-668`). Then the ticket is removed at once. The engine saves and unloads the chunk later as usual. |
+| Actions applied through a ticket | `SetBlock`, `SetBlockEntity`, `ClearBlocksIf`, `InsertItem`, `DropItem`, `RemoveItemWithJarId` (blocks and block entities load with the chunk). So a recalled jar's old copy in a far container is removed at once, and a dropped stack lands at once. |
+| Kept waiting for a player (proof) | `RemoveEntity`, `RemoveItemEntity`: they look for a saved entity, which a ticket does not load (`world/mod.rs:5330-5338`). Applied through a ticket, they would give up after 3 tries and leave the entity behind. `SpawnEntity`: a non-persistent mob more than its despawn distance (128 blocks for monsters) from every player in that world is removed on its first tick (`entity/mob/mod.rs:1389-1433`), and the API cannot mark a mob persistent (no such function in `v0.2/*.wit`). 1.2.0 spawned it only with a player in view; that stays. A chunk with only such actions is never force-loaded. |
+| Order inside a chunk | Push order kept. Actions kept waiting go back to the queue in their order; the rest run. |
+| Chunk not generated | No ticket (it would generate terrain nobody visited). Waits for a player as before; retried after 60 s. |
+| Jar cell chunk not materialized yet | Waits as before (`blocks_deferred`). |
+| World absent (not loaded) | Waits in the queue as before. |
+| Chunk already force-loaded by someone else (`/forceload`) | Their ticket is not touched: no ticket of ours, the chunk loads anyway. |
+| An admin force-loads a chunk while we hold a ticket on it | Releasing ours clears the forced flag. The host keeps one flag per chunk, not one per owner (`world.rs:761-789`). Rare; documented. |
+| Ticket never loads the chunk | Released after 200 ticks (10 s); retried after 60 s. |
+| Retry outcome (container full, drop failed) | Requeued, ticket released, the chunk retried after 5 s. `InsertItem` still goes to the stuck list after 600 tries. |
+| Many chunks | At most 8 tickets at once; each probe still applies at most 256 actions. |
+| Server stops, or the plugin unloads, while a ticket is held | Released in `on_unload`. Forced chunks are saved in `forced_chunks.dat` on world save (`world/mod.rs:8839-8855`), so a crash between an autosave and the release could leave one. The plugin records its tickets in `deferred.json` (`forced`) and releases any leftover on the next start, when its world is loaded. |
+| No player online at all | Ticket route works (1.2.0 waited for one). |
+| Idle queue (only absent worlds, not generated, entity actions) | No ticket and no per-tick host calls beyond the old probe. Generation is checked once per minute per chunk. |
+
+Scenario `deferred_forceload` (800 blocks from the spawn):
+- A: a stack leaves a jar while the bot is inside and the outside is unloaded. It is dropped
+  outside while the bot is still inside (ticket taken and released), and is found once, 7 of 7.
+- B: a bound jar lies in a chest; the bot goes 800 blocks further and recalls it. The old copy
+  is removed from the chest through a ticket, and the chest is empty when the bot comes back. So a
+  write through a ticket persists over the unload.
+
+Which actions wait for a player is a core unit test
+(`ticket_work_skips_entity_actions_and_forced_chunks_roundtrip`), with the persisted ticket list.
+
 ### I6: the stack size limit of a stack (`src/transfer/containers.rs`)
 
 Old route: the host's `get-max-count` gave the item's default maximum, so the plugin parsed the

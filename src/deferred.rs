@@ -8,7 +8,7 @@ use pumpkin_plugin_api::data_components::DataComponent;
 use pumpkin_plugin_api::item_stack::{DataComponentValue, ItemStack};
 use pumpkin_plugin_api::world::{BlockFlags, BlockPos, World};
 use pumpkin_plugin_api::{EntityType, Server};
-use tracing::warn;
+use tracing::{debug, info, warn};
 use wiaj_core::deferred::{Action, Entry, ItemBlob, patch_nbt_xyz};
 use wiaj_core::snapshot::AIR_STATE;
 
@@ -90,13 +90,17 @@ pub async fn tick_probe(server: &Server, budget: &mut Budget) {
     let _ = probe_now(server, budget).await;
 }
 
-// UPSTREAM C1: no force-load / chunk tickets: deferred queue (v0.2 set-chunk-force-loaded)
+// UPSTREAM C1/C4 (replaced, plan 16 phase 4): world.set-chunk-force-loaded + is-chunk-generated.
+// An action for an unloaded chunk no longer waits for a player when it only touches blocks, block
+// entities or drops a stack: the chunk is force-loaded, the actions run, the ticket is released.
+// Mob spawns and entity removals still wait for a player (see `Action::needs_player_nearby`).
 /// Executes one deferred-action probe pass immediately and returns the number of chunk probes made.
 ///
-/// Guarantees zero host calls and zero allocations when the queue is empty.
+/// Guarantees zero host calls and zero allocations when the queue is empty and no force ticket is
+/// held.
 pub async fn probe_now(server: &Server, budget: &mut Budget) -> u32 {
-    let is_empty = state::with_deferred(|d| {
-        if d.queue.is_empty() {
+    let is_idle = state::with_deferred(|d| {
+        if d.queue.is_empty() && d.queue.forced_is_empty() {
             d.last_probe_count = 0;
             true
         } else {
@@ -104,20 +108,19 @@ pub async fn probe_now(server: &Server, budget: &mut Budget) -> u32 {
         }
     })
     .unwrap_or(true);
-    if is_empty {
+    if is_idle {
         return 0;
     }
 
     let now = state::current_tick();
-    let players = tick::cached_players(server);
-    if players.is_empty() {
-        state::with_deferred(|d| {
-            d.last_probe_count = 0;
-        });
-        return 0;
-    }
+    let mut worlds_cache: HashMap<String, Option<World>> = HashMap::new();
+    let mut actions_applied: usize = 0;
 
-    let view_distance = cached_view_distance(server, now);
+    // 1. The force tickets held: apply what their chunks can take, then release them.
+    settle_tickets(server, &mut worlds_cache, now, budget, &mut actions_applied).await;
+
+    let players = tick::cached_players(server);
+    let view_distance = if players.is_empty() { 0 } else { cached_view_distance(server, now) };
     let vd = i64::from(view_distance);
 
     // Group online player chunk coordinates by world name.
@@ -130,150 +133,349 @@ pub async fn probe_now(server: &Server, budget: &mut Budget) -> u32 {
                 .push((bx >> 4, bz >> 4));
         }
     }
-    if players_by_world.is_empty() {
-        state::with_deferred(|d| {
-            d.last_probe_count = 0;
-        });
-        return 0;
-    }
+    let near_player = |world_name: &str, cx: i32, cz: i32| {
+        players_by_world.get(world_name).is_some_and(|chunks| {
+            chunks.iter().any(|&(pcx, pcz)| {
+                let dx = (i64::from(cx) - i64::from(pcx)).abs();
+                let dz = (i64::from(cz) - i64::from(pcz)).abs();
+                dx.max(dz) <= vd
+            })
+        })
+    };
 
-    // Collect candidate (world_name, cx, cz) chunks within Chebyshev distance <= view_distance.
-    let (candidates, start_cursor) = state::with_deferred(|d| {
-        let mut out: Vec<(String, i32, i32)> = Vec::new();
-        for (world_name, player_chunks) in &players_by_world {
-            for (cx, cz) in d.queue.pending_chunks(world_name) {
-                let near = player_chunks.iter().any(|&(pcx, pcz)| {
-                    let dx = (i64::from(cx) - i64::from(pcx)).abs();
-                    let dz = (i64::from(cz) - i64::from(pcz)).abs();
-                    dx.max(dz) <= vd
-                });
-                if near {
-                    out.push((world_name.clone(), cx, cz));
+    // 2. Pending chunks within a player's view distance (every action), and the others (actions a
+    //    force ticket can serve).
+    let (candidates, far, start_cursor) = state::with_deferred(|d| {
+        let mut near: Vec<(String, i32, i32)> = Vec::new();
+        let mut far: Vec<(String, i32, i32)> = Vec::new();
+        for world_name in d.queue.pending_worlds() {
+            for (cx, cz) in d.queue.pending_chunks(&world_name) {
+                if near_player(&world_name, cx, cz) {
+                    near.push((world_name.clone(), cx, cz));
+                } else if d.queue.has_ticket_work(&world_name, cx, cz) {
+                    let key = (world_name.clone(), cx, cz);
+                    let waiting = d.ticket_taken.contains_key(&key)
+                        || d.ticket_retry_after.get(&key).is_some_and(|&t| now < t);
+                    if !waiting {
+                        far.push(key);
+                    }
                 }
             }
         }
-        (out, d.probe_cursor)
+        (near, far, d.probe_cursor)
     })
     .unwrap_or_default();
 
-    if candidates.is_empty() {
+    let mut probes: usize = 0;
+    if !candidates.is_empty() {
+        let total = candidates.len();
+        let start = start_cursor % total;
+        let probe_limit = total.min(MAX_PROBES_PER_RUN);
+
+        for offset in 0..probe_limit {
+            if actions_applied >= MAX_ACTIONS_PER_TICK || !budget.time_left() {
+                break;
+            }
+            let idx = (start + offset) % total;
+            let Some((world_name, cx, cz)) = candidates.get(idx) else {
+                break;
+            };
+            let (cx, cz) = (*cx, *cz);
+            let Some(world) = world_cached(server, &mut worlds_cache, world_name) else {
+                continue;
+            };
+
+            // A chunk of a jar cell that is not materialized yet holds air where the block entities
+            // belong: its actions wait (no probe needed).
+            if crate::interior::materialize::blocks_deferred(world_name, cx, cz) {
+                continue;
+            }
+
+            probes = probes.saturating_add(1);
+            if !world.is_chunk_loaded(cx, cz) {
+                continue;
+            }
+            // Chunk is loaded: apply in push order under budget (E4).
+            apply_chunk(server, world_name, world, cx, cz, false, budget, &mut actions_applied)
+                .await;
+        }
+
+        let probes_u32 = u32::try_from(probes).unwrap_or(u32::MAX);
+        let next_cursor = (start + probes) % total;
         state::with_deferred(|d| {
-            d.last_probe_count = 0;
+            d.probe_cursor = next_cursor;
+            d.last_probe_count = probes_u32;
         });
+    } else {
+        state::with_deferred(|d| d.last_probe_count = 0);
+    }
+
+    // 3. Far chunks: loaded anyway (by someone else) -> apply now; otherwise take a ticket.
+    take_tickets(server, &mut worlds_cache, now, &far, budget, &mut actions_applied).await;
+
+    u32::try_from(probes).unwrap_or(u32::MAX)
+}
+
+/// Most force tickets the plugin holds at once (Plan 16 C1).
+const MAX_TICKETS: usize = 8;
+/// A ticket whose chunk is not loaded after this many ticks is released (Plan 16 C1).
+const TICKET_TIMEOUT_TICKS: u64 = 200;
+/// A chunk that is not generated, or did not load in time, is tried again after this many ticks.
+const TICKET_BACKOFF_TICKS: u64 = 1200;
+/// A chunk with an action asking for a retry is force-loaded again after this many ticks.
+const TICKET_RETRY_TICKS: u64 = 100;
+
+fn world_cached<'a>(
+    server: &Server,
+    cache: &'a mut HashMap<String, Option<World>>,
+    world_name: &str,
+) -> Option<&'a World> {
+    cache
+        .entry(world_name.to_owned())
+        .or_insert_with(|| crate::worlds::by_key(server, world_name))
+        .as_ref()
+}
+
+/// Applies the pending actions of a loaded chunk in push order (E4). With `ticket_only`, the
+/// actions that need a player nearby go back to the queue untouched, in order. Returns whether
+/// actions a ticket can serve are still pending in the chunk (a retry or the budget ran out).
+#[allow(clippy::too_many_arguments)]
+async fn apply_chunk(
+    server: &Server,
+    world_name: &str,
+    world: &World,
+    cx: i32,
+    cz: i32,
+    ticket_only: bool,
+    budget: &mut Budget,
+    actions_applied: &mut usize,
+) -> usize {
+    let entries =
+        state::with_deferred(|d| d.queue.take_chunk(world_name, cx, cz)).unwrap_or_default();
+    if entries.is_empty() {
         return 0;
     }
 
-    let total = candidates.len();
-    let start = start_cursor % total;
-    let probe_limit = total.min(MAX_PROBES_PER_RUN);
+    let mut applied_here: usize = 0;
+    let mut to_requeue: Vec<Entry> = Vec::new();
+    let mut to_stuck: Vec<(Entry, String)> = Vec::new();
+    let mut iter = entries.into_iter();
 
-    let mut worlds_cache: HashMap<String, Option<World>> = HashMap::new();
-    let mut probes: usize = 0;
-    let mut actions_applied: usize = 0;
-
-    for offset in 0..probe_limit {
-        if actions_applied >= MAX_ACTIONS_PER_TICK || !budget.time_left() {
+    while let Some(mut entry) = iter.next() {
+        if ticket_only && entry.action.needs_player_nearby() {
+            to_requeue.push(entry);
+            continue;
+        }
+        if *actions_applied >= MAX_ACTIONS_PER_TICK || !budget.time_left() {
+            to_requeue.push(entry);
+            to_requeue.extend(iter);
             break;
         }
-        let idx = (start + offset) % total;
-        let Some((world_name, cx, cz)) = candidates.get(idx) else {
-            break;
-        };
-        let cx = *cx;
-        let cz = *cz;
 
-        let world_opt = worlds_cache
-            .entry(world_name.clone())
-            .or_insert_with(|| crate::worlds::by_key(server, world_name));
-        let Some(world) = world_opt.as_ref() else {
-            continue;
-        };
-
-        // A chunk of a jar cell that is not materialized yet holds air where the block entities
-        // belong: its actions wait (no probe needed).
-        if crate::interior::materialize::blocks_deferred(world_name, cx, cz) {
-            continue;
-        }
-
-        probes = probes.saturating_add(1);
-        if !world.is_chunk_loaded(cx, cz) {
-            continue;
-        }
-
-        // Chunk is loaded: take entries and apply in push order under budget (E4).
-        let entries =
-            state::with_deferred(|d| d.queue.take_chunk(world_name, cx, cz)).unwrap_or_default();
-        if entries.is_empty() {
-            continue;
-        }
-
-        let mut to_requeue: Vec<Entry> = Vec::new();
-        let mut to_stuck: Vec<(Entry, String)> = Vec::new();
-        let mut iter = entries.into_iter();
-
-        while let Some(mut entry) = iter.next() {
-            if actions_applied >= MAX_ACTIONS_PER_TICK || !budget.time_left() {
-                to_requeue.push(entry);
-                to_requeue.extend(iter);
-                break;
-            }
-
-            actions_applied = actions_applied.saturating_add(1);
-            match apply_entry(server, world_name, world, cx, cz, &mut entry).await {
-                ApplyOutcome::Applied => {}
-                ApplyOutcome::Retry => {
-                    entry.attempts = entry.attempts.saturating_add(1);
-                    if matches!(entry.action, Action::InsertItem { .. })
-                        && entry.attempts >= MAX_INSERT_ITEM_ATTEMPTS
-                    {
-                        let reason = format!(
-                            "InsertItem failed after {} loaded attempts; moved to stuck list for recovery",
-                            entry.attempts
-                        );
-                        warn!(
-                            "Deferred action id={} in world '{world_name}' chunk ({cx}, {cz}): {reason}",
-                            entry.id
-                        );
-                        to_stuck.push((entry, reason));
-                    } else {
-                        to_requeue.push(entry);
-                    }
-                }
-                ApplyOutcome::Stuck(reason) => {
+        *actions_applied = actions_applied.saturating_add(1);
+        match apply_entry(server, world_name, world, cx, cz, &mut entry).await {
+            ApplyOutcome::Applied => applied_here = applied_here.saturating_add(1),
+            ApplyOutcome::Retry => {
+                entry.attempts = entry.attempts.saturating_add(1);
+                if matches!(entry.action, Action::InsertItem { .. })
+                    && entry.attempts >= MAX_INSERT_ITEM_ATTEMPTS
+                {
+                    let reason = format!(
+                        "InsertItem failed after {} loaded attempts; moved to stuck list for recovery",
+                        entry.attempts
+                    );
                     warn!(
-                        "Deferred action id={} in world '{world_name}' chunk ({cx}, {cz}) moved to stuck list: {reason}",
+                        "Deferred action id={} in world '{world_name}' chunk ({cx}, {cz}): {reason}",
                         entry.id
                     );
                     to_stuck.push((entry, reason));
-                }
-                ApplyOutcome::Drop(reason) => {
-                    warn!(
-                        "Dropping deferred action id={} in world '{world_name}' chunk ({cx}, {cz}): {reason}",
-                        entry.id
-                    );
+                } else {
+                    to_requeue.push(entry);
                 }
             }
-        }
-
-        if !to_requeue.is_empty() || !to_stuck.is_empty() {
-            state::with_deferred(|d| {
-                if !to_requeue.is_empty() {
-                    d.queue.requeue(world_name, to_requeue);
-                }
-                for (entry, reason) in to_stuck {
-                    d.queue.mark_stuck(world_name, entry, reason);
-                }
-            });
+            ApplyOutcome::Stuck(reason) => {
+                warn!(
+                    "Deferred action id={} in world '{world_name}' chunk ({cx}, {cz}) moved to stuck list: {reason}",
+                    entry.id
+                );
+                to_stuck.push((entry, reason));
+            }
+            ApplyOutcome::Drop(reason) => {
+                warn!(
+                    "Dropping deferred action id={} in world '{world_name}' chunk ({cx}, {cz}): {reason}",
+                    entry.id
+                );
+            }
         }
     }
 
-    let probes_u32 = u32::try_from(probes).unwrap_or(u32::MAX);
-    let next_cursor = (start + probes) % total;
+    if !to_requeue.is_empty() || !to_stuck.is_empty() {
+        state::with_deferred(|d| {
+            if !to_requeue.is_empty() {
+                d.queue.requeue(world_name, to_requeue);
+            }
+            for (entry, reason) in to_stuck {
+                d.queue.mark_stuck(world_name, entry, reason);
+            }
+        });
+    }
+    applied_here
+}
+
+/// Plan 16 C1: settles the force tickets the plugin holds. A loaded chunk gets its actions and the
+/// ticket is released; a ticket that did not load in time is released and the chunk backed off;
+/// a ticket left by an earlier run (crash between an autosave and the release) is released.
+async fn settle_tickets(
+    server: &Server,
+    worlds_cache: &mut HashMap<String, Option<World>>,
+    now: u64,
+    budget: &mut Budget,
+    actions_applied: &mut usize,
+) {
+    let held = state::with_deferred(|d| {
+        if d.queue.forced_is_empty() {
+            Vec::new()
+        } else {
+            d.queue
+                .forced()
+                .into_iter()
+                .map(|key| {
+                    let taken = d.ticket_taken.get(&key).copied();
+                    (key, taken)
+                })
+                .collect()
+        }
+    })
+    .unwrap_or_default();
+
+    for ((world_name, cx, cz), taken) in held {
+        // An absent world keeps the record until it is loaded again.
+        let Some(world) = world_cached(server, worlds_cache, &world_name) else {
+            continue;
+        };
+        let key = (world_name.clone(), cx, cz);
+        let Some(taken) = taken else {
+            if world.is_chunk_force_loaded(cx, cz) {
+                world.set_chunk_force_loaded(cx, cz, false);
+            }
+            state::with_deferred(|d| d.queue.forget_forced(&world_name, cx, cz));
+            info!("released the force ticket of chunk ({cx}, {cz}) in '{world_name}' left by an earlier run");
+            continue;
+        };
+        if world.is_chunk_loaded(cx, cz) {
+            // First sight: the world tick moves the chunk's block entities in after it loaded;
+            // the actions run on the next probe.
+            let first_sight = state::with_deferred(|d| d.ticket_seen_loaded.insert(key.clone())).unwrap_or(false);
+            if first_sight {
+                continue;
+            }
+            let applied = apply_chunk(server, &world_name, world, cx, cz, true, budget, actions_applied)
+                .await;
+            release_ticket(world, &key);
+            let left = state::with_deferred(|d| {
+                let left = d.queue.has_ticket_work(&world_name, cx, cz);
+                if left {
+                    d.ticket_retry_after.insert(key.clone(), now.saturating_add(TICKET_RETRY_TICKS));
+                }
+                left
+            })
+            .unwrap_or(false);
+            debug!(
+                "force-loaded chunk ({cx}, {cz}) of '{world_name}': {applied} deferred action(s) applied, ticket released{}",
+                if left { ", more to retry" } else { "" }
+            );
+        } else if now.saturating_sub(taken) > TICKET_TIMEOUT_TICKS {
+            release_ticket(world, &key);
+            state::with_deferred(|d| {
+                d.ticket_retry_after.insert(key.clone(), now.saturating_add(TICKET_BACKOFF_TICKS));
+            });
+            warn!("chunk ({cx}, {cz}) of '{world_name}' did not load within {TICKET_TIMEOUT_TICKS} ticks of its force ticket; its deferred actions are tried again later");
+        }
+    }
+}
+
+fn release_ticket(world: &World, key: &(String, i32, i32)) {
+    world.set_chunk_force_loaded(key.1, key.2, false);
     state::with_deferred(|d| {
-        d.probe_cursor = next_cursor;
-        d.last_probe_count = probes_u32;
+        d.queue.forget_forced(&key.0, key.1, key.2);
+        d.ticket_taken.remove(key);
+        d.ticket_seen_loaded.remove(key);
     });
-    probes_u32
+}
+
+/// Plan 16 C1: far chunks with actions a force ticket can serve. A chunk that is loaded anyway is
+/// served now; a generated one gets a ticket (up to [`MAX_TICKETS`]); a chunk someone else
+/// force-loads is left to load; a chunk that is not generated waits for a player.
+async fn take_tickets(
+    server: &Server,
+    worlds_cache: &mut HashMap<String, Option<World>>,
+    now: u64,
+    far: &[(String, i32, i32)],
+    budget: &mut Budget,
+    actions_applied: &mut usize,
+) {
+    let mut checks: usize = 0;
+    for (world_name, cx, cz) in far {
+        if checks >= MAX_PROBES_PER_RUN || *actions_applied >= MAX_ACTIONS_PER_TICK || !budget.time_left() {
+            break;
+        }
+        let (cx, cz) = (*cx, *cz);
+        let Some(world) = world_cached(server, worlds_cache, world_name) else {
+            continue;
+        };
+        if crate::interior::materialize::blocks_deferred(world_name, cx, cz) {
+            continue;
+        }
+        checks = checks.saturating_add(1);
+        let key = (world_name.clone(), cx, cz);
+        if world.is_chunk_loaded(cx, cz) {
+            apply_chunk(server, world_name, world, cx, cz, true, budget, actions_applied).await;
+            let left = state::with_deferred(|d| d.queue.has_ticket_work(world_name, cx, cz)).unwrap_or(false);
+            if left {
+                state::with_deferred(|d| {
+                    d.ticket_retry_after.insert(key, now.saturating_add(TICKET_RETRY_TICKS));
+                });
+            }
+            continue;
+        }
+        let held = state::with_deferred(|d| d.ticket_taken.len()).unwrap_or(MAX_TICKETS);
+        if held >= MAX_TICKETS {
+            continue;
+        }
+        // Someone else's ticket (`/forceload`): never touched; the chunk loads by itself.
+        if world.is_chunk_force_loaded(cx, cz) {
+            state::with_deferred(|d| {
+                d.ticket_retry_after.insert(key, now.saturating_add(TICKET_RETRY_TICKS));
+            });
+            continue;
+        }
+        // A ticket would generate terrain nobody visited: such a chunk waits for a player.
+        if !world.is_chunk_generated(cx, cz).await {
+            state::with_deferred(|d| {
+                d.ticket_retry_after.insert(key, now.saturating_add(TICKET_BACKOFF_TICKS));
+            });
+            continue;
+        }
+        world.set_chunk_force_loaded(cx, cz, true);
+        state::with_deferred(|d| {
+            d.queue.note_forced(world_name, cx, cz);
+            d.ticket_taken.insert(key, now);
+        });
+        // Persist the record now: a crash before the release must not leave the ticket for good.
+        crate::storage::force_save_deferred();
+        debug!("force-loading chunk ({cx}, {cz}) of '{world_name}' for its deferred actions");
+    }
+}
+
+/// Plan 16 C1: releases every force ticket this run took (plugin unload).
+pub fn release_all_tickets(server: &Server) {
+    let held: Vec<(String, i32, i32)> = state::with_deferred(|d| d.ticket_taken.keys().cloned().collect())
+        .unwrap_or_default();
+    for key in held {
+        if let Some(world) = crate::worlds::by_key(server, &key.0) {
+            release_ticket(&world, &key);
+        }
+    }
 }
 
 fn cached_view_distance(server: &Server, now: u64) -> i32 {

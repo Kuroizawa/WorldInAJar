@@ -73,10 +73,10 @@ Status values:
 | G6 | Anvil rename detected by polling | 20-tick hand poll: `src/lore.rs`, `src/carrier.rs` | STILL MISSING: `prepare-anvil-event` still has only `rename-text`, `repair-cost` | no |
 | G7 | `CraftItemEvent.recipe_id` is the clicked item key | marker sweep | STILL MISSING | no |
 | **Blocks / chunks** |||||
-| C1 | No force-load / chunk tickets (D1, D2, D12) | generator-materialized cells + snapshots + deferred queue: `src/interior/generator.rs`, `src/interior/scanner.rs`, `src/deferred.rs`, `crates/wiaj-core/src/deferred.rs` | v0.1: the console **`/forceload` is now real** (9b4c00e), reachable through `server.execute_command` (custom worlds UNVERIFIED). v0.2 ONLY: `set-chunk-force-loaded`, `chunk.set-force-loaded` | partially (`/forceload`, needs testing); fully after migration |
+| C1 | No force-load / chunk tickets (D1, D2, D12) | generator-materialized cells + snapshots + deferred queue: `src/interior/generator.rs`, `src/interior/scanner.rs`, `src/deferred.rs`, `crates/wiaj-core/src/deferred.rs` | v0.1: the console **`/forceload` is now real** (9b4c00e), reachable through `server.execute_command` (custom worlds UNVERIFIED). v0.2 ONLY: `set-chunk-force-loaded`, `chunk.set-force-loaded` | **replaced** in plan 16 phase 4 (1.3.0) for the actions that touch blocks, block entities or drop a stack: `world.set-chunk-force-loaded`, served one probe after the load, released at once. Kept, with proof: mob spawns and entity removals wait for a player (a ticket does not load saved entities, `world/mod.rs:5330-5338`; a mob far from every player despawns on its first tick, `entity/mob/mod.rs:1389-1433`). The generator, snapshots and the queue itself stay (absent worlds, chunks not generated, cells not materialized). |
 | C2 | Is a chunk loaded? | `world.get_chunk(..).is_some()` probe: `src/deferred.rs` | v0.1 unchanged (probe still works); v0.2: `is-chunk-loaded`, `chunk.is-loaded`, `get-loaded-chunks` | **replaced** in plan 16 phase 4 (1.3.0): `world.is-chunk-loaded` |
 | C3 | Chunk load/unload/save/send events never fire | polling in D12 | PARTIAL: **chunk-send now fires for Java players** (07bc317, also for v0.1); load/unload/save still not | optional (v0.1) |
-| C4 | No async chunk load / block access on unloaded chunks | deferred queue (D12) | v0.2 ONLY: `load-chunk`, `get-chunk-at-async`, `is-chunk-generated` | after migration |
+| C4 | No async chunk load / block access on unloaded chunks | deferred queue (D12) | v0.2 ONLY: `load-chunk`, `get-chunk-at-async`, `is-chunk-generated` | **partly used** in plan 16 phase 4 (1.3.0): `is-chunk-generated` (no ticket for a chunk that would be generated). `load-chunk` / `get-chunk-at-async` are not used: no ticket, a weak handle (`world.rs:1878-1905`, `level.rs:762-777`); the C1 ticket does the loading. |
 | C5 | Writes to unloaded chunks vanish, reads return air | never touch unloaded chunks | STILL (by design); avoidable with C1/C4 | — |
 | C6 | Bulk block read/write | per-block `get_block_state_id` scans: `src/interior/scanner.rs` | STILL MISSING (no region get/set, no section access). v0.2 chunk-buffer gained `fill-range`/`fill-cuboid` for generators only | no |
 | C7 | World max height not readable (320 assumed) | `DEFAULT_WORLD_MAX_Y = 320`: `src/listener/mod.rs:21` | v0.1 STILL MISSING (only `get-min-y`); v0.2 ONLY: `get-max-y`, `get-height`, `get-logical-height` | **replaced** in plan 16 phase 4 (1.3.0): `world.get-max-y` |
@@ -336,6 +336,12 @@ the common types are re-exported at the crate root (`World`, `Entity`, `ItemStac
     The world comes from `context.source.world`. `execute at` with an anchor entity in the interior
     world should select it, as it did for `summon` in `pumpkin-workarounds.md` §1b (UNVERIFIED).
     The console alone has no world (`command/mod.rs:266-273`).
+- **Plan 16 phase 4 (1.3.0):** done this way in `src/deferred.rs`, for the actions a ticket can
+  serve. The plan's C1 / C4 section has the edge-case matrix; the scenario is `deferred_forceload`.
+  The plugin records its tickets in `deferred.json` (`forced`) and releases leftovers on the next
+  start. The chunk's saved entities are not loaded by a ticket (`world/mod.rs:5330-5338`), so mob
+  spawns and entity removals keep waiting for a player. A write through a ticket persists over the
+  unload (scenario B).
 - (e) Loading is asynchronous: tickets are processed by the chunk system, so poll for the result.
   Other caveats:
   - Forced chunks of a plugin world persist in that world's `forced_chunks.dat`. Always remove the

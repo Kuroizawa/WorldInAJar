@@ -183,6 +183,15 @@ pub struct DeferredState {
     pub probe_cursor: usize,
     pub cached_view_distance: Option<(u64, i32)>,
     pub last_probe_count: u32,
+    /// Plan 16 C1: tick at which this run took each force ticket recorded in the queue. A recorded
+    /// ticket missing here was left by an earlier run.
+    pub ticket_taken: HashMap<(String, i32, i32), u64>,
+    /// Plan 16 C1: a chunk is not force-loaded again before this tick (not generated, did not
+    /// load in time, or an action asked for a retry).
+    pub ticket_retry_after: HashMap<(String, i32, i32), u64>,
+    /// Plan 16 C1: ticket chunks already seen loaded once; they are served on the next probe,
+    /// after the world tick moved their block entities in (`world/mod.rs` `update_active_chunks`).
+    pub ticket_seen_loaded: HashSet<(String, i32, i32)>,
 }
 
 impl Default for DeferredState {
@@ -192,6 +201,9 @@ impl Default for DeferredState {
             probe_cursor: 0,
             cached_view_distance: None,
             last_probe_count: 0,
+            ticket_taken: HashMap::new(),
+            ticket_retry_after: HashMap::new(),
+            ticket_seen_loaded: HashSet::new(),
         }
     }
 }
