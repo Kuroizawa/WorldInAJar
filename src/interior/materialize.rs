@@ -84,7 +84,7 @@ pub const TRACKED_FROM_FILE: &str = "cells/tracked_from";
 pub const MARGIN_FROM_FILE: &str = "cells/margin_from";
 /// Discovery cadence (ticks); aligned with the session sync so the player list is shared.
 const DISCOVERY_INTERVAL_TICKS: u64 = 5;
-/// Chunk probes (`get_chunk`) per discovery pass.
+/// Chunk probes (`is_chunk_loaded`) per discovery pass.
 const MAX_PROBES_PER_PASS: usize = 48;
 /// Time slice of bulk materialization (capped by what is left of the shared tick budget).
 const BULK_SLICE: Duration = Duration::from_micros(1_000);
@@ -817,7 +817,7 @@ fn arrival_needs(world: &World, pcx: i32, pcz: i32, pitch: i32) -> (Vec<Need>, b
             if !todo {
                 continue;
             }
-            if world.get_chunk(cx, cz).is_some() {
+            if world.is_chunk_loaded(cx, cz) {
                 needs.push(Need { cell, cx, cz });
             } else {
                 waiting = true;
@@ -1115,7 +1115,7 @@ async fn heal_step(
             heal.started = true;
         }
         // The chunk can unload under a frozen player only if they left: stop quietly.
-        if world.get_chunk(b[0] >> 4, b[2] >> 4).is_none() {
+        if !world.is_chunk_loaded(b[0] >> 4, b[2] >> 4) {
             heal.idx += 1;
             heal.started = false;
             continue;
@@ -1251,7 +1251,7 @@ fn discover(world: &World, players: &[(i32, i32)], vd: i32, pitch: i32) {
                         return;
                     }
                     probes += 1;
-                    if world.get_chunk(cx, cz).is_none() {
+                    if !world.is_chunk_loaded(cx, cz) {
                         continue;
                     }
                     state::with_materialize(|m| {
@@ -1455,7 +1455,7 @@ fn start_next(world: &World, min_y: i32, max_y: i32) -> Option<ActiveJob> {
             m.maps.get(&cell).is_some_and(|e| e.todo.contains(&(cx, cz)))
         })
         .unwrap_or(false);
-        if !todo || world.get_chunk(cx, cz).is_none() {
+        if !todo || !world.is_chunk_loaded(cx, cz) {
             continue;
         }
         let legacy = is_legacy(cell);
@@ -1670,7 +1670,7 @@ async fn run_writes(world: &World, job: &mut ActiveJob, deadline: Instant, barri
                     world.set_block_state(bp, AIR_STATE, cheap_flags()).await;
                     job.writes += 1;
                     job.cleared += 1;
-                    if job.cleared.is_multiple_of(WRITES_PER_LOAD_CHECK) && world.get_chunk(job.cx, job.cz).is_none() {
+                    if job.cleared.is_multiple_of(WRITES_PER_LOAD_CHECK) && !world.is_chunk_loaded(job.cx, job.cz) {
                         result = RunResult::Unloaded;
                         break;
                     }
@@ -1691,7 +1691,7 @@ async fn run_writes(world: &World, job: &mut ActiveJob, deadline: Instant, barri
                     job.writes += 1;
                     job.content_writes += 1;
                     if job.content_writes.is_multiple_of(WRITES_PER_LOAD_CHECK)
-                        && world.get_chunk(job.cx, job.cz).is_none()
+                        && !world.is_chunk_loaded(job.cx, job.cz)
                     {
                         result = RunResult::Unloaded;
                         break;
@@ -1715,7 +1715,7 @@ async fn run_writes(world: &World, job: &mut ActiveJob, deadline: Instant, barri
     drop(chunk);
     WRITING.store(false, Ordering::Relaxed);
     // The chunk may have been dropped between the last probe and the end of the writes.
-    if matches!(result, RunResult::Finished) && world.get_chunk(job.cx, job.cz).is_none() {
+    if matches!(result, RunResult::Finished) && !world.is_chunk_loaded(job.cx, job.cz) {
         result = RunResult::Unloaded;
     }
     result

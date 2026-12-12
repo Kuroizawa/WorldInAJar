@@ -625,7 +625,7 @@ fn chunk_is_loaded(
     if let Some(&loaded) = cache.get(&(cx, cz)) {
         return loaded;
     }
-    let loaded = world.get_chunk(cx, cz).is_some();
+    let loaded = world.is_chunk_loaded(cx, cz);
     cache.insert((cx, cz), loaded);
     loaded
 }

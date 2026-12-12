@@ -20,7 +20,7 @@ use crate::tick::{self, Budget};
 const PROBE_INTERVAL_TICKS: u64 = 10;
 /// Duration (in ticks) to cache `server.get_view_distance()` (Plan 04 E2).
 const VIEW_DISTANCE_CACHE_TICKS: u64 = 200;
-/// Maximum `world.get_chunk` probes per probe run (Plan 04 E2).
+/// Maximum `world.is_chunk_loaded` probes per probe run (Plan 04 E2).
 const MAX_PROBES_PER_RUN: usize = 64;
 /// Maximum deferred actions applied in a single server tick (Plan 04 E2).
 const MAX_ACTIONS_PER_TICK: usize = 256;
@@ -79,7 +79,7 @@ pub fn last_probe_count() -> u32 {
     state::with_deferred(|d| d.last_probe_count).unwrap_or(0)
 }
 
-// UPSTREAM C2: loaded-chunk probe via get_chunk (v0.2 is-chunk-loaded)
+// UPSTREAM C2 (replaced, plan 16 phase 4): world.is-chunk-loaded, no chunk resource per probe
 /// Tick phase (every 10 ticks): probes pending chunks within player view distance and applies
 /// loaded chunks' deferred actions under the shared tick budget (Plan 04 E2).
 pub async fn tick_probe(server: &Server, budget: &mut Budget) {
@@ -196,7 +196,7 @@ pub async fn probe_now(server: &Server, budget: &mut Budget) -> u32 {
         }
 
         probes = probes.saturating_add(1);
-        if world.get_chunk(cx, cz).is_none() {
+        if !world.is_chunk_loaded(cx, cz) {
             continue;
         }
 
@@ -353,7 +353,7 @@ async fn apply_entry(
             for &pos in positions.iter() {
                 let pcx = pos[0] >> 4;
                 let pcz = pos[2] >> 4;
-                if (pcx != loaded_cx || pcz != loaded_cz) && world.get_chunk(pcx, pcz).is_none() {
+                if (pcx != loaded_cx || pcz != loaded_cz) && !world.is_chunk_loaded(pcx, pcz) {
                     remaining.push(pos);
                     continue;
                 }

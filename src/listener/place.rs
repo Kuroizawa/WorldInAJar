@@ -313,7 +313,7 @@ fn can_place_footprint(
     for pos in &cells {
         let chunk = (pos[0] >> 4, pos[2] >> 4);
         if last_chunk != Some(chunk) {
-            if world.get_chunk(chunk.0, chunk.1).is_none() {
+            if !world.is_chunk_loaded(chunk.0, chunk.1) {
                 return false;
             }
             last_chunk = Some(chunk);
@@ -338,7 +338,7 @@ async fn place_footprint(world: &World, world_name: &str, jar: &JarRecord, skip:
     for pos in footprint_cells(jar.outside_origin(), jar.assembly()) {
         if Some(pos) != skip
             && let Some(id) = glass
-            && world.get_chunk(pos[0] >> 4, pos[2] >> 4).is_some()
+            && world.is_chunk_loaded(pos[0] >> 4, pos[2] >> 4)
         {
             world.set_block_state(
                 BlockPos {

@@ -324,7 +324,7 @@ async fn remove_indexed_copy(server: &Server, jar: JarId, next_epoch: u32) -> (u
     match sighting.holder {
         Holder::Container { world: world_name, pos } => {
             let loaded = crate::worlds::by_key(server, &world_name)
-                .filter(|w| w.get_chunk(pos[0] >> 4, pos[2] >> 4).is_some());
+                .filter(|w| w.is_chunk_loaded(pos[0] >> 4, pos[2] >> 4));
             match loaded {
                 Some(w) => {
                     let container = w
@@ -361,7 +361,7 @@ async fn remove_indexed_copy(server: &Server, jar: JarId, next_epoch: u32) -> (u
             entity: Some(uuid),
         } => {
             let loaded = crate::worlds::by_key(server, &world_name)
-                .filter(|w| w.get_chunk(floor_chunk(pos[0]), floor_chunk(pos[2])).is_some());
+                .filter(|w| w.is_chunk_loaded(floor_chunk(pos[0]), floor_chunk(pos[2])));
             match loaded {
                 Some(w) => (u32::from(remove_item_entity(&w, uuid)), 0),
                 None => {

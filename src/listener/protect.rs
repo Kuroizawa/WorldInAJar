@@ -184,7 +184,7 @@ pub async fn integrity_jar(server: &Server, jar_id: JarId) -> u32 {
         let loaded = match chunk_cache {
             Some((c, l)) if c == chunk => l,
             _ => {
-                let l = world.get_chunk(chunk.0, chunk.1).is_some();
+                let l = world.is_chunk_loaded(chunk.0, chunk.1);
                 chunk_cache = Some((chunk, l));
                 l
             }

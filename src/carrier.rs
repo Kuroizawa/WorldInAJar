@@ -546,7 +546,9 @@ pub fn find_carrier(server: &Server, jar: JarId) -> Option<Carrier> {
 /// (never per tick): requires the last known chunk to be loaded; one entity list per call.
 fn refresh_item_position(world: &pumpkin_plugin_api::World, last: [f64; 3], uuid: u128) -> Option<[f64; 3]> {
     let (bx, bz) = (floor_i32(last[0])?, floor_i32(last[2])?);
-    world.get_chunk(bx >> 4, bz >> 4)?;
+    if !world.is_chunk_loaded(bx >> 4, bz >> 4) {
+        return None;
+    }
     world.get_entities().into_iter().find_map(|e| {
         let id = e.get_uuid();
         let bits = (u128::from(id.high) << 64) | u128::from(id.low);

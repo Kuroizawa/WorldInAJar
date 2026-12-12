@@ -468,7 +468,7 @@ fn attachment_space_clear(
                 let loaded = *cache
                     .chunks
                     .entry(chunk)
-                    .or_insert_with(|| world.get_chunk(chunk.0, chunk.1).is_some());
+                    .or_insert_with(|| world.is_chunk_loaded(chunk.0, chunk.1));
                 let air = loaded
                     && palette::is_air(world.get_block_state_id(BlockPos {
                         x: pos[0],

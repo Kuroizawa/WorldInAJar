@@ -618,7 +618,7 @@ pub async fn recreate(ctx: &Ctx<'_>, entity: &Entity, cap: Captured, dest: &Dest
         return false;
     };
     stats.calls(1);
-    let loaded = target_world.get_chunk(bx >> 4, bz >> 4).is_some();
+    let loaded = target_world.is_chunk_loaded(bx >> 4, bz >> 4);
     if loaded {
         // Spawn the copy first; the original is only removed once the copy exists.
         stats.calls(25);

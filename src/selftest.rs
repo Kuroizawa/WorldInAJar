@@ -2262,7 +2262,7 @@ fn bench_4096_block_reads(server: &Server) {
         info!("SELFTEST INFO block_read_4096_bench: skipped (interior world unavailable)");
         return;
     };
-    let loaded = world.get_chunk(0, 0).is_some();
+    let loaded = world.is_chunk_loaded(0, 0);
     let start = Instant::now();
     let mut acc: u64 = 0;
     for y in 64_i32..80 {
@@ -2479,7 +2479,7 @@ async fn check_drop_stack_failure_defers(server: &Server) -> Result<(), String> 
     // Far outside anything a test server ever loads: chunk (62500, 62500).
     let pos = [1_000_000.5, 90.0, 1_000_000.5];
     let (cx, cz) = (62_500, 62_500);
-    if world.get_chunk(cx, cz).is_some() {
+    if world.is_chunk_loaded(cx, cz) {
         return Err("selftest chunk unexpectedly loaded".to_owned());
     }
 
@@ -2530,7 +2530,7 @@ async fn check_drop_stack_creates_item(server: &Server) -> Result<bool, String> 
         y: base[1].floor() as i32,
         z: base[2].floor() as i32,
     };
-    if world.get_chunk(bp.x >> 4, bp.z >> 4).is_none() || !palette::is_air(world.get_block_state_id(bp)) {
+    if !world.is_chunk_loaded(bp.x >> 4, bp.z >> 4) || !palette::is_air(world.get_block_state_id(bp)) {
         return Ok(false);
     }
     let near = |e: &pumpkin_plugin_api::Entity, p: [f64; 3]| {

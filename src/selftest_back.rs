@@ -208,7 +208,7 @@ pub async fn check_recall_container_strip(server: &Server) -> Result<bool, Strin
         y: pp.1.floor() as i32 + 4,
         z: pp.2.floor() as i32,
     };
-    if world.get_chunk(bp.x >> 4, bp.z >> 4).is_none() || !palette::is_air(world.get_block_state_id(bp)) {
+    if !world.is_chunk_loaded(bp.x >> 4, bp.z >> 4) || !palette::is_air(world.get_block_state_id(bp)) {
         return Ok(false);
     }
     let Some(barrel) = pumpkin_plugin_api::world::resolve_block_state("minecraft:barrel", &[]) else {

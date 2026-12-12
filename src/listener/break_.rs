@@ -194,7 +194,7 @@ async fn after_break_step(
         return false;
     };
     // 7.1 adaptation: if a later handler cancelled the break the glass is still there.
-    let chunk_loaded = world.get_chunk(pos[0] >> 4, pos[2] >> 4).is_some();
+    let chunk_loaded = world.is_chunk_loaded(pos[0] >> 4, pos[2] >> 4);
     if !chunk_loaded {
         return false;
     }
@@ -308,7 +308,7 @@ pub(crate) async fn clear_glass_positions(
         std::collections::BTreeMap::new();
     for pos in positions {
         let chunk = (pos[0] >> 4, pos[2] >> 4);
-        if world.get_chunk(chunk.0, chunk.1).is_some() {
+        if world.is_chunk_loaded(chunk.0, chunk.1) {
             let bp = BlockPos {
                 x: pos[0],
                 y: pos[1],
@@ -336,7 +336,7 @@ pub(crate) async fn clear_glass_positions(
 /// Puts the glass block back at `pos` (loaded chunks only).
 pub(crate) async fn restore_glass(world: &World, pos: [i32; 3]) {
     if let Some(id) = palette::glass_state_id()
-        && world.get_chunk(pos[0] >> 4, pos[2] >> 4).is_some()
+        && world.is_chunk_loaded(pos[0] >> 4, pos[2] >> 4)
     {
         world.set_block_state(
             BlockPos {

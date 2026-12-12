@@ -60,7 +60,7 @@ pub fn run_shell(server: &Server, player: &pumpkin_plugin_api::Player) {
     let mut unloaded = 0u32;
     let mut reads = 0u64;
     for &(cx, cz) in &chunks {
-        if world.get_chunk(cx, cz).is_none() {
+        if !world.is_chunk_loaded(cx, cz) {
             unloaded += 1;
             continue;
         }
@@ -144,7 +144,7 @@ pub fn run_content(server: &Server, player: &pumpkin_plugin_api::Player) {
     let mut first_missing: Option<String> = None;
     let mut missing = 0u64;
     for (cx, cz) in materialize::content_chunks(&geo) {
-        if world.get_chunk(cx, cz).is_none() {
+        if !world.is_chunk_loaded(cx, cz) {
             continue;
         }
         checked += 1;
@@ -205,7 +205,7 @@ pub fn run_marker(server: &Server, spec: &str) {
         fail("marker", "interior world unavailable");
         return;
     };
-    if world.get_chunk(x >> 4, z >> 4).is_none() {
+    if !world.is_chunk_loaded(x >> 4, z >> 4) {
         fail("marker", &format!("the chunk of ({x},{y},{z}) is not loaded"));
         return;
     }

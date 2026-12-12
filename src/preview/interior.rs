@@ -812,7 +812,7 @@ pub fn prepare_entry(server: &Server, rec: &JarRecord) {
     let mut calls = 2u64;
     for (cx, cz) in job.chunks() {
         calls += 1;
-        if outside.get_chunk(cx, cz).is_none() {
+        if !outside.is_chunk_loaded(cx, cz) {
             note_host_calls(calls);
             return; // keep the last scene
         }
@@ -1027,7 +1027,7 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
             for (cx, cz) in job.chunks() {
                 let loaded = *chunk_cache.entry((ctx.world.clone(), cx, cz)).or_insert_with(|| {
                     note_host_calls(1);
-                    outside.get_chunk(cx, cz).is_some()
+                    outside.is_chunk_loaded(cx, cz)
                 });
                 if !loaded {
                     all_loaded = false;

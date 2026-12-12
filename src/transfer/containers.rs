@@ -233,7 +233,7 @@ pub async fn insert_into_attached_hoppers(
         let key = (p.x >> 4, p.z >> 4);
         let loaded = *chunk_loaded
             .entry(key)
-            .or_insert_with(|| interior.get_chunk(key.0, key.1).is_some());
+            .or_insert_with(|| interior.is_chunk_loaded(key.0, key.1));
         if !loaded {
             continue;
         }

@@ -185,6 +185,22 @@ dimension.height`, exclusive, the same convention as before).
 Scenarios: `place_refused` (placement at the build limit), `jar_combine` / `jar_combine_shell`
 (combination height), `selftest` (85 checks).
 
+### C2: "is this chunk loaded" (37 sites)
+
+Old route: `world.get-chunk(x, z).is-some()`, which creates and drops a chunk resource per probe.
+Native route: `world.is-chunk-loaded(x, z)` (`world.wit:939`, host `world.rs:739-748` →
+`level.rs:1042` `loaded_chunks.contains_key`). `get-chunk` reads the same map
+(`world.rs:824-844`), so the answers are the same at the same moment.
+
+| Case | Decision |
+|---|---|
+| Probe only (`is_some` / `is_none`) | `is_chunk_loaded` / `!is_chunk_loaded`; no resource is created. |
+| The chunk handle is used afterwards (`materialize.rs` fast shell writes) | Keeps `get-chunk`: it needs the handle. |
+| `carrier.rs` probe with `?` | `if !is_chunk_loaded { return None }`. |
+| A chunk unloading between the probe and the use | Same race as before: every later call already tolerates a missing chunk. |
+
+Scenarios: the full suite (the probe sits on the deferred queue, previews, transfers, scanner).
+
 ## Edge cases to decide and write down (extend this list in phase 0)
 
 | Case | Question |

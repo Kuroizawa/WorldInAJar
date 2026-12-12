@@ -697,7 +697,7 @@ fn hopper_at_or_below(world: &World, pos: [f64; 3], calls: &mut Calls) -> bool {
         return true;
     };
     calls.add(1);
-    if world.get_chunk(bx >> 4, bz >> 4).is_none() {
+    if !world.is_chunk_loaded(bx >> 4, bz >> 4) {
         // Cannot look: certainty cannot be assumed either.
         return true;
     }
@@ -1092,7 +1092,7 @@ async fn insert_into_container_block(server: &Server, world_name: &str, pos: [i3
     let Some(world) = crate::worlds::by_key(server, world_name) else {
         return Some(stack);
     };
-    if world.get_chunk(pos[0] >> 4, pos[2] >> 4).is_none() {
+    if !world.is_chunk_loaded(pos[0] >> 4, pos[2] >> 4) {
         return Some(stack);
     }
     let Some(container) = world

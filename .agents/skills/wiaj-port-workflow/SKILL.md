@@ -48,7 +48,7 @@ description: Mandatory working rules for porting World in a Jar from Java (Paper
   with fine-grained `Mutex`es; handlers may be re-entered while a host call is in flight, so
   every handler must tolerate state having changed after each host call.
 - **R3 Never touch unloaded chunks.** Before reading/writing blocks of a region, check
-  `world.get_chunk(cx, cz).is_some()` for its chunks (cache the answer for the current tick
+  `world.is_chunk_loaded(cx, cz)` for its chunks (cache the answer for the current tick
   only). Reads of unloaded chunks return air and writes vanish — both are silent data corruption.
   Never store a chunk handle across ticks.
 - **R4 Budget everything.** No handler or task may do unbounded work. Any loop over blocks,

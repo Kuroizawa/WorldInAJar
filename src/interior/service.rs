@@ -195,7 +195,7 @@ pub fn player_busy(player: &Player) -> bool {
 /// # Deviation from Java (Workflow R3)
 ///
 /// Pumpkin cannot force-load chunks synchronously. If the outside chunk containing the door block
-/// or the adjacent outside block is currently unloaded (`get_chunk` returns `None`), this method
+/// or the adjacent outside block is currently unloaded (`is_chunk_loaded` is false), this method
 /// still requires `jar.placed()`, a portal face, and a loaded outside world, but treats the
 /// doorway as **not** clogged by collision rather than reading phantom air or trapping the player
 /// inside.
@@ -216,7 +216,7 @@ pub fn is_clogged(server: &Server, jar: &JarRecord) -> bool {
     let door_bz = jar.z().wrapping_add(jar.door_z());
 
     // R3: never read from an unloaded chunk.
-    if outside_world.get_chunk(door_bx >> 4, door_bz >> 4).is_none() {
+    if !outside_world.is_chunk_loaded(door_bx >> 4, door_bz >> 4) {
         return false;
     }
 
@@ -237,7 +237,7 @@ pub fn is_clogged(server: &Server, jar: &JarRecord) -> bool {
     let front_by = door_by;
     let front_bz = door_bz.wrapping_add(door.mod_z());
 
-    if outside_world.get_chunk(front_bx >> 4, front_bz >> 4).is_none() {
+    if !outside_world.is_chunk_loaded(front_bx >> 4, front_bz >> 4) {
         return false;
     }
 

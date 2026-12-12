@@ -74,7 +74,7 @@ Status values:
 | G7 | `CraftItemEvent.recipe_id` is the clicked item key | marker sweep | STILL MISSING | no |
 | **Blocks / chunks** |||||
 | C1 | No force-load / chunk tickets (D1, D2, D12) | generator-materialized cells + snapshots + deferred queue: `src/interior/generator.rs`, `src/interior/scanner.rs`, `src/deferred.rs`, `crates/wiaj-core/src/deferred.rs` | v0.1: the console **`/forceload` is now real** (9b4c00e), reachable through `server.execute_command` (custom worlds UNVERIFIED). v0.2 ONLY: `set-chunk-force-loaded`, `chunk.set-force-loaded` | partially (`/forceload`, needs testing); fully after migration |
-| C2 | Is a chunk loaded? | `world.get_chunk(..).is_some()` probe: `src/deferred.rs` | v0.1 unchanged (probe still works); v0.2: `is-chunk-loaded`, `chunk.is-loaded`, `get-loaded-chunks` | no need |
+| C2 | Is a chunk loaded? | `world.get_chunk(..).is_some()` probe: `src/deferred.rs` | v0.1 unchanged (probe still works); v0.2: `is-chunk-loaded`, `chunk.is-loaded`, `get-loaded-chunks` | **replaced** in plan 16 phase 4 (1.3.0): `world.is-chunk-loaded` |
 | C3 | Chunk load/unload/save/send events never fire | polling in D12 | PARTIAL: **chunk-send now fires for Java players** (07bc317, also for v0.1); load/unload/save still not | optional (v0.1) |
 | C4 | No async chunk load / block access on unloaded chunks | deferred queue (D12) | v0.2 ONLY: `load-chunk`, `get-chunk-at-async`, `is-chunk-generated` | after migration |
 | C5 | Writes to unloaded chunks vanish, reads return air | never touch unloaded chunks | STILL (by design); avoidable with C1/C4 | — |

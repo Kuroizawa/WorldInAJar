@@ -627,7 +627,7 @@ fn begin(server: &Server, cfg: &wiaj_core::config::Config, jar: JarId, now: u64)
     let mut calls = 2u64;
     for (cx, cz) in job.chunks() {
         calls += 1;
-        if world.get_chunk(cx, cz).is_none() {
+        if !world.is_chunk_loaded(cx, cz) {
             drop(world);
             count_host(calls);
             state::with_outside(|o| o.stats.skipped = o.stats.skipped.saturating_add(1));
@@ -682,7 +682,7 @@ fn step_jobs(server: &Server, budget: &mut Budget, cfg: &wiaj_core::config::Conf
         for (cx, cz) in cr.job.chunks() {
             let ok = *loaded.entry((cr.layout.world.clone(), cx, cz)).or_insert_with(|| {
                 count_host(1);
-                world.get_chunk(cx, cz).is_some()
+                world.is_chunk_loaded(cx, cz)
             });
             if !ok {
                 all_loaded = false;
