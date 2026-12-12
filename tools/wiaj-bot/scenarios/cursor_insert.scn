@@ -1,0 +1,92 @@
+# G1 (plan 16 phase 4): Java's cursor insertion (spec03 §A.26 step 4 / §B.4). A click on a
+# carried jar with a stack on the cursor sends the whole cursor stack into the jar, in the own
+# inventory (left click) and in a container window (right click); the cursor is cleared with
+# player-inventory.set-cursor-item (a click on an empty slot afterwards puts nothing down).
+# 1.2.0 could not write the cursor: the click was a vanilla swap. The number-key gesture of 1.2.0
+# keeps working (slot_insert).
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+# pick the jar up again: it keeps its portal
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_slot 36 "World in a Jar"
+cmd give {bot} minecraft:cobblestone 10
+wait 10t
+expect_slot 37 "cobblestone x10"
+
+# --- own inventory: pick the cobblestone up onto the cursor, left-click the jar
+click 0 37 0 0
+wait 3t
+mark
+click 0 36 0 0
+expect_log "cursor stack of {bot} sent into carried jar"
+wait 3t
+expect_slot 36 "World in a Jar"
+expect_slot 37 empty
+click 0 20 0 0                            # the server's cursor is empty: nothing is put down
+wait 5t
+expect_slot 20 empty
+expect_no_inv "cobblestone"
+echo "10 cobblestone went from the cursor into the carried jar"
+
+# --- a chest window: stone on the cursor, right-click the jar (window slot 54 = hotbar 0)
+move ~0.5 ~ ~0.5                          # back to the anchor: the pickup walked away from it
+wait 10t
+cmd setblock ~3 ~ ~ minecraft:chest
+wait 5t
+cmd give {bot} minecraft:stone 5
+wait 10t
+expect_slot 37 "stone x5"
+hotbar 5
+use_on ~3 ~ ~ up
+expect_window "Chest"
+expect_window_slot 54 "World in a Jar"
+expect_window_slot 55 "stone x5"
+click_window 55 0 0
+wait 3t
+mark
+click_window 54 1 0
+expect_log "cursor stack of {bot} sent into carried jar"
+wait 3t
+click_window 20 0 0                       # nothing on the server's cursor: the chest stays empty
+wait 5t
+expect_window_slot 20 empty
+expect_window_slot 54 "World in a Jar"
+close_window
+wait 5t
+expect_no_inv "stone x5"
+
+# --- place the jar, enter it, collect everything: each stack arrived exactly once
+hotbar 0
+expect_held "World in a Jar"
+move ~0.5 ~ ~0.5
+wait 10t
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+mark
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+console tp @e[type=item] {bot}
+wait 20t
+expect_inv "cobblestone x10"
+expect_inv "stone x5"
+echo "both cursor stacks arrived inside, exactly once"

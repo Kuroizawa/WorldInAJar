@@ -368,6 +368,35 @@ the box (none near: nothing, or the whole world list). Native route: `world.get-
 Scenarios: `mirrors_mobs`, `mobs_portal`, `mobs_gear`, `preview_*`, `jar_back`, `recall_dropped`,
 `items_carried`, and the mirror selftests must stay green.
 
+### G1: the cursor (`src/transfer/slot.rs`, `src/lore.rs`)
+
+Old route: the cursor could not be written, so a carried jar took a stack through a gesture of
+its own: hover the jar, press a hotbar number key or `F`. Java (spec03 §A.26 step 4, §B.4): a
+click on a carried jar with a stack on the cursor sends the whole cursor stack into the jar, and
+the lore refresh rewrites a jar on the cursor (spec01 §14.2 step 3). Native route:
+`player-inventory.get-cursor-item` / `set-cursor-item` (`inventory.wit:108-112`, host
+`inventory.rs:753-790`, `1033-1047`).
+
+| Case | Decision |
+|---|---|
+| Which clicks | Every click type but the number keys, in any window (own inventory, chest, ...), on a known carried jar with a portal, while the cursor holds a stack (Java: "regardless of click type"). Shift-right in the own inventory stays the inspect gesture (Java checks it first). |
+| Cursor read | From the host (`get-cursor-item`), not the event copy. |
+| Order (R9) | Insert into the jar (hoppers, drop inside, or the persisted queue) first, then clear the cursor, inside the same blocking handler; the cancel then runs `sync_state` (`screen_handler.rs:822-824`, `469-504`), which resends the window from the host's state, now with the empty cursor. No snapshot is restored. |
+| Same jar or a jar it contains | Refused, vanilla click (unchanged rule). |
+| Interior not ready | Vanilla click (Java: `ensureBuilt` fails, the click proceeds). |
+| The clicked stack | The event's copy; own inventory without one ("window out of sync" path): the slot itself. |
+| Other handlers before this one | Found by `cursor_insert`: a blocking handler that writes the event back clears `clicked-item` and `cursor` for every later handler. The host's `from_wasm_event` sets both to `None` (`events/player.rs:247-258`), and blocking handlers run in registration order (`plugin/mod.rs:2287-2296`). The plugin's three blocking click handlers (back menu, workstation guard, this one) now write back only when they newly cancel, the only field they change. 1.2.0 always wrote back, so the click-tracking hints (container sightings for the recall) never saw a jar either. Another plugin's blocking handler can still clear them: then the cursor gesture falls back to the slot read in the own inventory and to a vanilla click elsewhere. |
+| Drag | The client never adds an occupied slot of another item to a drag, so a drag does not reach a jar slot. |
+| Number key / `F` (1.2.0 gesture) | Kept: players learned it, and no feature may be lost. Java would swap there. |
+| Lore of a jar on the cursor | Rewritten by the refresh batch, as in Java. A stale copy on the cursor is left alone (the slot scans purge it once it is put down). |
+| Lore of the open container's top inventory | Still not covered: v0.2 has no handle on the open window's inventory (no such function in `player.wit`). |
+
+Scenario `cursor_insert`: cobblestone on the cursor, left click on the jar in the own inventory;
+stone on the cursor, right click on the jar in a chest window; the cursor is empty on the server
+afterwards (a click on an empty slot puts nothing down); both stacks arrive inside exactly once.
+`slot_insert` (number keys) must stay green. The lore of a jar on the cursor cannot be read back by
+the bot (it does not keep the cursor): needs a real client.
+
 ### V5: explosions and pistons (`src/listener/protect.rs`)
 
 Old route: the events had neither a block list nor a world. A piston was tested along its push

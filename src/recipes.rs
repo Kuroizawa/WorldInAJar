@@ -188,6 +188,7 @@ struct InventoryGuardAndMarkerTrigger;
 impl EventHandler<InventoryClickEvent> for InventoryGuardAndMarkerTrigger {
     async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, InventoryClickEvent>) {
         let Ok(mut event) = wiaj_event.get() else { return };
+        let was_cancelled = event.cancelled;
         let wiaj_out: InventoryClickEvent = async move {
         // H4: prevent jar and portal-side items from entering workstation ingredient slots.
         let window = screen_to_window_kind(event.window_type);
@@ -231,7 +232,11 @@ impl EventHandler<InventoryClickEvent> for InventoryGuardAndMarkerTrigger {
         event
     }
         .await;
-        let _ = wiaj_event.set(wiaj_out);
+        // The host's write-back clears `clicked-item` and `cursor` for every later handler
+        // (UPSTREAM G2): write back only a new cancel, the one field these handlers change.
+        if wiaj_out.cancelled && !was_cancelled {
+            let _ = wiaj_event.set(wiaj_out);
+        }
     }
 }
 

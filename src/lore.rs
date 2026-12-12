@@ -260,6 +260,18 @@ async fn refresh_player_for_batch(player: &Player, batch: &HashMap<JarId, Vec<St
         }
     }
 
+    // The item on the cursor (Java `setItemOnCursor`, spec01 §14.2 step 3; plan 16 phase 4, G1:
+    // `get-cursor-item` / `set-cursor-item`). A stale copy on the cursor is left to the slot it
+    // is put into (the scans purge it there).
+    let inventory = player.get_inventory();
+    if let Some(stack) = inventory.get_cursor_item()
+        && let JarClass::Fresh(jar_id) = items::classify(&stack).await
+        && let Some(names) = batch.get(&jar_id)
+        && items::update_occupants(&stack, names).await
+    {
+        inventory.set_cursor_item(Some(stack)).await;
+    }
+
     for slot in 0..ENDER_CHEST_SLOTS {
         let Some(stack) = player.get_ender_chest_item(slot) else {
             continue;

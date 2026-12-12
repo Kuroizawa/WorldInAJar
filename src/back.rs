@@ -192,6 +192,7 @@ struct BackClick;
 impl EventHandler<InventoryClickEvent> for BackClick {
     async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, InventoryClickEvent>) {
         let Ok(mut event) = wiaj_event.get() else { return };
+        let was_cancelled = event.cancelled;
         let wiaj_out: InventoryClickEvent = async move {
         let pid = pid_of(&event.player);
         let Some(menu) = state::with_back(|b| b.open.get(&pid).cloned()).flatten() else {
@@ -240,7 +241,11 @@ impl EventHandler<InventoryClickEvent> for BackClick {
         event
     }
         .await;
-        let _ = wiaj_event.set(wiaj_out);
+        // The host's write-back clears `clicked-item` and `cursor` for every later handler
+        // (UPSTREAM G2): write back only a new cancel, the one field these handlers change.
+        if wiaj_out.cancelled && !was_cancelled {
+            let _ = wiaj_event.set(wiaj_out);
+        }
     }
 }
 
