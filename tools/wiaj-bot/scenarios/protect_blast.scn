@@ -1,0 +1,60 @@
+# V5 (plan 16 phase 4): pistons and explosions name their world and blocks, as in Java (spec03
+# §A.35). A piston that would push the jar's glass is cancelled; another piston works. A TNT
+# explosion next to the jar destroys a plain glass block beside it but not the jar's glass: the
+# jar block is kept out of the explosion's block list, so nothing has to be repaired afterwards
+# (1.2.0 let the explosion break the glass and set it back a tick later).
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode creative
+anchor
+cmd fill ~-6 ~-1 ~-8 ~6 ~-1 ~4 minecraft:stone
+wait 5t
+cmd fill ~-6 ~ ~-8 ~6 ~4 ~4 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+expect_block ~0 ~ ~-2 glass
+
+# --- pistons (bot coordinates: ~ is the bot at anchor + 0.5, 0, 0.5)
+# a piston at z-5 facing south pushes the stones at z-4 and z-3 into the jar at z-2: cancelled
+cmd setblock ~-0.5 ~ ~-3.5 minecraft:stone
+cmd setblock ~-0.5 ~ ~-4.5 minecraft:stone
+cmd setblock ~-0.5 ~ ~-5.5 minecraft:piston[facing=south]
+wait 5t
+mark
+cmd setblock ~-0.5 ~1 ~-5.5 minecraft:redstone_block
+expect_log "would move a jar block: cancelled" 3s
+wait 10t
+expect_block ~0 ~ ~-4 stone
+expect_block ~0 ~ ~-3 stone
+expect_block ~0 ~ ~-2 glass
+# the same setup three blocks east, without a jar: the stone is pushed
+cmd setblock ~2.5 ~ ~-4.5 minecraft:stone
+cmd setblock ~2.5 ~ ~-5.5 minecraft:piston[facing=south]
+wait 5t
+cmd setblock ~2.5 ~1 ~-5.5 minecraft:redstone_block
+wait 10t
+expect_block ~3 ~ ~-3 stone
+
+# --- explosion: plain glass east of the jar, TNT south of that glass; the bot stands 7 blocks away
+cmd setblock ~0.5 ~ ~-2.5 minecraft:glass
+wait 5t
+expect_block ~1 ~ ~-2 glass
+move ~0.5 ~ ~6.5
+wait 5t
+mark
+cmd summon minecraft:tnt ~1 ~ ~-7
+expect_log "jar block(s) kept out of its block list" 8s
+wait 10t
+expect_block ~1 ~ ~-2 air
+expect_block ~0 ~ ~-2 glass
+expect_no_log "glass block(s) of jar"
+expect_no_log "integrity restores glass"
+echo "the explosion destroyed the plain glass, not the jar"

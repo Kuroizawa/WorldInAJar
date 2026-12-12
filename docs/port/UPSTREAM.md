@@ -102,7 +102,7 @@ Status values:
 | V2 | Event priority ignored | registration order | STILL | no |
 | V3 | `block-place-event`: no hand/item/against-position | read held item ourselves: `src/listener/place.rs` | STILL | no |
 | V4 | `block-break-event`: no world; non-player breaks world-blind; explosions don't fire it | `src/listener/break_.rs`, `src/listener/protect.rs` | STILL | **replaced** in plan 16 phase 4 (1.3.0): `block-break-event.target-world` |
-| V5 | Explosion/piston events: no block list, no world | integrity repair sweep + push-line check: `src/listener/protect.rs` | STILL; `entity-explode.entity_id` is now filled in for sourced explosions (c331e9a) | no |
+| V5 | Explosion/piston events: no block list, no world | integrity repair sweep + push-line check: `src/listener/protect.rs` | STILL; `entity-explode.entity_id` is now filled in for sourced explosions (c331e9a) | **replaced** in plan 16 phase 4 (1.3.0): `affected-blocks` / `blocks` and `target-world`, as in Java |
 | V6 | Not fired: entity-remove, block-multi-place, block-fade, world-load for `create_world`, chunk load/unload | polling / sweeps | STILL | no |
 | V7 | `player-teleport-event`: `to` not applied, no world | cancel + corrective teleport next tick: `src/listener/isolation.rs` | STILL | no |
 | V8 | `set-respawn-location` dead; spawn-location event fires on respawn only | `PlayerSpawnLocationEvent` + tick re-check: `src/listener/isolation.rs` | STILL | no |

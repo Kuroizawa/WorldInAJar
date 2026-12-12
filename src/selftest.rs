@@ -2332,32 +2332,41 @@ fn check_face_from_eye() -> Result<(), String> {
     Ok(())
 }
 
+/// `piston_line_helper` (plan 16 phase 4, V5): the piston and explosion events name their world and
+/// their blocks. A placed (record-only) jar in a world no real jar uses: a piston whose block list
+/// has one of its blocks is blocked, the same coordinates in another world are not; an explosion's
+/// list loses exactly the jar block. The core push-line helper of 1.2.0 is still checked.
 fn check_piston_line_helper() -> Result<(), String> {
+    use pumpkin_plugin_api::world::BlockPos;
     use wiaj_core::interaction::piston_may_touch;
     let piston = [100, 70, 100];
-    let target = [100, 70, 113];
-    if !piston_may_touch(piston, Face::South, |p| p == target) {
-        return Err("block 13 away on the push line must be detected".to_owned());
+    if !piston_may_touch(piston, Face::South, |p| p == [100, 70, 113]) || piston_may_touch(piston, Face::South, |p| p == [100, 70, 114]) {
+        return Err("core push line: 13 blocks are reached, 14 are not".to_owned());
     }
-    if piston_may_touch(piston, Face::South, |p| p == [100, 70, 114]) {
-        return Err("block 14 away must not be detected".to_owned());
+    let world = "selftest|minecraft:piston";
+    let other = "selftest|minecraft:elsewhere";
+    let jar = JarId::from_u128(0x5e1f_7e57_0000_0000_0000_0000_0000_0071);
+    let rec = crate::selftest_transfer::record(jar, -71, Some(Face::North), &wiaj_core::assembly::JarAssembly::single(), true, world)?;
+    // The record's origin is (10, 64, 20). Put, test, remove: no await in between.
+    state::with_repo(|r| r.put(rec));
+    let bp = |x: i32, y: i32, z: i32| BlockPos { x, y, z };
+    let jar_block = bp(10, 64, 20);
+    let blocked = crate::listener::protect::piston_blocked(world, &[bp(10, 64, 21), jar_block]);
+    let free = crate::listener::protect::piston_blocked(world, &[bp(10, 64, 21), bp(11, 64, 20)]);
+    let elsewhere = crate::listener::protect::piston_blocked(other, &[jar_block]);
+    let mut list = vec![bp(9, 64, 20), jar_block, bp(10, 65, 20)];
+    let stripped = crate::listener::protect::strip_jar_blocks(world, &mut list);
+    let mut list_other = vec![jar_block];
+    let stripped_other = crate::listener::protect::strip_jar_blocks(other, &mut list_other);
+    state::with_repo(|r| r.remove(jar));
+    if !blocked || free || elsewhere {
+        return Err(format!("piston: jar block {blocked} (want true), no jar block {free}, other world {elsewhere} (want false)"));
     }
-    if piston_may_touch(piston, Face::North, |p| p == target) {
-        return Err("opposite direction must not be detected".to_owned());
+    if stripped != 1 || list.len() != 2 || list.iter().any(|p| (p.x, p.y, p.z) == (10, 64, 20)) {
+        return Err(format!("explosion list: removed {stripped}, left {list:?}"));
     }
-    // Plugin path: event direction strings are `Debug` names of the host enum ("North"), and an
-    // empty footprint index never blocks.
-    let far = [-29_000_000, 2, -29_000_000];
-    for name in ["Down", "Up", "North", "South", "West", "East"] {
-        if Face::from_name(name).is_none() {
-            return Err(format!("direction '{name}' does not parse"));
-        }
-        if crate::listener::protect::piston_blocked(far, name) {
-            return Err(format!("piston at {far:?} facing {name} must not be blocked"));
-        }
-    }
-    if crate::listener::protect::piston_blocked(far, "Sideways") {
-        return Err("unknown direction must not block".to_owned());
+    if stripped_other != 0 || list_other.len() != 1 {
+        return Err("an explosion in another world must keep the same coordinates".to_owned());
     }
     Ok(())
 }

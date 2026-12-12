@@ -368,6 +368,32 @@ the box (none near: nothing, or the whole world list). Native route: `world.get-
 Scenarios: `mirrors_mobs`, `mobs_portal`, `mobs_gear`, `preview_*`, `jar_back`, `recall_dropped`,
 `items_carried`, and the mirror selftests must stay green.
 
+### V5: explosions and pistons (`src/listener/protect.rs`)
+
+Old route: the events had neither a block list nor a world. A piston was tested along its push
+line (13 blocks) against the jar blocks of every world and cancelled on a hit; an explosion
+scheduled a repair of the jars within 16 blocks, so the glass broke and was set back a tick later.
+Java (spec03 §A.35): remove the jar blocks from the explosion's block list (the explosion goes
+on), cancel a piston whose moved blocks include a jar block. Native route:
+`entity-explode-event` / `block-explode-event` `affected-blocks` + `target-world`, and
+`block-piston-extend-event` / `-retract-event` `blocks` + `target-world` (`event.wit:581-588`,
+`1445-1474`). The host destroys exactly the list the plugins leave
+(`pumpkin-core/src/world/explosion.rs:909-964`) and fills the piston list with the moved and the
+broken blocks of its preview (`piston.rs`).
+
+| Case | Decision |
+|---|---|
+| Explosion with a source (TNT entity, creeper) / without (bed, respawn anchor) | `EntityExplodeEvent` / `BlockExplodeEvent`: both handled (Java registers both); 1.2.0 only saw the first. |
+| Jar block in the list | Removed (blocking handler, `Highest`). Other blocks stay; the explosion is not cancelled. |
+| Same coordinates in another world | Not a jar block there: stays in the list (world from `target-world`). |
+| Piston moves or breaks a jar block (push, pull, sticky, slime chains) | Cancelled; the host's list includes chained and broken blocks, which the 13-block line missed and over-reached (other worlds, blocks the piston could not move). |
+| No placed jar at all | No lookup (one check). |
+| Repair after an explosion | No longer needed and gone (`Job::IntegrityNear`); the periodic integrity sweep stays for every other way glass can change. |
+
+Scenario `protect_blast`: a piston that would push the jar is cancelled, the same piston without a jar
+pushes; a TNT explosion next to the jar destroys a plain glass block beside it but not the jar, and
+nothing is repaired afterwards.
+
 ## Edge cases to decide and write down (extend this list in phase 0)
 
 | Case | Question |

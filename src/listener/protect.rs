@@ -1,67 +1,77 @@
 //! Glass protection and integrity (Plan 05 F, spec03 §A.35).
 //!
-//! # Event facts (Plan 05 F1 / F3 open questions)
+//! # Event facts (plan 16 phase 4, UPSTREAM V5 replaced)
 //!
-//! * `BlockPistonExtendEvent` / `BlockPistonRetractEvent` carry only `block_pos` (the piston
-//!   base) and `direction` (`format!("{dir:?}")`, e.g. `"North"`) — no world and no moved-block
-//!   list (`pumpkin-core/src/block/blocks/piston/piston.rs:138-142`, `:176-180`). The check is
-//!   therefore the line `piston + dir*k` for `k = 1..=13` against the footprint index of every
-//!   world (a piston in another world next to identical coordinates can be blocked: harmless).
-//! * `EntityExplodeEvent` fires once per explosion from `World::run_explosion`
-//!   (`pumpkin-core/src/world/mod.rs:4139`) with `entity_id` 0, the centre `position` and the
-//!   yield; `BlockExplodeEvent` (`world/explosion.rs:533`) only repeats the centre for
-//!   block-destroying explosions. Neither has a block list or a world, so only
-//!   `EntityExplodeEvent` is registered (non-blocking) and it schedules an integrity check.
+//! * `BlockPistonExtendEvent` / `BlockPistonRetractEvent` carry the piston's world
+//!   (`target-world`) and every block it would move or break (`blocks`, `event.wit:1460-1474`;
+//!   host `pumpkin-core/src/block/blocks/piston/piston.rs`: the moved and the broken blocks of the
+//!   handler's preview). Java (`onPistonExtend` / `onPistonRetract`): cancel when one of them is
+//!   a placed jar block.
+//! * `EntityExplodeEvent` (an explosion with a source) and `BlockExplodeEvent` (without one) carry
+//!   the world and the blocks the explosion would destroy (`affected-blocks`); the host destroys
+//!   only the list the plugins leave (`pumpkin-core/src/world/explosion.rs:909-964`). Java
+//!   (`onExplosion` / `onEntityExplosion`): remove every jar block from the list; the explosion
+//!   itself goes on.
+//!
+//! Before v0.2 both events had neither a block list nor a world: pistons were tested along the
+//! push line in every world, and an explosion scheduled a repair of the jars around it. The
+//! periodic integrity sweep stays (glass can still change through other paths).
 
 use pumpkin_plugin_api::events::{
-    BlockPistonExtendEvent, BlockPistonRetractEvent, EntityExplodeEvent, EventHandler,
-    EventPriority,
+    BlockExplodeEvent, BlockPistonExtendEvent, BlockPistonRetractEvent, EntityExplodeEvent,
+    EventHandler, EventPriority,
 };
 use pumpkin_plugin_api::world::BlockPos;
 use pumpkin_plugin_api::{Context, Server};
 use tracing::{debug, info};
-use wiaj_core::face::Face;
 use wiaj_core::ids::JarId;
-use wiaj_core::interaction::{footprint_cells, piston_may_touch};
+use wiaj_core::interaction::footprint_cells;
 
 use crate::interior::palette;
 use crate::listener::no_physics_flags;
-use crate::tick::{self, Budget, Job};
+use crate::tick::Budget;
 use crate::{hooks, state};
 
 /// Placed jars verified per tick by the integrity sweep (Plan 05 F3).
 const SWEEP_JARS_PER_TICK: usize = 4;
 /// Ticks a "break in progress" marker shields a jar from the sweep.
 const PENDING_BREAK_TTL_TICKS: u64 = 100;
-/// Radius (blocks) in which an explosion schedules integrity checks.
-const EXPLOSION_RADIUS: i32 = 16;
-/// Worlds with more placed jars than this rely on the sweep only (Plan 05 F3).
-const EXPLOSION_MAX_JARS_PER_WORLD: usize = 64;
 
-/// Registers piston (blocking) and explosion (non-blocking) handlers.
+/// Registers the piston and explosion handlers (blocking: they change the events).
 pub fn register_events(context: &Context) -> Result<(), String> {
     context
         .register_event_handler::<BlockPistonExtendEvent, _>(PistonHandler, EventPriority::Highest, true);
     context
         .register_event_handler::<BlockPistonRetractEvent, _>(PistonHandler, EventPriority::Highest, true);
     context
-        .register_event_handler::<EntityExplodeEvent, _>(ExplosionHandler, EventPriority::Highest, false);
+        .register_event_handler::<EntityExplodeEvent, _>(ExplosionHandler, EventPriority::Highest, true);
+    context
+        .register_event_handler::<BlockExplodeEvent, _>(ExplosionHandler, EventPriority::Highest, true);
     Ok(())
 }
 
-/// Pure-ish piston test: any placed jar block on `piston + dir*k`, `k = 1..=13`.
+/// Whether `p` in `world` is a block of a placed jar (footprint index, no host call).
+fn is_jar_block(world: &str, p: &BlockPos) -> bool {
+    state::with_repo(|r| r.placed_at(world, p.x, p.y, p.z).is_some()).unwrap_or(false)
+}
+
+/// Java `onPistonExtend` / `onPistonRetract`: a piston that would move or break a placed jar
+/// block of its world is cancelled.
 #[must_use]
-pub fn piston_blocked(piston: [i32; 3], direction: &str) -> bool {
-    let Some(dir) = Face::from_name(direction) else {
-        return false;
-    };
-    state::with_repo(|r| {
-        r.has_placed_jars()
-            && piston_may_touch(piston, dir, |p| {
-                !r.placed_at_any_world(p[0], p[1], p[2]).is_empty()
-            })
-    })
-    .unwrap_or(false)
+pub fn piston_blocked(world: &str, blocks: &[BlockPos]) -> bool {
+    let any_jar = state::with_repo(|r| r.has_placed_jars()).unwrap_or(false);
+    any_jar && blocks.iter().any(|p| is_jar_block(world, p))
+}
+
+/// Java `blockList().removeIf(jar block)`: removes the placed jar blocks of `world` from an
+/// explosion's block list. Returns how many were removed.
+pub fn strip_jar_blocks(world: &str, blocks: &mut Vec<BlockPos>) -> usize {
+    if !state::with_repo(|r| r.has_placed_jars()).unwrap_or(false) {
+        return 0;
+    }
+    let before = blocks.len();
+    blocks.retain(|p| !is_jar_block(world, p));
+    before - blocks.len()
 }
 
 struct PistonHandler;
@@ -70,12 +80,8 @@ impl EventHandler<BlockPistonExtendEvent> for PistonHandler {
     async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, BlockPistonExtendEvent>) {
         let Ok(mut event) = wiaj_event.get() else { return };
         let wiaj_out: BlockPistonExtendEvent = async move {
-        if !event.cancelled
-            && piston_blocked(
-                [event.block_pos.x, event.block_pos.y, event.block_pos.z],
-                &event.direction,
-            )
-        {
+        if !event.cancelled && piston_blocked(&crate::worlds::key_of(&event.target_world), &event.blocks) {
+            debug!("piston at {:?} would move a jar block: cancelled", event.block_pos);
             event.cancelled = true;
         }
         event
@@ -89,12 +95,8 @@ impl EventHandler<BlockPistonRetractEvent> for PistonHandler {
     async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, BlockPistonRetractEvent>) {
         let Ok(mut event) = wiaj_event.get() else { return };
         let wiaj_out: BlockPistonRetractEvent = async move {
-        if !event.cancelled
-            && piston_blocked(
-                [event.block_pos.x, event.block_pos.y, event.block_pos.z],
-                &event.direction,
-            )
-        {
+        if !event.cancelled && piston_blocked(&crate::worlds::key_of(&event.target_world), &event.blocks) {
+            debug!("piston at {:?} would pull a jar block: cancelled", event.block_pos);
             event.cancelled = true;
         }
         event
@@ -108,13 +110,12 @@ struct ExplosionHandler;
 
 impl EventHandler<EntityExplodeEvent> for ExplosionHandler {
     async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, EntityExplodeEvent>) {
-        let Ok(event) = wiaj_event.get() else { return };
+        let Ok(mut event) = wiaj_event.get() else { return };
         let wiaj_out: EntityExplodeEvent = async move {
-        let has_jars = state::with_repo(|r| r.has_placed_jars()).unwrap_or(false);
-        if has_jars && !event.cancelled {
-            let (x, y, z) = event.position;
-            if let (Some(bx), Some(by), Some(bz)) = (floor_i32(x), floor_i32(y), floor_i32(z)) {
-                tick::run_later(1, Job::IntegrityNear { pos: [bx, by, bz] });
+        if !event.cancelled {
+            let n = strip_jar_blocks(&crate::worlds::key_of(&event.target_world), &mut event.affected_blocks);
+            if n > 0 {
+                debug!("explosion at {:?}: {n} jar block(s) kept out of its block list", event.position);
             }
         }
         event
@@ -124,30 +125,23 @@ impl EventHandler<EntityExplodeEvent> for ExplosionHandler {
     }
 }
 
-fn floor_i32(v: f64) -> Option<i32> {
-    if !v.is_finite() {
-        return None;
+impl EventHandler<BlockExplodeEvent> for ExplosionHandler {
+    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, BlockExplodeEvent>) {
+        let Ok(mut event) = wiaj_event.get() else { return };
+        let wiaj_out: BlockExplodeEvent = async move {
+        if !event.cancelled {
+            let n = strip_jar_blocks(&crate::worlds::key_of(&event.target_world), &mut event.affected_blocks);
+            if n > 0 {
+                debug!("explosion at {:?}: {n} jar block(s) kept out of its block list", event.block_pos);
+            }
+        }
+        event
     }
-    let f = v.floor();
-    if f < f64::from(i32::MIN) || f > f64::from(i32::MAX) {
-        return None;
-    }
-    #[allow(clippy::cast_possible_truncation)]
-    Some(f as i32)
-}
-
-/// `Job::IntegrityNear`: repairs every jar with a footprint block near `pos`.
-pub async fn integrity_near(server: &Server, pos: [i32; 3]) {
-    let ids = state::with_repo(|r| {
-        r.placed_near_any_world(pos, EXPLOSION_RADIUS, EXPLOSION_MAX_JARS_PER_WORLD)
-    })
-    .unwrap_or_default();
-    for id in ids {
-        integrity_jar(server, id).await;
+        .await;
+        let _ = wiaj_event.set(wiaj_out);
     }
 }
 
-// UPSTREAM V5: explosion/piston events carry no block list or world: integrity sweep (missing)
 /// Verifies the glass footprint of `jar_id` and sets missing glass back (R3: loaded chunks only).
 /// Returns the number of repaired blocks.
 pub async fn integrity_jar(server: &Server, jar_id: JarId) -> u32 {

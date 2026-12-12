@@ -45,9 +45,6 @@ pub enum Job {
     },
     /// Verifies and repairs the glass footprint of one placed jar (Plan 05 C1 / D1 / F3).
     IntegrityJar(JarId),
-    /// Verifies and repairs the glass footprint of every jar with a block near `pos` after an
-    /// explosion (Plan 05 F3).
-    IntegrityNear { pos: [i32; 3] },
     /// Java `checkDeletedNextTick(id)` after a failed combination (Plan 06 D1, spec03 §A.33).
     CheckDeleted(JarId),
     /// Ends the "relocating" guard of an abandoned cell a while after its occupants were moved
@@ -515,9 +512,6 @@ async fn run_job(server: &Server, budget: &mut Budget, job: Job) {
             }
             Job::IntegrityJar(jar) => {
                 listener::protect::integrity_jar(server, jar).await;
-            }
-            Job::IntegrityNear { pos } => {
-                listener::protect::integrity_near(server, pos).await;
             }
             Job::CheckDeleted(id) => {
                 doomed::check_deleted(server, id).await;
