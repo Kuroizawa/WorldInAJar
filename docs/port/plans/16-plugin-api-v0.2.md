@@ -423,6 +423,23 @@ Scenario `protect_blast`: a piston that would push the jar is cancelled, the sam
 pushes; a TNT explosion next to the jar destroys a plain glass block beside it but not the jar, and
 nothing is repaired afterwards.
 
+### I6: the stack size limit of a stack (`src/transfer/containers.rs`)
+
+Old route: the host's `get-max-count` gave the item's default maximum, so the plugin parsed the
+stack's `max_stack_size` component itself (`parse_max_stack_component`). Native route: v0.2
+`get-max-count` = `ItemStack::get_max_stack_size`. It reads the patch first, then the item's
+defaults (host `item_stack.rs:175-182`, `pumpkin-data/src/item_stack/mod.rs:149-164, 336-339`).
+
+| Case | Decision |
+|---|---|
+| Jar item (`max_stack_size` 1) | 1: never merged into an equal stack (selftest `container_insert`, plus a direct check of the host value). |
+| Plain item | The item's maximum (glass 64). |
+| A component removed from the patch (`!max_stack_size`) | The host answers 1 (`patch` holds `None` -> `map_or(1, ..)`), as vanilla's `getOrDefault(MAX_STACK_SIZE, 1)`. 1.2.0 fell back to the item maximum. The plugin never makes such stacks. |
+| Value outside 1..=99 | Clamped as before (`effective_max`). |
+
+Covered by the selftest `container_insert` (smoke) and the container scenarios (`items_hopper`,
+`items_portal`).
+
 ## Edge cases to decide and write down (extend this list in phase 0)
 
 | Case | Question |

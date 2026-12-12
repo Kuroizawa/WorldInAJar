@@ -130,8 +130,9 @@ pub fn parse_max_stack_component(bytes: &[u8]) -> Option<u8> {
     None
 }
 
-/// The stack size limit that applies: the `max_stack_size` component when present (the host's
-/// `get_max_count` ignores it), otherwise the item's own maximum.
+/// The stack size limit that applies: `component` when given, otherwise `item_max`, clamped to
+/// `1..=99`. Since plan 16 (API v0.2) the plugin passes the host's `get-max-count`, which already
+/// honours the `max_stack_size` component, and no component.
 #[must_use]
 pub fn effective_max(item_max: u8, component: Option<u8>) -> u8 {
     component.unwrap_or(item_max).clamp(1, 99)

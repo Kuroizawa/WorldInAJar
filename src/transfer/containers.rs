@@ -14,13 +14,12 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use pumpkin_plugin_api::block_entity::BlockEntityType;
-use pumpkin_plugin_api::data_components::DataComponent;
 use pumpkin_plugin_api::item_stack::DataComponentValue;
 use pumpkin_plugin_api::world::BlockPos;
 use pumpkin_plugin_api::{ItemStack, Server};
 use tracing::debug;
 use wiaj_core::assembly::Cell;
-use wiaj_core::container_merge::{SlotOp, SlotView, effective_max, parse_max_stack_component, plan_insert};
+use wiaj_core::container_merge::{SlotOp, SlotView, effective_max, plan_insert};
 use wiaj_core::layout::CellLayout;
 use wiaj_core::portal_geometry::PortalAttachmentGeometry;
 use wiaj_core::record::JarRecord;
@@ -33,19 +32,13 @@ const HOPPER_SEARCH_BUDGET: Duration = Duration::from_millis(4);
 /// Positions examined between two clock reads.
 const HOPPER_CLOCK_STRIDE: usize = 256;
 
-/// The `max_stack_size` component of `components`, if the stack carries one.
-fn max_stack_component(components: &[DataComponentValue]) -> Option<u8> {
-    components
-        .iter()
-        .find(|c| c.component == DataComponent::MaxStackSize)
-        .and_then(|c| parse_max_stack_component(&c.value))
-}
-
-/// The stack size limit that applies to `stack` (honours the `max_stack_size` component, which
-/// the host's `get_max_count` ignores).
+// UPSTREAM I6 (replaced, plan 16 phase 4): `item-stack.get-max-count` reads the stack's own
+// `max_stack_size` component first (host `item_stack.rs:175-182` -> `ItemStack::get_max_stack_size`,
+// `pumpkin-data/src/item_stack/mod.rs:149-164, 336-339`); 1.2.0 parsed the component itself.
+/// The stack size limit that applies to `stack` (`max_stack_size` component included).
 #[must_use]
-pub async fn stack_limit(stack: &ItemStack, components: &[DataComponentValue]) -> u8 {
-    effective_max(stack.get_max_count().await, max_stack_component(components))
+pub async fn stack_limit(stack: &ItemStack) -> u8 {
+    effective_max(stack.get_max_count().await, None)
 }
 
 fn components_equal(a: &[DataComponentValue], b: &[DataComponentValue]) -> bool {
@@ -112,7 +105,7 @@ pub async fn insert_stack(
     }
     let key = stack.get_registry_key().await;
     let components = stack.get_components().await;
-    let max = stack_limit(&stack, &components).await;
+    let max = stack_limit(&stack).await;
 
     let mut held: Vec<Option<ItemStack>> = Vec::new();
     let mut views: Vec<SlotView> = Vec::new();

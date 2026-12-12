@@ -359,6 +359,12 @@ pub async fn check_hopper_merge_plan() -> Result<(), String> {
         s.set_component(DataComponent::MaxStackSize, vec![1]).await;
         s
     };
+    // I6 (plan 16): the host's own maximum honours the component (1.2.0 parsed it itself).
+    let probe = jar_like().await;
+    let (limit, plain) = (containers::stack_limit(&probe).await, ItemStack::new("minecraft:glass", 1).get_max_count().await);
+    if limit != 1 || plain != 64 {
+        return Err(format!("max count: with max_stack_size=1 -> {limit}, plain glass -> {plain}"));
+    }
     let one = Fake::new(&[Some(("glass", 1)), None]);
     let rest = containers::insert_stack(2, &one, jar_like().await).await;
     if rest.is_some() || one.dump() != vec![Some(("glass".into(), 1)), Some(("glass".into(), 1))] {
