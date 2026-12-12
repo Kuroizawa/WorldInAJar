@@ -68,7 +68,7 @@ Status values:
 | G1 | Cursor item cannot be written (D7, carried-jar insertion) | "hover + hotbar key / F" gesture: `src/listener/attach.rs`, `src/listener/mod.rs` | v0.2 ONLY: `player-inventory.get-cursor-item` / `set-cursor-item` | after migration |
 | G2 | `inventory-click-event` applies only `cancelled` | cancel + own slot writes | STILL MISSING (both; the v0.2 host also discards `clicked-item`/`cursor`) | no |
 | G3 | No GUI identity in click events | per-player open-menu map (`/jar back`, future plan) | STILL MISSING (only `window-type`) | no |
-| G4 | No API to close a GUI | wait for Esc / open another GUI | v0.2 ONLY: `player.close-inventory`, `has-open-inventory` | after migration |
+| G4 | No API to close a GUI | wait for Esc / open another GUI | v0.2 ONLY: `player.close-inventory`, `has-open-inventory` | **replaced** in plan 16 phase 4 (1.3.0): `player.close-inventory` |
 | G5 | Containers and item entities cannot be enumerated ("does the jar item still exist?") | sightings index + doomed list: `src/carrier.rs`, `src/doomed.rs`, `crates/wiaj-core/src/carrier_index.rs` | PARTIAL: v0.2 adds `chunk.get-entities`, `world.get-entities-in-box`, `get-loaded-chunks` (+ I2 to read stacks). **No block-entity enumeration** in either version | no (partial after migration) |
 | G6 | Anvil rename detected by polling | 20-tick hand poll: `src/lore.rs`, `src/carrier.rs` | STILL MISSING: `prepare-anvil-event` still has only `rename-text`, `repair-cost` | no |
 | G7 | `CraftItemEvent.recipe_id` is the clicked item key | marker sweep | STILL MISSING | no |

@@ -201,6 +201,29 @@ Native route: `world.is-chunk-loaded(x, z)` (`world.wit:939`, host `world.rs:739
 
 Scenarios: the full suite (the probe sits on the deferred queue, previews, transfers, scanner).
 
+### G4: closing the `/jar back` menu (`src/back.rs`)
+
+Old route (1.2.0): the plugin could not close a menu, so after a recall it opened the menu again
+(the recalled jar now `Loose as an item`), and an emptied list showed an info item
+("Close this menu"). Java closes the menu on a jar click and then recalls (spec02 §5.6 step 6).
+Native route: `player.close-inventory` / `has-open-inventory` (`player.wit:1046-1050`; host
+`player.rs:3737-3746` → `close_handled_screen`, which sends the close packet and fires
+`InventoryCloseEvent`, `player.rs:7164-7221`).
+
+| Case | Decision |
+|---|---|
+| Jar entry clicked | The queued job (one tick later, as before) closes the menu, then recalls: Java's order. The menu is not opened again. **Deviation from 1.2.0, back to Java.** |
+| Recall refused (gone, not last holder, not ready, inventory full) | The menu is closed as well and the refusal is sent (Java closes before validating). |
+| The player closed the menu between click and job, or another window replaced it | Our close handler has already forgotten the menu: nothing is closed (another plugin's window stays), the recall still runs, as in 1.2.0. |
+| The close fires `InventoryCloseEvent` inside our call | Our handler runs nested and only takes the state lock synchronously; no lock is held across the `await`. The entry is also removed after the call, in case the host skipped the event. |
+| Page buttons | Unchanged: the other page is opened. |
+| Every jar recalled elsewhere while the menu was open, then a page click | Close and `No jars remember you as their last holder.` (what `/jar back` says with nothing to show), instead of the 1.2.0 info item. |
+| Esc | Unchanged. |
+
+Scenarios: `jar_back` (recall of a placed jar closes the menu; reopen with `/jar back` for the second
+recall), `jar_back_pages` (recall from page 3 closes the menu; the full-inventory refusal closes it
+too).
+
 ## Edge cases to decide and write down (extend this list in phase 0)
 
 | Case | Question |

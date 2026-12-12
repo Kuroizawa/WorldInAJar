@@ -91,21 +91,28 @@ expect_chat "Retrieved a world jar into your inventory."
 expect_block ~0 ~ ~-2 air
 expect_inv "World in a Jar"
 expect_log "recalled by"
-# the menu was refreshed: the jar is a loose item now
-expect_window "Retrieve Your Jars"
-expect_window_slot 0 "Loose as an item"
+# the menu closed before the recall, as in Java (plan 16 G4: player.close-inventory)
+expect_no_window
+expect_log "back menu of {bot} closed"
 cmd clear {bot} minecraft:glass 0
 expect_chat "Found 1 matching item(s)"
+# opened again, the menu shows the jar as a loose item now
+cmd jar back
+expect_window "Retrieve Your Jars"
+expect_window_slot 0 "Loose as an item"
 
 # --- recall again while the item is in the inventory: still exactly one item
 mark
 click_window 0
 expect_chat "Retrieved a world jar into your inventory."
+expect_no_window
 cmd clear {bot} minecraft:glass 0
 expect_chat "Found 1 matching item(s)"
 expect_log "epoch 2"
 
 # --- Esc: the close is reported, and the inventory works normally again
+cmd jar back
+expect_window "Retrieve Your Jars"
 mark
 close_window
 wait 10t

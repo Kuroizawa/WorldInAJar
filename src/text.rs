@@ -137,7 +137,6 @@ pub mod msg {
     pub const BACK_PAGE_INFIX: &str = " of ";
     /// New in the port: shown in the refreshed menu when the last remembered jar was just
     /// recalled (there is no way to close the menu from the plugin).
-    pub const BACK_MENU_EMPTY: &str = "§7No more jars remember you. Close this menu.";
     /// New in the port (plan 12 D): a jar item made before the jar was recalled.
     pub const JAR_RECALLED_STALE: &str = "§cThis jar was recalled by its owner.";
 
@@ -237,7 +236,6 @@ pub mod msg {
         BACK_NEXT_PAGE,
         BACK_PAGE_PREFIX,
         BACK_PAGE_INFIX,
-        BACK_MENU_EMPTY,
         JAR_RECALLED_STALE,
     ];
 

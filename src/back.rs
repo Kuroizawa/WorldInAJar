@@ -9,8 +9,10 @@
 //! display item can never be taken and the player's own items cannot be moved into the menu.
 //!
 //! Recalling and page changes are done by a queued job one tick after the click (never inside the
-//! click event, where the host is still in the middle of the packet) and then **refresh** the menu
-//! by opening a new one: v0.1 has no way to close a menu from a plugin (see `docs/TESTING.md`).
+//! click event, where the host is still in the middle of the packet). A recall closes the menu
+//! first, as Java does (spec02 §5.6 step 6, `player.close-inventory`); a page change opens the new
+//! page. Up to 1.2.0 the plugin could not close a menu and refreshed it after a recall instead
+//! (UPSTREAM G4, replaced in plan 16 phase 4).
 
 use pumpkin_plugin_api::command::{CommandError, CommandSender, ConsumedArgs};
 use pumpkin_plugin_api::commands::CommandHandler;
@@ -33,8 +35,6 @@ use crate::{carrier, items, recall, state};
 
 /// The window type of the menu.
 const MENU_SCREEN: Screen = Screen::Generic9x6;
-/// Slot of the info item of an empty menu.
-const EMPTY_INFO_SLOT: u32 = 22;
 
 /// What a click on the menu asked for (data only: it travels through [`Job::Back`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,9 +137,8 @@ async fn named_item(key: &str, name: &str) -> ItemStack {
 }
 
 // UPSTREAM G3: no GUI identity in click events: per-player open-menu map (missing)
-/// Opens page `page` of the menu for `jars` (the whole sorted list) and remembers it. A page past
-/// the end shows the last one. An empty list (the last remembered jar was just recalled) shows an
-/// info item instead of closing, because a plugin cannot close a menu.
+/// Opens page `page` of the menu for `jars` (the whole sorted, non-empty list) and remembers it. A
+/// page past the end shows the last one.
 async fn show(player: &Player, pid: PlayerId, jars: &[JarRecord], page: usize) {
     let layout = back_menu::layout(jars.len(), page);
     let gui = Gui::new(MENU_SCREEN, text::legacy(msg::BACK_TITLE));
@@ -152,9 +151,6 @@ async fn show(player: &Player, pid: PlayerId, jars: &[JarRecord], page: usize) {
             gui.set_item(slot, display_item(jar).await).await;
             ids.push(jar.id());
         }
-    }
-    if jars.is_empty() {
-        gui.set_item(EMPTY_INFO_SLOT, named_item("minecraft:paper", msg::BACK_MENU_EMPTY).await).await;
     }
     if layout.paginated() {
         gui.set_item(
@@ -373,7 +369,11 @@ pub async fn run_action(server: &Server, pid: PlayerId, action: Action) {
     };
     let page = match action {
         Action::Open { page } => page,
-        Action::Retrieve { jar, page } => {
+        Action::Retrieve { jar, .. } => {
+            // UPSTREAM G4 (replaced, plan 16 phase 4): the menu closes before the recall (spec02
+            // §5.6 step 6). Only our own menu is closed: when the player closed it meanwhile or
+            // another window replaced it, the close event has already forgotten it.
+            close_menu(&player, pid).await;
             // Recall is validated again at click time (spec02 §5.7 / note 50): the list shown may
             // be stale. `retrieve` sends the success message; a refusal is sent here.
             match recall::retrieve(server, &player, jar).await {
@@ -383,13 +383,29 @@ pub async fn run_action(server: &Server, pid: PlayerId, action: Action) {
                     text::send_player(&player, refusal.message());
                 }
             }
-            page
+            return;
         }
     };
-    // The player may have closed the menu meanwhile: then there is nothing to refresh.
+    // The player may have closed the menu meanwhile: then there is no page to change.
     if !has_menu(pid) {
         return;
     }
     let jars = jars_of(pid);
+    if jars.is_empty() {
+        // Every jar was recalled elsewhere since the menu was opened: close it, as `/jar back`
+        // with nothing to show would not have opened one.
+        close_menu(&player, pid).await;
+        text::send_player(&player, msg::BACK_NONE);
+        return;
+    }
     show(&player, pid, &jars, page).await;
+}
+
+/// Closes the back menu of `pid` if it is still the open window, and forgets it.
+async fn close_menu(player: &Player, pid: PlayerId) {
+    if has_menu(pid) && player.has_open_inventory() {
+        // Fires `InventoryCloseEvent` (host `player.rs:7164-7221`), whose handler forgets the menu.
+        player.close_inventory().await;
+    }
+    forget_player(pid);
 }

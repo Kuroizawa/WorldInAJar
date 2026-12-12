@@ -1333,12 +1333,10 @@ player's inventory and the old copies the plugin can reach are removed.
   deferred action: Java left it behind), occupants stay inside.
 * **Pagination** (Java: the first 54 jars only): 45 jars per page, bottom row with `Previous page` /
   `Next page` arrows and `Page n of m` (only when there is more than one page).
-* **The menu cannot be closed by the plugin.** Java closes it on a click. The v0.1 API has no close call
-  (`Player::close_handled_screen` is not exported; v0.2 has `close-inventory`). Sending the close-container
-  packet would close the client's side only and leave the server believing the menu is open, which makes the
-  player's own-inventory clicks dead until they open and close it once. So after a click the menu is
-  **refreshed** (a new menu replaces the old one): page buttons show the other page, a recall shows the list
-  again (the recalled jar is still remembered; it now says `Loose as an item`). Esc closes it.
+* **A recall closes the menu**, as in Java (`player.close-inventory`, plugin API v0.2, since 1.3.0; up to
+  1.2.0 the plugin could not close it and showed the list again after a recall). Page buttons open the
+  other page. If every jar was recalled elsewhere while the menu was open, a page click closes it with
+  `No jars remember you as their last holder.` Esc closes it.
 * A click never acts inside the click event: it is queued and runs one tick later.
 
 ### Manual test script
@@ -1403,14 +1401,14 @@ sweep every copy).
 `scenarios/jar_back.scn` (one bot, 54 assertions, threshold 0.05 minutes through the `# config:` header):
 promotion after about 3 s (`held for 65 ticks`), the menu contents (name, lore, a second jar that was never
 held is not listed), every click cancelled (a Ctrl-Q from the bottom inventory does nothing), recall of a
-placed jar (glass gone, item given, menu refreshed), recall from the inventory (still one item), Esc, a stale
+placed jar (glass gone, item given, menu closed), recall from the inventory (still one item), Esc, a stale
 copy given with `/give` deleted by the scan, and the console selftest with a player online.
 `scenarios/jar_back_pages.scn` (100 pre-seeded jars through the `# file:` header: three pages, arrows, the
 indicator, navigation back and forth, recall from page 3 of a jar whose location is unknown, the full-inventory
 refusal and in-place replacement). **Not reachable by the bot:** another player's inventory, chests, dropped
 items and unloaded chunks as the place of the old copy (steps 5.2–5.5 are manual; the container sweep is
 covered by `recall_container_strip`), the stale-copy click in a chest (needs a chest window), and what a
-vanilla client shows (titles, lore colours, the refresh flicker).
+vanilla client shows (titles, lore colours, the menu closing on a recall).
 
 ## Fix — the outside cache: the interior view while the outside chunks are not loaded
 
