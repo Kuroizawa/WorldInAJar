@@ -147,7 +147,6 @@ async fn load_inner(context: &Context) -> Result<(), String> {
     recipes::register_events(context)?;
     interior::register_events(context)?;
     listener::register_events(context)?;
-    transfer::items::register_events(context)?;
     transfer::slot::register_events(context)?;
     spectator::register_events(context)?;
     listener::isolation::init(&server);

@@ -1,0 +1,56 @@
+# I2 (plan 16 phase 4): recalling a jar that lies on the ground after a Q-drop. Item events carry no
+# entity (I3), so the plugin only knows where the jar was thrown, not which entity it became.
+# The recall finds it natively (get-entities-in-box + get-item-stack around the last position)
+# and removes it: the jar exists once, in the inventory. (Before: the ground copy stayed, stale.)
+# config: jar.last-holder-minutes=0.05
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+
+# --- a bound jar, held long enough to remember the bot
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+expect_inv "World in a Jar"
+expect_log "has a new last holder" 12s
+
+# --- thrown with Q (west): it lies on the ground, a few blocks away
+move ~0.5 ~ ~0.5
+wait 5t
+hotbar_find "World in a Jar"
+look 90 0
+wait 3t
+drop
+expect_held_empty
+expect_no_inv "World in a Jar"
+wait 40t
+expect_entities item == 1 within 8 of ~0.5 ~ ~0.5
+
+# --- recall from the menu: the ground copy is removed now, the jar is in the inventory once
+cmd jar back
+expect_window "Retrieve Your Jars"
+expect_window_slot 0 "Loose as an item"
+mark
+click_window 0
+expect_chat "Retrieved a world jar into your inventory."
+expect_log "1 stale copy/copies removed now"
+expect_entities item == 0 within 8 of ~0.5 ~ ~0.5 3s
+expect_inv "World in a Jar"
+cmd clear {bot} minecraft:glass 0
+expect_chat "Found 1 matching item(s)"

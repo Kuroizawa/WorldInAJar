@@ -376,11 +376,23 @@ async fn remove_indexed_copy(server: &Server, jar: JarId, next_epoch: u32) -> (u
                 }
             }
         }
-        // A dropped item whose entity uuid is unknown cannot be found (its stack cannot be read,
-        // UPSTREAM I2); players, ender chests and "unknown" were handled above. The epoch bump
-        // makes any of these copies stale.
-        Holder::ItemEntity { entity: None, .. }
-        | Holder::Player(_)
+        // UPSTREAM I2 (replaced, plan 16 phase 4): a dropped item whose entity uuid is unknown (a
+        // player threw it: item events carry no entity, I3) is found by its stack among the item
+        // entities around its last position. Not loaded: the epoch bump makes it stale, and a stale
+        // copy is deleted on sight. Players, ender chests and "unknown" were handled above.
+        Holder::ItemEntity {
+            world: world_name,
+            pos,
+            entity: None,
+        } => {
+            let loaded = crate::worlds::by_key(server, &world_name)
+                .filter(|w| w.is_chunk_loaded(floor_chunk(pos[0]), floor_chunk(pos[2])));
+            match loaded {
+                Some(w) => (remove_jar_items_near(&w, pos, jar).await, 0),
+                None => (0, 0),
+            }
+        }
+        Holder::Player(_)
         | Holder::EnderChest(_)
         | Holder::Unknown => (0, 0),
     }
@@ -395,6 +407,29 @@ fn floor_chunk(v: f64) -> i32 {
     {
         (f as i32) >> 4
     }
+}
+
+/// Half extent (blocks) of the box searched around a dropped jar's last known position.
+const ITEM_SEARCH_HALF: f64 = 4.0;
+
+/// Removes every item entity within [`ITEM_SEARCH_HALF`] of `pos` whose stack is a copy of `jar`
+/// (native `get-entities-in-box` + `get-item-stack`). Returns how many were removed.
+async fn remove_jar_items_near(world: &World, pos: [f64; 3], jar: JarId) -> u32 {
+    let h = ITEM_SEARCH_HALF;
+    let mut removed = 0u32;
+    for e in world.get_entities_in_box((pos[0] - h, pos[1] - h, pos[2] - h), (pos[0] + h, pos[1] + h, pos[2] + h)) {
+        if !matches!(e.get_type(), EntityType::Item) {
+            continue;
+        }
+        let Some(stack) = e.get_item_stack() else {
+            continue;
+        };
+        if matches_removal(&stack, jar, None).await {
+            e.remove();
+            removed = removed.saturating_add(1);
+        }
+    }
+    removed
 }
 
 /// Removes the item entity with `uuid` from a world whose chunk is loaded. Only entities of the
@@ -506,7 +541,7 @@ async fn defer_drop(player: &Player, jar: JarId, stack: ItemStack) {
     let world_name = crate::worlds::key_of(&player.get_world());
     let pos = [p.0, p.1, p.2];
     let blob = items::item_stack_to_blob(&stack).await;
-    deferred::push(&world_name, Action::DropItem { pos, item: blob });
+    deferred::push(&world_name, Action::DropItem { pos, item: blob, velocity: None });
     carrier::note_item_entity(jar, &world_name, pos, None);
     crate::storage::force_save_deferred();
     warn!("jar {jar}: could not be put into the inventory of {}; queued as a drop at {pos:?}", player.get_name());

@@ -318,6 +318,34 @@ id only (`inventory.rs:314-329`): narrowing the scan to glass slots would miss j
 item (reachable with commands) that the scan sees and purges today. No feature may be lost, so the
 scan keeps reading every slot. Kept with proof.
 
+### I2: item entities through portals, and recalling a dropped jar (`src/transfer/items.rs`, `src/recall.rs`)
+
+Old route: the plugin could not read an item entity's stack, so it moved only items whose stack it
+knew for certain (player drops it watched, its own drops) and gave up on any pickup, merge, hopper
+or age above 600 ticks. Java moves **every** item entity (`tickItems`, spec03 §B.5). Native route:
+`entity.get-item-stack` (`entity.wit`, host `entity.rs:849-863`) and `world.get-entities-in-box`
+(`world.wit:1138`, host `world.rs:1280-1306`). The move stays a re-creation: `entity.teleport`
+refuses non-players across worlds (host `entity.rs:905-909`, E1 kept).
+
+| Case | Decision |
+|---|---|
+| Which items | Every item entity in Java's scan box of a watched door (exterior: `exterior_scan_box`; interior: the door box expanded by 0.75): thrown, dispensed, mob and block drops, summoned. |
+| Which doors | Exterior doors within 128 blocks of an online player in that world; the interior door of the jar a player stands in. Items only move in chunks players keep loaded. With no player near a portal: zero host calls. |
+| Approach test | Java's `approachesExteriorDoor` / `approachesInteriorDoor`, previous position of the last tick or `position − velocity` (as before). Every tick, as Java. |
+| Exact count | Remove the entity, confirm `is-dead`, **then** read the stack. Pickups (`item.rs:826-835`), merges (`:330-361`) and hoppers (`:189-197`) all check the removed flag under the stack lock, so the stack read after the removal is final: never a duplicate, never a loss. Emptied meanwhile: nothing is delivered. |
+| Removal does not take | `is-dead` false: transfer aborted, nothing delivered (as before). |
+| Jar items, cycles | The stack is peeked first; a jar may not enter itself or a jar it contains (unchanged), the refused item gets the 5-tick cooldown so it is not re-examined every tick. |
+| Hoppers at the door | Attached hoppers take what they can first (B.9, unchanged). A hopper or hopper minecart near an item no longer blocks the transfer (that rule only protected the old count). |
+| Arrival | The new entity gets the 5-tick cooldown (`markTransferred`), velocity clamped so it does not point back (unchanged). |
+| Arrival in an unloaded chunk | Persisted `DropItem`, now with the exact position and the arrival velocity (a new optional field; an entry without it, also every entry written by 1.2.0, drops naturally as before). Dropped naturally, the stack could drift back through the door it came through, which the scan of every item would now notice; `items_portal` caught exactly that. The entity gets the cooldown when it appears. |
+| Pickup delay, age, thrower | Not carried (a new entity), as before. |
+| Recall of a dropped jar whose entity is unknown | A Q-drop records only the position (item events carry no entity, I3). The recall now searches ±4 blocks around it for item entities whose stack is a copy of the jar and removes them. Chunk not loaded: the epoch bump makes the copy stale, deleted on sight (as before). |
+
+Scenarios: `items_any` (summoned items: a resting one stays, a moving one enters with exactly 5, one
+moving out of the jar leaves with exactly 7; the old code moved none), `recall_dropped` (a Q-dropped
+jar is removed from the ground by the recall). `items_portal`, `items_named`, `items_hopper`,
+`items_carried`, `items_styled`, `jar_back` must stay green.
+
 ## Edge cases to decide and write down (extend this list in phase 0)
 
 | Case | Question |

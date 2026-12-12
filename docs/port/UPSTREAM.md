@@ -54,7 +54,7 @@ Status values:
 |---|---|---|---|---|
 | **Items** |||||
 | I1 | Drop an arbitrary `ItemStack` at a position (D7) | bat death-drop + `doMobLoot` check + deferred `drop_item`: `src/drop.rs`, `crates/wiaj-core/src/deferred.rs` | v0.2 ONLY: `world.drop-item`, `drop-item-naturally`, `drop-stack`, `player.drop-item` | **replaced** in plan 16 phase 4 (1.3.0): `world.drop-item` / `drop-item-naturally` |
-| I2 | Read the stack of an item entity (D7) | helper-mob pickup / `execute if data` oracle: `src/carrier.rs`, `src/transfer/` | v0.2 ONLY: `entity.get-item-stack` | after migration |
+| I2 | Read the stack of an item entity (D7) | helper-mob pickup / `execute if data` oracle: `src/carrier.rs`, `src/transfer/` | v0.2 ONLY: `entity.get-item-stack` | **replaced** in plan 16 phase 4 (1.3.0): every item entity at a door is examined and re-created from its stack (read after the removal), as in Java; the recall finds a dropped jar by its stack |
 | I3 | Item events carry no stack (item-spawn, player-drop-item, entity-pickup-item, inventory-pickup-item) | event + inventory re-scan: `src/listener/mod.rs`, `src/carrier.rs` | STILL MISSING (v0.1 and v0.2) | no |
 | I4 | Lore of jar items on the ground cannot be refreshed | rebuilt on pickup: `src/lore.rs` | v0.2 ONLY: `entity.set-item-stack` (syncs to clients) | **replaced** in plan 16 phase 4 (1.3.0): the refresh rewrites the ground copy at the jar's last sighting (`get-entity-by-uuid`, else `get-entities-in-box`) |
 | I5 | Give with overflow (we scan slots 0..36, "inventory full") | `src/items.rs` (`give`), `src/commands/give.rs`, `src/commands/create.rs` | v0.2 ONLY: `player-inventory.give-item(item, drop-leftover)`, `inventory.add-item(s)` | **replaced** in plan 16 phase 4 (1.3.0): `give-item(item, false)`, the leftover means "inventory full" |
@@ -85,7 +85,7 @@ Status values:
 | C10 | Invalid state id in `set_block_state` traps | validated ids | STILL (both) | no |
 | C11 | Stale `Chunk` handle traps ("Chunk unloaded") | never keep handles | STILL; v0.2 adds `chunk.is-loaded` and `entity.is-valid` pre-checks | no |
 | **Entities** |||||
-| E1 | Non-player entities cannot change worlds | re-create from API state: `src/transfer/`, `src/combine.rs` | STILL MISSING (both: `teleport` ignores the world for non-players) | no |
+| E1 | Non-player entities cannot change worlds | re-create from API state: `src/transfer/`, `src/combine.rs` | STILL MISSING (v0.2: `entity.teleport` refuses a cross-world teleport of a non-player, host `entity.rs:905-909`) | no (kept, plan 16 phase 4) |
 | E2 | Full entity NBT read/write | API getters + `MobData`; losses documented | STILL MISSING (both), and `/data modify … from entity` is still broken | no |
 | E3 | Mannequin skin (D5) | own index-17 metadata packet (planned, preview plan) | PARTIAL: core now has a real Mannequin entity with a synced `profile` (65251f7); there is no WIT profile setter, but `/summon` or `data merge … {profile:…}` should now work from v0.1 (UNVERIFIED) | yes, via command (test first) |
 | E4 | Natural spawns fire no event | void biome: `src/interior/generator.rs:116` | STILL MISSING | no |

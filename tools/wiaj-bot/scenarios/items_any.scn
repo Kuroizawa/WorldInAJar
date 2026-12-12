@@ -1,0 +1,60 @@
+# I2 (plan 16 phase 4): every item entity goes through a portal, as in Java, not only the ones a
+# player or the plugin dropped. The items here are summoned (the plugin never saw them being
+# created); their stacks are read natively when they reach the door. A resting item next to the
+# door stays; a moving one enters, a moving one inside leaves; the counts are exact.
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 5t
+
+# The portal face is the south face of the jar block (plane z = anchor - 1). Stand 2.5 blocks away.
+move ~0.5 ~ ~1.5
+wait 5t
+mark
+# at rest 0.5 blocks outside the face: it falls, but does not move toward the door
+cmd summon minecraft:item ~ ~0.2 ~-2 "{Item:{id:\"minecraft:emerald\",count:3},Motion:[0.0,0.0,0.0],PickupDelay:0}"
+wait 40t
+expect_no_log "entered jar"
+# moving north into the face
+mark
+cmd summon minecraft:item ~ ~0.3 ~-2 "{Item:{id:\"minecraft:diamond\",count:5},Motion:[0.0,0.05,-0.25],PickupDelay:40}"
+expect_log "entered jar" 5s
+expect_log "hoppers took 0 of 5, 5 dropped inside"
+
+# Into the jar: the 5 diamonds are there (exactly 5).
+move ~0.5 ~ ~-0.1                         # walks onto the resting emerald: picked up, still 3
+expect_inv "emerald x3"
+mark
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+console tp @e[type=item] {bot}
+wait 20t
+expect_inv "diamond x5"
+echo "the summoned stack arrived inside, exactly 5"
+
+# Inside, the door is south of the arrival point: a summoned stack moving south leaves.
+mark
+cmd summon minecraft:item ~ ~0.5 ~0.1 "{Item:{id:\"minecraft:gold_ingot\",count:7},Motion:[0.0,0.05,0.3],PickupDelay:40}"
+expect_log "left jar" 5s
+wait 10t
+cmd jar exit
+expect_world_change
+wait 15t
+console tp @e[type=item] {bot}
+wait 20t
+expect_inv "gold_ingot x7"
+echo "the summoned stack left the jar, exactly 7"

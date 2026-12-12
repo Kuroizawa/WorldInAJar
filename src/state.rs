@@ -32,7 +32,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use pumpkin_plugin_api::{ItemStack, uuid};
+use pumpkin_plugin_api::uuid;
 use wiaj_core::config::Config;
 use wiaj_core::deferred::Queue as DeferredQueue;
 use wiaj_core::holder::HolderTracker;
@@ -43,7 +43,6 @@ use wiaj_core::repo::{JarRepository, LayoutConfig};
 use wiaj_core::sessions::Sessions;
 use wiaj_core::snapshot::{ComposeJob, Snapshot, StateFacts};
 use wiaj_core::spectator_recovery::SpectatorRecovery;
-use wiaj_core::item_track::{EventLog, Pending, Table};
 use wiaj_core::transfer::Cooldowns;
 
 use crate::combine::PendingOp;
@@ -350,17 +349,13 @@ pub struct TransferState {
     pub pending_velocity: HashMap<PlayerId, (u64, [f64; 3])>,
 }
 
-/// Tracked item entities and non-player entity transfers (Plan 08).
+/// Item entity and non-player entity transfers (Plan 08; items: plan 16 phase 4).
 #[derive(Default)]
 pub struct EntityTransferState {
-    /// Item entities whose stack the plugin knows for certain (`ItemStack` copy handles).
-    pub items: Table<ItemStack>,
-    /// Player drops waiting one tick for their entity to appear.
-    pub pending: Pending<ItemStack>,
-    /// Entities named by recent merge / hopper events (a pending drop's entity id is unknown
-    /// until it resolves; the log tells then whether that entity took part in one).
-    pub events: EventLog,
-    /// 5-tick transfer cooldown keyed by entity id (mobs and re-tracked items).
+    /// Previous position of item entities seen at a door: `entity id -> (world, position, tick)`
+    /// (spec03 §B.5 `previousItemLocations`).
+    pub item_prev: HashMap<u32, (String, [f64; 3], u64)>,
+    /// 5-tick transfer cooldown keyed by entity id (mobs and re-created items).
     pub cooldowns: Cooldowns<u32>,
     /// Previous position of mobs seen near a door: `entity id -> (world, position, tick)`.
     pub mob_prev: HashMap<u32, (String, [f64; 3], u64)>,
@@ -375,8 +370,7 @@ pub struct EntityTransferState {
 impl std::fmt::Debug for EntityTransferState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EntityTransferState")
-            .field("tracked", &self.items.len())
-            .field("pending", &self.pending.len())
+            .field("item_prev", &self.item_prev.len())
             .field("mob_prev", &self.mob_prev.len())
             .finish_non_exhaustive()
     }

@@ -406,7 +406,7 @@ async fn apply_entry(
             item,
             fallback: _,
         } => apply_insert_item(world, *pos, item).await,
-        Action::DropItem { pos, item } => apply_drop_item(server, world_name, *pos, item).await,
+        Action::DropItem { pos, item, velocity } => apply_drop_item(server, world_name, *pos, item, *velocity).await,
         Action::RemoveEntity { pos, uuid } => {
             // Plan 10 C5: the orphan of a previous run. The chunk is loaded, so the entity is
             // there; it is looked for a few times (the chunk's entities may arrive a tick later)
@@ -449,6 +449,7 @@ async fn apply_drop_item(
     world_name: &str,
     pos: [f64; 3],
     item: &ItemBlob,
+    velocity: Option<[f64; 3]>,
 ) -> ApplyOutcome {
     if item.count == 0 {
         return ApplyOutcome::Applied;
@@ -457,8 +458,15 @@ async fn apply_drop_item(
         Ok(s) => s,
         Err(reason) => return ApplyOutcome::Stuck(reason),
     };
-    match crate::drop::drop_stack(server, world_name, pos, async move || stack, true).await {
-        crate::drop::DropResult::Dropped => ApplyOutcome::Applied,
+    // With a velocity: a stack sent through a portal, dropped exactly where it was due (plan 16).
+    let outcome = crate::drop::drop_stack_ex(server, world_name, pos, async move || stack, velocity.is_none(), velocity).await;
+    match outcome.result {
+        crate::drop::DropResult::Dropped => {
+            if velocity.is_some() {
+                crate::transfer::items::mark_arrived(&outcome.entities);
+            }
+            ApplyOutcome::Applied
+        }
         crate::drop::DropResult::Failed(_) => ApplyOutcome::Retry,
     }
 }

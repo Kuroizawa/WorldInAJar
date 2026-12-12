@@ -408,12 +408,17 @@ pub enum Action {
         /// Behavior if the container is missing or full.
         fallback: ItemFallback,
     },
-    /// Drop an item stack at exact world coordinates via `drop_stack` (Plan 05 B2).
+    /// Drop an item stack via `drop_stack` (Plan 05 B2): without `velocity` the Java "drop
+    /// naturally" way (a random point of the block containing `pos`, a random push); with
+    /// `velocity` at exactly `pos` with that velocity (a stack sent through a portal, plan 16:
+    /// dropped naturally it could drift back through the door it came through).
     DropItem {
         /// Target world coordinates `[x, y, z]`.
         pos: [f64; 3],
         /// Item stack to drop.
         item: ItemBlob,
+        /// Exact drop with this velocity; `None` = drop naturally.
+        velocity: Option<[f64; 3]>,
     },
     /// Removes the preview mirror NPC with entity UUID `uuid` that carries the plugin's mirror
     /// tag, standing at/near `pos` (Plan 10 C5: the orphan of a crashed run). Entities without
@@ -904,6 +909,8 @@ enum WireAction {
     DropItem {
         pos: [f64; 3],
         item: WireItemBlob,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        velocity: Option<[f64; 3]>,
     },
     RemoveEntity {
         pos: [f64; 3],
@@ -964,8 +971,9 @@ impl WireAction {
                 },
                 fallback: fallback.clone(),
             },
-            Action::DropItem { pos, item } => Self::DropItem {
+            Action::DropItem { pos, item, velocity } => Self::DropItem {
                 pos: *pos,
+                velocity: *velocity,
                 item: WireItemBlob {
                     key: item.key.clone(),
                     count: item.count,
@@ -1048,7 +1056,7 @@ impl WireAction {
                 below_epoch,
             }),
             Self::RemoveItemEntity { pos, uuid } => Ok(Action::RemoveItemEntity { pos, uuid }),
-            Self::DropItem { pos, item } => {
+            Self::DropItem { pos, item, velocity } => {
                 let mut components = Vec::with_capacity(item.components.len());
                 for (k, v_b64) in item.components {
                     components.push((k, base64_decode(&v_b64)?));
@@ -1060,6 +1068,7 @@ impl WireAction {
                         count: item.count,
                         components,
                     },
+                    velocity,
                 })
             }
         }
@@ -1197,6 +1206,7 @@ mod tests {
                 count: 1,
                 components: Vec::new(),
             },
+            velocity: None,
         };
         assert_eq!(drop_neg.chunk_coords(), (-2, -1));
     }
@@ -1283,6 +1293,7 @@ mod tests {
                     count: 1,
                     components: vec![("custom_data".to_owned(), vec![10, 0])],
                 },
+                velocity: None,
             },
         );
         let id_remove = q.push_at(
@@ -1389,5 +1400,33 @@ mod tests {
         assert!(back.has_pending("world|minecraft:overworld", 0, 0));
         assert!(!back.has_pending("world", 0, 0));
         assert_eq!(back.take_chunk("world|minecraft:overworld", 0, 0).len(), 1);
+    }
+
+    #[test]
+    fn drop_item_velocity_roundtrips_and_an_entry_without_one_drops_naturally() {
+        let blob = || ItemBlob {
+            key: "minecraft:cobblestone".to_owned(),
+            count: 20,
+            components: Vec::new(),
+        };
+        let mut q = Queue::new();
+        q.push(
+            "world|minecraft:overworld",
+            Action::DropItem { pos: [1.5, 64.0, 2.5], item: blob(), velocity: Some([0.0, 0.05, -0.18]) },
+        );
+        q.push("world|minecraft:overworld", Action::DropItem { pos: [3.5, 64.0, 2.5], item: blob(), velocity: None });
+        let json = q.to_json().unwrap();
+        // An entry without a velocity is written as before plan 16 (no `velocity` key).
+        assert_eq!(json.matches("velocity").count(), 1);
+        let mut back = Queue::from_json(&json).unwrap();
+        let velocities: Vec<Option<[f64; 3]>> = back
+            .take_chunk("world|minecraft:overworld", 0, 0)
+            .into_iter()
+            .map(|e| match e.action {
+                Action::DropItem { velocity, .. } => velocity,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(velocities, vec![Some([0.0, 0.05, -0.18]), None]);
     }
 }

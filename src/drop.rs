@@ -32,8 +32,6 @@ pub struct DropOutcome {
     pub result: DropResult,
     /// The new item entity (one per drop since the native drop; empty when the drop failed).
     pub entities: Vec<Entity>,
-    /// A full-fidelity copy of the stack on the ground (`entity.get-item-stack`).
-    pub copy: Option<ItemStack>,
 }
 
 impl DropOutcome {
@@ -41,7 +39,6 @@ impl DropOutcome {
         Self {
             result: DropResult::Failed(reason),
             entities: Vec::new(),
-            copy: None,
         }
     }
 }
@@ -72,16 +69,11 @@ pub async fn drop_stack(
     make: impl AsyncFnOnce() -> ItemStack,
     natural: bool,
 ) -> DropResult {
-    let outcome = drop_stack_ex(server, world_name, pos, make, natural, None).await;
-    if matches!(outcome.result, DropResult::Dropped) && !natural {
-        // Plan 08 A1b: a stack the plugin dropped near a portal is known for certain.
-        crate::transfer::items::note_plugin_drop(world_name, pos, &outcome.entities, outcome.copy).await;
-    }
-    outcome.result
+    drop_stack_ex(server, world_name, pos, make, natural, None).await.result
 }
 
 // UPSTREAM I1 (replaced, plan 16 phase 4): native world.drop-item / drop-item-naturally
-/// [`drop_stack`] that also reports the new entity and a copy of the stack (Plan 08 A4).
+/// [`drop_stack`] that also reports the new entity (Plan 08 A4).
 ///
 /// With `natural = false` the item entity appears at exactly `pos` with `velocity` (zero when
 /// `None`). With `natural = true` it appears at a random point of the block that contains `pos`
@@ -139,8 +131,6 @@ pub async fn drop_stack_ex(
         let uuid = (u128::from(u.high) << 64) | u128::from(u.low);
         carrier::note_item_entity(jar, world_name, pos, Some(uuid));
     }
-    // A full-fidelity copy of what lies on the ground (tracking handle of Plan 08).
-    let copy = entity.get_item_stack();
     debug!(
         "drop_stack ok at {world_name} {pos:?} (natural={natural}) in {:?}",
         started.elapsed()
@@ -148,7 +138,6 @@ pub async fn drop_stack_ex(
     DropOutcome {
         result: DropResult::Dropped,
         entities: vec![entity],
-        copy,
     }
 }
 
@@ -193,7 +182,7 @@ pub async fn give_or_defer(
         carrier::note_item_entity(jar, world_name, pos, None);
     }
     let blob = items::item_stack_to_blob(&stack).await;
-    Some(deferred::push(world_name, Action::DropItem { pos, item: blob }))
+    Some(deferred::push(world_name, Action::DropItem { pos, item: blob, velocity: None }))
 }
 
 /// Floors a finite world position to block coordinates, or `None` when out of `i32` range.

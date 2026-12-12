@@ -16,7 +16,6 @@ use wiaj_core::assembly::JarAssembly;
 use wiaj_core::container_merge::{SlotOp, SlotView, plan_insert};
 use wiaj_core::face::Face;
 use wiaj_core::ids::{JarId, PlayerId};
-use wiaj_core::item_track::{PendingDrop, Table, Tracked, Untrack};
 use wiaj_core::mob_blob::{self, MobSpecific};
 use wiaj_core::sessions::Session;
 
@@ -30,120 +29,68 @@ const ID_MOB: u128 = 0x5e1f_7e57_0000_0000_0000_0000_0000_0061;
 const ID_CYCLE_A: u128 = 0x5e1f_7e57_0000_0000_0000_0000_0000_0062;
 const PLAYER_FAR: u128 = 0x5e1f_7e57_0000_0000_0000_0000_0000_0063;
 const PLAYER_OCCUPANT: u128 = 0x5e1f_7e57_0000_0000_0000_0000_0000_0064;
+const ID_ITEM: u128 = 0x5e1f_7e57_0000_0000_0000_0000_0000_0065;
 
 fn test_stack(key: &str, count: u8) -> ItemStack {
     ItemStack::new(key, count)
 }
 
-/// `item_tracking_idle`: with nothing tracked and nothing pending the item phase makes **zero**
-/// host calls; pending drops that are not due, and tracked entities with no player near, cost
-/// nothing beyond the shared player cache. Also drives the table through the event rules.
+/// `item_tracking_idle` (plan 16 phase 4: every item entity at a watched door is examined): with
+/// no player near a portal the item phase makes **zero** host calls; a player standing in a
+/// (record-only) portal jar costs the world lookup and one box query.
 pub async fn check_item_tracking_idle(server: &Server) -> Result<(), String> {
-    // Work on a private table; the real one is restored afterwards.
-    let saved = state::with_entity_transfer(|s| {
-        (
-            std::mem::take(&mut s.items),
-            std::mem::take(&mut s.pending),
+    let now = state::current_tick();
+    let none = items::run_with(server, &[], now).await;
+    let recorded = state::with_entity_transfer(|s| s.last_item_calls).unwrap_or(99);
+    let far = items::run_with(
+        server,
+        &[
+            snapshot(PlayerId::from_u128(PLAYER_FAR), "world|minecraft:overworld", [5_000_000.5, 70.0, 5_000_000.5]),
+            snapshot(PlayerId::from_u128(PLAYER_FAR), world::world_name().as_str(), [9_000_000.5, 70.0, 5.5]),
+        ],
+        now,
+    )
+    .await;
+    if none != 0 || recorded != 0 || far != 0 {
+        return Err(format!("no portal near: no players = {none} host calls (recorded {recorded}), far players = {far}"));
+    }
+
+    let interior_world = world::world_name();
+    let layout = world::active_layout();
+    let jar = JarId::from_u128(ID_ITEM);
+    let rec = record(jar, CELL_MOB, Some(Face::North), &JarAssembly::single(), false, "world|minecraft:overworld")?;
+    let geo = wiaj_core::interior_geo::CellGeo::from_record_with_layout(&rec, layout.stride, layout.gap, layout.base_y);
+    state::with_repo(|r| r.put(rec));
+    let occupant = PlayerId::from_u128(PLAYER_OCCUPANT);
+    state::with_sessions(|s| {
+        s.insert(
+            occupant,
+            Session {
+                jar,
+                pos: [0.0; 3],
+                yaw: 0.0,
+                pitch: 0.0,
+                pending_until: None,
+            },
         )
-    })
-    .ok_or("entity transfer state missing")?;
-    let result : Result<(), String> = async {
-        let now = state::current_tick();
-        let idle = items::run(server, now).await;
-        if idle != 0 {
-            return Err(format!("idle phase made {idle} host calls"));
+    });
+    let result: Result<(), String> = async {
+        let min = geo.min;
+        let s = f64::from(SCALE);
+        let middle = [f64::from(min[0]) + s / 2.0, f64::from(min[1]) + 2.0, f64::from(min[2]) + s / 2.0];
+        let inside = items::run_with(server, &[snapshot(occupant, &interior_world, middle)], now).await;
+        info!(
+            "SELFTEST INFO item_tracking_idle: no player = {none} host calls; far players = {far}; a player in a portal jar = {inside}"
+        );
+        // The world handle and one `get-entities-in-box` (the reserved cell holds no entity).
+        if inside != 2 {
+            return Err(format!("a player in a portal jar: {inside} host calls, want 2"));
         }
-        let recorded = state::with_entity_transfer(|s| s.last_item_calls).unwrap_or(99);
-        if recorded != 0 {
-            return Err(format!("idle phase recorded {recorded} host calls"));
-        }
-
-        // A pending drop that is not due yet costs nothing.
-        let pending = PendingDrop {
-            player: 1,
-            world: "world|minecraft:overworld".to_owned(),
-            eye: [0.0, 64.0, 0.0],
-            item_key: "stone".to_owned(),
-            event_count: 1,
-            hand_before: 2,
-            slot: 0,
-            before_ids: Vec::new(),
-            stack: test_stack("minecraft:stone", 2),
-            created: now,
-            merge_seen: false,
-            jar: None,
-        };
-        let evicted = state::with_entity_transfer(|s| s.pending.push(pending));
-        drop(evicted);
-        let not_due = items::run(server, now).await;
-        let leftover = state::with_entity_transfer(|s| s.pending.len()).unwrap_or(0);
-        if not_due != 0 || leftover != 1 {
-            return Err(format!("not-due pending drop: {not_due} host calls, {leftover} pending"));
-        }
-        let cleared = state::with_entity_transfer(|s| {
-            let due = s.pending.take_due(now.saturating_add(1));
-            due.len()
-        })
-        .unwrap_or(0);
-        if cleared != 1 {
-            return Err("pending drop was not due one tick later".to_owned());
-        }
-
-        // The tracking rules, with real stack handles.
-        let entry = |id: u32, key: &str| Tracked {
-            entity: id,
-            world: "world|minecraft:overworld".to_owned(),
-            item_key: key.to_owned(),
-            count: 2,
-            pos: [5_000_000.0, 64.0, 5_000_000.0],
-            prev: None,
-            last_poll: None,
-            born: now,
-            cooldown_until: 0,
-            jar: None,
-            stack: test_stack(&format!("minecraft:{key}"), 2),
-        };
-        let (kept_after_pickup, kept_after_merge, expired, parked) = state::with_entity_transfer(|s| {
-            let _ = s.items.track(entry(9_000_001, "stone"));
-            let _ = s.items.track(entry(9_000_002, "dirt"));
-            let _ = s.items.track(entry(9_000_003, "dirt"));
-            s.items.on_pickup("stone", None, None);
-            let kept_after_pickup = s.items.len();
-            s.items.on_merge(9_000_002, 9_000_003);
-            let kept_after_merge = s.items.len();
-            let _ = s.items.track(entry(9_000_004, "dirt"));
-            let expired = s.items.expire(now.saturating_add(601)).len();
-            let parked = s.items.take_removed();
-            (kept_after_pickup, kept_after_merge, expired, parked)
-        })
-        .ok_or("entity transfer state missing")?;
-        drop(parked);
-        if kept_after_pickup != 2 || kept_after_merge != 0 || expired != 1 {
-            return Err(format!(
-                "table rules: after pickup {kept_after_pickup} (want 2), after merge {kept_after_merge} (want 0), expired {expired} (want 1)"
-            ));
-        }
-
-        // A tracked entity with no player anywhere near it makes no counted host call.
-        let _ = state::with_entity_transfer(|s| s.items.track(entry(9_000_005, "stone")));
-        let far = items::run(server, now).await;
-        let still = state::with_entity_transfer(|s| s.items.len()).unwrap_or(0);
-        if far != 0 || still != 1 {
-            return Err(format!("unreachable entity: {far} host calls, {still} tracked (want 1)"));
-        }
-        info!("SELFTEST INFO item_tracking_idle: nothing tracked = 0 host calls; tracked entity without a player near = {far}");
         Ok(())
     }
     .await;
-    let (current_items, current_pending) = state::with_entity_transfer(|s| {
-        (
-            std::mem::replace(&mut s.items, saved.0),
-            std::mem::replace(&mut s.pending, saved.1),
-        )
-    })
-    .ok_or("entity transfer state missing")?;
-    drop(current_items);
-    drop(current_pending);
+    state::with_sessions(|s| s.remove(occupant));
+    state::with_repo(|r| r.remove(jar));
     result
 }
 
@@ -449,9 +396,6 @@ pub fn check_slot_gesture_helpers() -> Result<(), String> {
     if !crate::topology::may_enter(a, JarId::from_u128(ID_MOB)) {
         return Err("unrelated jars must be allowed".to_owned());
     }
-    // The tracking table type is usable with the plugin's handle type (compile-time guard).
-    let _: Table<ItemStack> = Table::new();
-    let _ = Untrack::Gone;
     Ok(())
 }
 
@@ -531,8 +475,8 @@ pub async fn check_hopper_live(server: &Server) -> Result<bool, String> {
 
 /// `drop_live`: when a player stands in the interior world (chunks around them are loaded), a
 /// stack is delivered through [`items::deliver_drop`] next to them: it must become exactly one
-/// item entity at the requested spot with the requested velocity, be tracked again with the
-/// transfer cooldown, and be removed again by the check. Skipped without such a player.
+/// item entity at the requested spot with the requested velocity, get the transfer cooldown, and
+/// be removed again by the check. Skipped without such a player.
 pub async fn check_drop_live(server: &Server) -> Result<bool, String> {
     let interior_name = world::world_name();
     let Some(player) = server
@@ -581,21 +525,14 @@ pub async fn check_drop_live(server: &Server) -> Result<bool, String> {
         if (v.2 - 0.1).abs() > 0.05 {
             return Err(format!("the item velocity is {v:?}, wanted z = 0.1"));
         }
-        let tracked = state::with_entity_transfer(|s| s.items.get(entity.get_id()).map(|e| (e.count, e.cooldown_until)))
-            .flatten();
-        match tracked {
-            Some((3, until)) if until > now => {}
-            other => return Err(format!("the delivered item is not tracked with a cooldown: {other:?}")),
+        let cooling = state::with_entity_transfer(|s| s.cooldowns.on_cooldown(&entity.get_id(), now)).unwrap_or(false);
+        if !cooling {
+            return Err("the delivered item has no transfer cooldown".to_owned());
         }
-        info!("SELFTEST INFO drop_live: 3 cobblestone dropped at {pos:?} with velocity {v:?}; tracked with cooldown");
+        info!("SELFTEST INFO drop_live: 3 cobblestone dropped at {pos:?} with velocity {v:?}; on transfer cooldown");
         Ok(true)
     })();
     for e in &fresh {
-        let removed = state::with_entity_transfer(|s| {
-            let r = s.items.untrack(e.get_id(), Untrack::Transferred);
-            (r, s.items.take_removed())
-        });
-        drop(removed);
         e.remove();
     }
     result

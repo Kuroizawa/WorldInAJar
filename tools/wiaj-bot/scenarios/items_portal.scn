@@ -31,8 +31,7 @@ look 180 70
 wait 3t
 mark
 drop stack
-expect_log "player drop of 20 x"
-expect_log "tracking item entity"
+# (plan 16 phase 4: every item entity at the door is examined; no per-drop tracking any more)
 expect_log "entered jar"
 expect_held_empty
 echo "thrown at the portal; the interior is unloaded, so the stack is queued"
