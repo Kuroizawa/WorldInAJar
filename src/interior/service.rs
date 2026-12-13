@@ -119,9 +119,11 @@ async fn enter_inner(server: &Server, player: &Player, jar: &JarRecord, forced: 
         active_layout.gap,
         active_layout.base_y,
     );
+    // Plan 19 §2.6: the target comes from the interior door; the player's yaw is turned into
+    // the interior frame (R⁻¹), so they keep looking the same way relative to the jar.
     let dest = geo.entry_location(
-        DoorInfo::from_record(jar),
-        player.get_yaw(),
+        DoorInfo::interior(jar),
+        jar.rotation().inverse().apply_yaw(player.get_yaw()),
         player.get_pitch(),
     );
 
@@ -264,16 +266,15 @@ pub fn is_clogged(server: &Server, jar: &JarRecord) -> bool {
     if !jar.placed() {
         return true;
     }
-    let Some(door) = jar.door() else {
+    // Plan 19: the doorway is tested outside, in front of the turned portal.
+    let (Some(door), Some([door_bx, door_by, door_bz])) =
+        (jar.outside_door_face(), jar.outside_door_block())
+    else {
         return true;
     };
     let Some(outside_world) = crate::worlds::by_key(server, jar.world()) else {
         return true;
     };
-
-    let door_bx = jar.x().wrapping_add(jar.door_x());
-    let door_by = jar.y().wrapping_add(jar.door_y());
-    let door_bz = jar.z().wrapping_add(jar.door_z());
 
     // R3: never read from an unloaded chunk.
     if !outside_world.is_chunk_loaded(door_bx >> 4, door_bz >> 4) {
@@ -993,7 +994,7 @@ pub async fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) 
         if geo.contains(session.pos[0], session.pos[1], session.pos[2]) {
             (session.pos, session.yaw, session.pitch)
         } else {
-            let entry = geo.entry_location(DoorInfo::from_record(&jar), session.yaw, session.pitch);
+            let entry = geo.entry_location(DoorInfo::interior(&jar), session.yaw, session.pitch);
             ([entry[0], entry[1], entry[2]], entry[3] as f32, entry[4] as f32)
         };
     // Plan 17: the spot may have been built over while the player was away.
@@ -1194,7 +1195,7 @@ fn void_rescue_target(player: PlayerId, pos: [f64; 3], now: u64) -> Option<Place
         r.by_id(session.jar).map(|rec| {
             (
                 CellGeo::from_record_with_layout(rec, layout.stride, layout.gap, layout.base_y),
-                wiaj_core::interior_geo::DoorInfo::from_record(rec),
+                wiaj_core::interior_geo::DoorInfo::interior(rec),
             )
         })
     })

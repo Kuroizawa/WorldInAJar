@@ -361,8 +361,9 @@ async fn classify_held(stack: Option<&ItemStack>) -> HeldItemKind {
 
 /// `clickedPortal` (spec03 §A.6 step 6): the jar has a portal, the clicked face is the portal
 /// face and the block is the door block.
+/// Plan 19: the clicked face and block are in the outside frame (the turned portal).
 fn is_portal_click(jar: &JarRecord, face: Face, pos: [i32; 3]) -> bool {
-    jar.door() == Some(face) && jar.door_block() == Some(pos)
+    jar.outside_door_face() == Some(face) && jar.outside_door_block() == Some(pos)
 }
 
 /// Maps the host block direction to the core [`Face`].
@@ -385,7 +386,9 @@ async fn install_portal(player: &Player, jar: &JarRecord, block: [i32; 3], face:
         block[1].wrapping_sub(origin[1]),
         block[2].wrapping_sub(origin[2]),
     ];
-    match validate_portal_install(jar.has_portal(), jar.assembly(), cell, face) {
+    // Plan 19 §2.5: validated on the clicked outside face of the outside assembly, stored in the
+    // interior frame (the cell and face turned back by R⁻¹).
+    match validate_portal_install(jar.has_portal(), jar.outside_assembly(), cell, face) {
         PortalInstallValidation::AlreadyHasPortal => {
             text::send_player(player, msg::ALREADY_HAS_PORTAL);
             return;
@@ -396,7 +399,14 @@ async fn install_portal(player: &Player, jar: &JarRecord, block: [i32; 3], face:
         }
         PortalInstallValidation::Ok => {}
     }
-    let Ok(updated) = jar.with_portal(cell[0], cell[1], cell[2], Some(face)) else {
+    let Some(interior_cell) = wiaj_core::planner::interior_cell_at(jar, block) else {
+        text::send_player(player, msg::PORTAL_NEEDS_EXPOSED_FACE);
+        return;
+    };
+    let interior_face = jar.rotation().inverse().apply_face(face);
+    let Ok(updated) =
+        jar.with_portal(interior_cell.x, interior_cell.y, interior_cell.z, Some(interior_face))
+    else {
         text::send_player(player, msg::PORTAL_NEEDS_EXPOSED_FACE);
         return;
     };
@@ -421,7 +431,8 @@ async fn install_portal(player: &Player, jar: &JarRecord, block: [i32; 3], face:
 
 /// `removePortal` (spec03 §A.30).
 async fn remove_portal(server: &Server, player: &Player, jar: &JarRecord, block: [i32; 3]) {
-    let Some(old_door) = jar.door() else {
+    // Outside frame: the side item drops in front of the clicked (turned) portal face.
+    let Some(old_door) = jar.outside_door_face() else {
         return;
     };
     let Ok(updated) = jar.without_portal() else {

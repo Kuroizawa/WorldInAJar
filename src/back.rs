@@ -123,7 +123,7 @@ async fn display_item(jar: &JarRecord) -> ItemStack {
         msg::BACK_LORE_LOOSE.to_owned()
     };
     stack.set_lore(vec![
-        text::legacy(&msg::back_footprint(jar.width(), jar.height(), jar.depth())),
+        text::legacy(&msg::back_footprint(jar.outside_assembly().width(), jar.outside_assembly().height(), jar.outside_assembly().depth())),
         text::legacy(&second),
         text::legacy(msg::BACK_LORE_CLICK),
     ]).await;

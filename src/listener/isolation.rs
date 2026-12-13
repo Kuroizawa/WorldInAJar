@@ -436,7 +436,7 @@ fn respawn_target(server: &Server, jar: JarId, yaw: f32, pitch: f32) -> Option<(
         {
             return Some((rec.clone(), (point.position(), point.yaw(), 0.0)));
         }
-        let e = geo.entry_location(DoorInfo::from_record(rec), yaw, pitch);
+        let e = geo.entry_location(DoorInfo::interior(rec), yaw, pitch);
         Some((rec.clone(), ([e[0], e[1], e[2]], e[3] as f32, e[4] as f32)))
     })
     .flatten()?;

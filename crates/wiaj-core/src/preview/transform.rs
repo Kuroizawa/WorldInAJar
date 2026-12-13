@@ -94,6 +94,79 @@ pub fn exterior_point(local: [i32; 3], p: [f64; 3], scale: i32) -> [f32; 3] {
     [at(0, -0.5), at(1, 0.0), at(2, -0.5)]
 }
 
+/// Plan 19 §2.8: the miniature of a jar turned by `R` about the centre of its footprint.
+///
+/// The miniature is built in the interior frame (translations relative to [`exterior_origin`],
+/// spanning the interior assembly's bounding box); a turned jar maps every point `p` to
+/// `Cw + R(p + h − Ci) − h` (`h = (½, 0, ½)` the offset of [`exterior_origin`] from the origin
+/// block corner, `Ci`/`Cw` the centres of the interior/outside bounding boxes in outside blocks),
+/// and every display's left rotation is composed with the quaternion of `R`. Quarter turns swap
+/// and negate (no `sin`/`cos`), and the identity returns its input bit for bit.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct MiniatureTurn {
+    /// Interior → outside rotation.
+    pub rotation: crate::rotation::Rotation,
+    /// Centre of the interior assembly's bounding box, in outside blocks from the origin corner.
+    pub interior_center: [f64; 3],
+    /// Centre of the outside assembly's bounding box, in outside blocks from the origin corner.
+    pub outside_center: [f64; 3],
+}
+
+impl MiniatureTurn {
+    /// The turn of `jar`'s miniature.
+    #[must_use]
+    pub fn of_record(jar: &JarRecord) -> Self {
+        let centre = |a: &crate::assembly::JarAssembly| {
+            [
+                f64::from(a.min_x()) + f64::from(a.width()) / 2.0,
+                f64::from(a.min_y()) + f64::from(a.height()) / 2.0,
+                f64::from(a.min_z()) + f64::from(a.depth()) / 2.0,
+            ]
+        };
+        Self {
+            rotation: jar.rotation(),
+            interior_center: centre(jar.interior_assembly()),
+            outside_center: centre(jar.outside_assembly()),
+        }
+    }
+
+    /// The identity turn (an unturned jar).
+    #[must_use]
+    pub const fn identity() -> Self {
+        Self {
+            rotation: crate::rotation::Rotation::IDENTITY,
+            interior_center: [0.0; 3],
+            outside_center: [0.0; 3],
+        }
+    }
+
+    /// Maps a translation `p` (relative to [`exterior_origin`]) of the unturned miniature.
+    #[must_use]
+    pub fn point(&self, p: [f32; 3]) -> [f32; 3] {
+        if self.rotation.is_identity() {
+            return p;
+        }
+        let rel = [
+            f64::from(p[0]) + 0.5 - self.interior_center[0],
+            f64::from(p[1]) - self.interior_center[1],
+            f64::from(p[2]) + 0.5 - self.interior_center[2],
+        ];
+        let r = self.rotation.apply_vec3(rel);
+        [
+            (self.outside_center[0] + r[0] - 0.5) as f32,
+            (self.outside_center[1] + r[1]) as f32,
+            (self.outside_center[2] + r[2] - 0.5) as f32,
+        ]
+    }
+
+    /// `(translation, left rotation)` of a display whose unturned translation is `t` and left
+    /// rotation `left`: the image of `t`, and `quaternion(R) · left`.
+    #[must_use]
+    pub fn display(&self, t: [f32; 3], left: [f32; 4]) -> ([f32; 3], [f32; 4]) {
+        (self.point(t), self.rotation.compose_quaternion(left))
+    }
+}
+
 /// `sin(pi/4)`.
 const S45: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
@@ -194,6 +267,18 @@ pub fn on_portal_side(viewer_xz: [f64; 2], portal_xz: [i32; 2], face: Face) -> b
     let dx = viewer_xz[0] - plane_x;
     let dz = viewer_xz[1] - plane_z;
     dx * f64::from(face.mod_x()) + dz * f64::from(face.mod_z()) > PORTAL_SIDE_SWITCH_OFFSET
+}
+
+/// Rotates `v` by the unit quaternion `q = (x, y, z, w)` (the left rotation of a display).
+/// The identity quaternion returns `v` exactly.
+#[must_use]
+pub fn rotate_by_quaternion(q: [f32; 4], v: [f64; 3]) -> [f64; 3] {
+    let [x, y, z, w] = q.map(f64::from);
+    let u = [x, y, z];
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let t = cross(u, v).map(|c| 2.0 * c);
+    let ut = cross(u, t);
+    [v[0] + w * t[0] + ut[0], v[1] + w * t[1] + ut[1], v[2] + w * t[2] + ut[2]]
 }
 
 #[cfg(test)]
@@ -422,5 +507,152 @@ mod tests {
         .unwrap();
         assert_eq!(exterior_origin(&jar), [10.5, 64.0, -19.5]);
         assert_eq!(portal_origin(&jar), [10.0, 64.0, -20.0]);
+    }
+}
+
+/// Plan 19 matrix rows 16 and 17: the miniature of a turned jar.
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+    use crate::assembly::{Cell, JarPart};
+    use crate::ids::JarId;
+    use crate::rotation::Rotation;
+
+    const SCALE: i32 = 4;
+
+    fn l_jar(q: Rotation) -> JarRecord {
+        // (0,0,0) (1,0,0) (0,0,1): non-square, non-convex.
+        let parts = vec![JarPart::new(0, 0, 0, 2, 1, 1).unwrap(), JarPart::new(0, 0, 1, 1, 1, 1).unwrap()];
+        JarRecord::new(JarId::from_u128(7), None, "w", 0, 64, 0, Some(Face::South), 1, 0, 0, 0, SCALE, parts, true)
+            .and_then(|r| r.with_rotation(q, Some(Face::South)))
+            .expect("record")
+    }
+
+    /// The box (min, max) a display covers on the client: `T + L(S ⊙ u)` for `u ∈ {0,1}³`,
+    /// in outside blocks from the origin corner.
+    fn display_box(t: [f32; 3], s: [f32; 3], left: [f32; 4]) -> ([f64; 3], [f64; 3]) {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for ux in [0.0, 1.0] {
+            for uy in [0.0, 1.0] {
+                for uz in [0.0, 1.0] {
+                    let v = [f64::from(s[0]) * ux, f64::from(s[1]) * uy, f64::from(s[2]) * uz];
+                    let r = crate::preview::transform::rotate_by_quaternion(left, v);
+                    let p = [f64::from(t[0]) + 0.5 + r[0], f64::from(t[1]) + r[1], f64::from(t[2]) + 0.5 + r[2]];
+                    for i in 0..3 {
+                        lo[i] = lo[i].min(p[i]);
+                        hi[i] = hi[i].max(p[i]);
+                    }
+                }
+            }
+        }
+        (lo, hi)
+    }
+
+    /// Every miniature cube of the L jar, turned, as `(interior cell, local, box)`.
+    fn cubes(q: Rotation) -> Vec<(Cell, [i32; 3], ([f64; 3], [f64; 3]))> {
+        let jar = l_jar(q);
+        let turn = MiniatureTurn::of_record(&jar);
+        let mut out = Vec::new();
+        for &cell in jar.interior_assembly().cells() {
+            for dx in 0..SCALE {
+                for dy in 0..SCALE {
+                    for dz in 0..SCALE {
+                        let local = [cell.x * SCALE + dx, cell.y * SCALE + dy, cell.z * SCALE + dz];
+                        let sample = Sample::new(local, 1);
+                        let (t, s) = exterior_block_transform(&sample, SCALE);
+                        let (t2, left) = turn.display(t, [0.0, 0.0, 0.0, 1.0]);
+                        out.push((cell, local, display_box(t2, s, left)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn identity_turn_returns_its_input_bit_for_bit() {
+        let turn = MiniatureTurn::of_record(&l_jar(Rotation::IDENTITY));
+        for t in [[-0.4995_f32, 0.0005, -0.4995], [0.123_456_7, 1.5, -3.25]] {
+            assert_eq!(turn.point(t).map(f32::to_bits), t.map(f32::to_bits));
+            assert_eq!(turn.display(t, [0.0, 0.0, 0.0, 1.0]).1, [0.0, 0.0, 0.0, 1.0]);
+        }
+    }
+
+    #[test]
+    fn turned_cubes_stay_in_their_outside_block_inside_the_glass_and_share_faces() {
+        for q in Rotation::ALL {
+            let jar = l_jar(q);
+            let list = cubes(q);
+            let e = f64::from(EXTERIOR_EPSILON);
+            for (cell, _, (lo, hi)) in &list {
+                // The turned cell's outside block.
+                let o = q.apply_cell(jar.interior_assembly(), *cell);
+                let block = [f64::from(o.x), f64::from(o.y), f64::from(o.z)];
+                // Within its block up to the grid drift of plan 17 (≤ (2n − 1)e between parts;
+                // the glass faces are checked strictly below).
+                let drift = 0.0085;
+                for i in 0..3 {
+                    assert!(lo[i] >= block[i] - drift, "q {q:?} {cell:?} axis {i}: {lo:?}");
+                    assert!(hi[i] <= block[i] + 1.0 + drift, "q {q:?} {cell:?} axis {i}: {hi:?}");
+                }
+                // Against the glass (a face with no jar neighbour) at least most of the inset.
+                for (i, step) in [[1, 0, 0], [0, 1, 0], [0, 0, 1]].iter().enumerate() {
+                    let up = Cell::new(o.x + step[0], o.y + step[1], o.z + step[2]);
+                    let down = Cell::new(o.x - step[0], o.y - step[1], o.z - step[2]);
+                    if !jar.outside_assembly().contains(up.x, up.y, up.z) {
+                        assert!(block[i] + 1.0 - hi[i] >= e * 0.99, "q {q:?} {cell:?} +{i}");
+                    }
+                    if !jar.outside_assembly().contains(down.x, down.y, down.z) {
+                        assert!(lo[i] - block[i] >= e * 0.99, "q {q:?} {cell:?} -{i}");
+                    }
+                }
+            }
+            // Neighbours along each interior axis still share a face exactly (no gap, plan 17).
+            let by_local: std::collections::HashMap<[i32; 3], ([f64; 3], [f64; 3])> =
+                list.iter().map(|(_, l, b)| (*l, *b)).collect();
+            let mut shared = 0;
+            for (l, (alo, ahi)) in &by_local {
+                for step in [[1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+                    let n = [l[0] + step[0], l[1] + step[1], l[2] + step[2]];
+                    let Some((blo, bhi)) = by_local.get(&n) else { continue };
+                    // Exactly one axis separates them, and there the faces touch.
+                    let touch = |i: usize| (ahi[i] - blo[i]).abs() < 1e-6 || (bhi[i] - alo[i]).abs() < 1e-6;
+                    let same = |i: usize| (alo[i] - blo[i]).abs() < 1e-6 && (ahi[i] - bhi[i]).abs() < 1e-6;
+                    let ok = (0..3).any(|i| touch(i) && (0..3).filter(|&j| j != i).all(same));
+                    assert!(ok, "q {q:?} {l:?} -> {n:?}: {alo:?}..{ahi:?} vs {blo:?}..{bhi:?}");
+                    shared += 1;
+                }
+            }
+            assert!(shared > 300, "{shared}");
+        }
+    }
+
+    #[test]
+    fn a_turned_content_point_is_the_turned_point_of_the_unturned_miniature() {
+        // Row 17: contents/quads compose their own rotation with R; their anchor point is the
+        // same affine image as the blocks'. Compare with turning the q = 0 result by hand.
+        let base = MiniatureTurn::of_record(&l_jar(Rotation::IDENTITY));
+        for q in Rotation::ALL {
+            let turn = MiniatureTurn::of_record(&l_jar(q));
+            for p in [[0.25_f32, 0.5, 0.75], [1.2, 0.1, -0.3], [-0.4995, 0.0005, 1.4]] {
+                let unturned = base.point(p);
+                // By hand: about the centres, origin offset h = (½, 0, ½).
+                let ci = turn.interior_center;
+                let cw = turn.outside_center;
+                let rel = [f64::from(unturned[0]) + 0.5 - ci[0], f64::from(unturned[1]) - ci[1], f64::from(unturned[2]) + 0.5 - ci[2]];
+                let r = q.apply_vec3(rel);
+                let want = [cw[0] + r[0] - 0.5, cw[1] + r[1], cw[2] + r[2] - 0.5];
+                let got = turn.point(p);
+                for i in 0..3 {
+                    assert!((f64::from(got[i]) - want[i]).abs() < 1e-6, "q {q:?}: {got:?} vs {want:?}");
+                }
+                // The quad of a sign facing south now faces R(south).
+                let (_, left) = turn.display(p, quad_rotation(QuadFace::South));
+                let n = crate::preview::transform::rotate_by_quaternion(left, [0.0, 0.0, 1.0]);
+                let f = q.apply_face(Face::South);
+                assert!((n[0] - f64::from(f.mod_x())).abs() < 1e-6 && (n[2] - f64::from(f.mod_z())).abs() < 1e-6, "q {q:?} {n:?}");
+            }
+        }
     }
 }

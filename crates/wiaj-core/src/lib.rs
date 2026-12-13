@@ -60,6 +60,7 @@ pub mod preview_math;
 pub mod record;
 pub mod relocate;
 pub mod repo;
+pub mod rotation;
 pub mod scan_budget;
 pub mod sessions;
 pub mod shell;

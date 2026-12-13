@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use crate::assembly::JarAssembly;
 use crate::face::Face;
 use crate::preview::interior::{
-    FloorSample, OutsideLight, OutsideSample, SEALED_BACKING_OUTWARD, Side, face_transform, floor_transform,
-    inner_faces, interior_block_transform,
+    FLOOR_BLOCK_DROP, FloorSample, OutsideLight, OutsideSample, OutsideTurn, SEALED_BACKING_OUTWARD, Side,
+    face_transform, floor_transform, inner_faces, interior_block_transform,
 };
 use crate::preview::fluid_mesh::{Quad, QuadKey, fluid_light, shaded_argb};
 use crate::preview::form::FluidKind;
@@ -184,10 +184,14 @@ pub struct InteriorScene {
 
 /// The brightness of a surface (wall, floor glass, ceiling, portal) of the jar: the light of the
 /// jar block of its cell in the real world, through `policy`.
+///
+/// Plan 19: surface keys hold **interior** cells and floor keys **outside** cells; the light is
+/// sampled in the outside frame, so an interior cell is looked up at its turned cell (`turn`).
 #[must_use]
-pub fn surface_light(key: InteriorKey, light: &OutsideLight, policy: &LightPolicy) -> Option<Light> {
+pub fn surface_light(key: InteriorKey, light: &OutsideLight, policy: &LightPolicy, turn: &OutsideTurn) -> Option<Light> {
     let cell = match key {
-        InteriorKey::Surface { cell, .. } | InteriorKey::Floor(cell) => Some(cell),
+        InteriorKey::Surface { cell, .. } => Some(if turn.is_identity() { cell } else { turn.outside_cell(cell) }),
+        InteriorKey::Floor(cell) => Some(cell),
         InteriorKey::Block(_) | InteriorKey::Quad(_) => None,
     };
     policy.finish(cell.and_then(|c| light.at(c)))
@@ -196,6 +200,10 @@ pub fn surface_light(key: InteriorKey, light: &OutsideLight, policy: &LightPolic
 impl InteriorScene {
     /// The displays of the scene in Java's order: floor, then `surfaces`, then outside blocks.
     /// Floor samples whose block is not drawn (air, barrier, ...) produce no display.
+    ///
+    /// Plan 19: the samples are in the outside frame; `turn` draws them in the interior frame
+    /// (identity for an unturned jar: exactly the 1.3.0 transforms). `surfaces` are already in
+    /// the interior frame.
     #[must_use]
     pub fn items(
         &self,
@@ -204,45 +212,81 @@ impl InteriorScene {
         surfaces: &[InteriorItem],
         facts: &StateFacts,
         policy: &LightPolicy,
+        turn: &OutsideTurn,
     ) -> Vec<InteriorItem> {
         let mut out = Vec::with_capacity(self.floor.len() + surfaces.len() + self.blocks.len());
+        let identity = turn.is_identity();
+        let no_rotation = [0.0, 0.0, 0.0, 1.0];
         for f in &self.floor {
             if !facts.is_renderable_interior(f.state) {
                 continue;
             }
-            let (translation, sc) = floor_transform(f.cell, scale, size);
+            let (translation, sc, rotation) = if identity {
+                let (t, sc) = floor_transform(f.cell, scale, size);
+                (t, sc, no_rotation)
+            } else {
+                // The block under outside cell `f.cell`, dropped like the unturned floor.
+                let corner = [f64::from(f.cell[0]), f64::from(f.cell[1]) - 1.0, f64::from(f.cell[2])];
+                let (mut t, r) = turn.display(corner, scale, no_rotation);
+                t[1] -= FLOOR_BLOCK_DROP;
+                (t, [scale as f32; 3], r)
+            };
             // The floor block's visible face is its top: the light of the jar cell above it.
-            out.push(InteriorItem::block(
-                InteriorKey::Floor(f.cell),
-                f.state,
-                translation,
-                sc,
-                surface_light(InteriorKey::Floor(f.cell), &self.light, policy),
-            ));
+            out.push(InteriorItem {
+                rotation,
+                ..InteriorItem::block(
+                    InteriorKey::Floor(f.cell),
+                    f.state,
+                    translation,
+                    sc,
+                    surface_light(InteriorKey::Floor(f.cell), &self.light, policy, turn),
+                )
+            });
         }
         out.extend(surfaces.iter().map(|s| InteriorItem {
-            light: surface_light(s.key, &self.light, policy),
+            light: surface_light(s.key, &self.light, policy, turn),
             ..*s
         }));
         for b in &self.blocks {
-            let (translation, mut sc) = interior_block_transform(b.d, scale, size);
+            let (translation, mut sc, rotation) = if identity {
+                let (t, sc) = interior_block_transform(b.d, scale, size);
+                (t, sc, no_rotation)
+            } else {
+                let corner = [f64::from(b.d[0]), f64::from(b.d[1]), f64::from(b.d[2])];
+                let (t, r) = turn.display(corner, scale, no_rotation);
+                (t, [scale as f32; 3], r)
+            };
             if b.shape != 0 {
                 // A fluid stand-in (plan 18, mode `blocks`): squashed to the fluid height.
                 sc[1] = sc[1] * f32::from(b.shape.min(9)) / 9.0;
             }
-            out.push(InteriorItem::block(
-                InteriorKey::Block(b.d),
-                b.state,
-                translation,
-                sc,
-                policy.finish(self.light.face(b.d)),
-            ));
+            out.push(InteriorItem {
+                rotation,
+                ..InteriorItem::block(
+                    InteriorKey::Block(b.d),
+                    b.state,
+                    translation,
+                    sc,
+                    policy.finish(self.light.face(b.d)),
+                )
+            });
         }
         let h = super::interior::half_size(size);
         let s = scale as f32;
         let map = |p: [f32; 3]| [p[0] * s - h[0], p[1] * s - h[1], p[2] * s - h[2]];
+        // Plan 19: a turned jar builds the quad in outside units (unturned), then maps the
+        // translation as a point and composes the rotation (the quad's right offset turns too).
+        let outside_map = |p: [f32; 3]| [p[0] * s, p[1] * s, p[2] * s];
         for q in &self.quads {
-            let (translation, rotation, sc) = quad_transform(q, &map, s);
+            let (translation, rotation, sc) = if identity {
+                quad_transform(q, &map, s)
+            } else {
+                let (t0, r0, sc) = quad_transform(q, &outside_map, s);
+                let sf = f64::from(scale.max(1));
+                let corner = [f64::from(t0[0]) / sf, f64::from(t0[1]) / sf, f64::from(t0[2]) / sf];
+                let (t, r) = turn.display(corner, scale, r0);
+                (t, r, sc)
+            };
             let colour = match q.fluid {
                 FluidKind::Water => self.fluid_colors[0],
                 FluidKind::Lava => self.fluid_colors[1],
@@ -435,7 +479,7 @@ mod tests {
         };
         let surfaces = vec![item(InteriorKey::Surface { cell: [0, 0, 0], side: Side::Up, layer: 0 }, 10, 0.0)];
         let policy = LightPolicy::default();
-        let items = scene.items(2, [2, 2, 2], &surfaces, &facts, &policy);
+        let items = scene.items(2, [2, 2, 2], &surfaces, &facts, &policy, &OutsideTurn::identity(&JarAssembly::single()));
         let of = |k: InteriorKey| items.iter().find(|i| i.key == k).and_then(|i| i.light);
         // Floor and surfaces: the jar cell's light, with the block floor of 4.
         assert_eq!(of(InteriorKey::Floor([0, 0, 0])), Some(Light::new(4, 15)));
@@ -446,7 +490,7 @@ mod tests {
         assert_eq!(of(InteriorKey::Block([5, 5, 5])), Some(Light::new(4, 15)));
         // Client mode: no override at all.
         let client = LightPolicy { mode: LightMode::Client, ..policy };
-        assert!(scene.items(2, [2, 2, 2], &surfaces, &facts, &client).iter().all(|i| i.light.is_none()));
+        assert!(scene.items(2, [2, 2, 2], &surfaces, &facts, &client, &OutsideTurn::identity(&JarAssembly::single())).iter().all(|i| i.light.is_none()));
     }
 
     #[test]
@@ -474,7 +518,7 @@ mod tests {
             ..InteriorScene::default()
         };
         let surfaces = vec![item(InteriorKey::Surface { cell: [0, 0, 0], side: Side::Up, layer: 0 }, 10, 0.0)];
-        let items = scene.items(2, [4, 2, 2], &surfaces, &facts, &LightPolicy::default());
+        let items = scene.items(2, [4, 2, 2], &surfaces, &facts, &LightPolicy::default(), &OutsideTurn::identity(&JarAssembly::rectangle(2, 1).unwrap()));
         let keys: Vec<InteriorKey> = items.iter().map(|i| i.key).collect();
         assert_eq!(
             keys,
@@ -484,5 +528,115 @@ mod tests {
                 InteriorKey::Block([1, 0, 0]),
             ]
         );
+    }
+}
+
+/// Plan 19 matrix rows 15 and 17: the outside seen from inside a turned jar.
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+    use crate::assembly::JarPart;
+    use crate::preview::fluid_mesh::QuadFace;
+    use crate::preview::transform::rotate_by_quaternion;
+    use crate::rotation::Rotation;
+
+    const S: i32 = 4;
+
+    fn l_shape() -> JarAssembly {
+        JarAssembly::new(vec![JarPart::new(0, 0, 0, 2, 1, 1).unwrap(), JarPart::new(0, 0, 1, 1, 1, 1).unwrap()]).unwrap()
+    }
+
+    /// An outside-frame scene: blocks, floor and a water quad around the jar.
+    fn scene() -> InteriorScene {
+        InteriorScene {
+            blocks: vec![
+                OutsideSample::new([2, 0, 0], 5),
+                OutsideSample::new([-1, -1, 3], 5),
+                OutsideSample { d: [1, 0, 1], state: 5, shape: 4 },
+            ],
+            floor: vec![FloorSample { cell: [0, 0, 0], state: 5 }, FloorSample { cell: [1, 0, 0], state: 5 }],
+            quads: vec![
+                Quad { face: QuadFace::Up, corner: [2.0, 0.5, 0.0], size: [1.0, 1.0], fluid: FluidKind::Water, light: None },
+                Quad { face: QuadFace::East, corner: [3.0, 0.0, 2.0], size: [1.0, 0.5], fluid: FluidKind::Lava, light: None },
+            ],
+            ..InteriorScene::default()
+        }
+    }
+
+    /// `(min, max)` of what a display covers, relative to the interior centre.
+    fn bounds(item: &InteriorItem) -> ([f64; 3], [f64; 3]) {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let us: &[f64] = &[0.0, 1.0];
+        let uz: &[f64] = if item.is_quad() { &[0.0] } else { us };
+        for &ux in us {
+            for &uy in us {
+                for &uz in uz {
+                    let v = [f64::from(item.scale[0]) * ux, f64::from(item.scale[1]) * uy, f64::from(item.scale[2]) * uz];
+                    let r = rotate_by_quaternion(item.rotation, v);
+                    for i in 0..3 {
+                        let p = f64::from(item.translation[i]) + r[i];
+                        lo[i] = lo[i].min(p);
+                        hi[i] = hi[i].max(p);
+                    }
+                }
+            }
+        }
+        (lo, hi)
+    }
+
+    #[test]
+    fn a_turned_scene_is_the_unturned_scene_turned_back_about_the_centre() {
+        let interior = l_shape();
+        let mut facts = StateFacts::new();
+        facts.record_renderable_interior(5, true);
+        let policy = LightPolicy::default();
+        for q in Rotation::ALL {
+            let outside = q.apply_assembly(&interior).expect("turn");
+            // Reference: the same outside samples drawn by an unturned jar of the outside shape
+            // (the 1.3.0 transforms), relative to its centre.
+            let osize = [outside.width() * S, outside.height() * S, outside.depth() * S];
+            let reference = scene().items(S, osize, &[], &facts, &policy, &OutsideTurn::identity(&outside));
+            let turn = OutsideTurn { rotation: q, interior: interior.clone(), outside: outside.clone() };
+            let isize = [interior.width() * S, interior.height() * S, interior.depth() * S];
+            let turned = scene().items(S, isize, &[], &facts, &policy, &turn);
+            assert_eq!(turned.len(), reference.len());
+            for (a, b) in reference.iter().zip(&turned) {
+                assert_eq!(a.key, b.key);
+                let (alo, ahi) = bounds(a);
+                // R⁻¹ about the centre maps the reference box onto the turned one.
+                let c1 = q.inverse().apply_vec3(alo);
+                let c2 = q.inverse().apply_vec3(ahi);
+                let (blo, bhi) = bounds(b);
+                for i in 0..3 {
+                    let (lo, hi) = (c1[i].min(c2[i]), c1[i].max(c2[i]));
+                    assert!((lo - blo[i]).abs() < 1e-4 && (hi - bhi[i]).abs() < 1e-4, "q {q:?} {:?} axis {i}: {lo}..{hi} vs {}..{}", a.key, blo[i], bhi[i]);
+                }
+                if a.is_quad() {
+                    // The quad's normal turns with it.
+                    let na = q.inverse().apply_vec3(rotate_by_quaternion(a.rotation, [0.0, 0.0, 1.0]));
+                    let nb = rotate_by_quaternion(b.rotation, [0.0, 0.0, 1.0]);
+                    assert!((0..3).all(|i| (na[i] - nb[i]).abs() < 1e-5), "q {q:?} {na:?} {nb:?}");
+                }
+            }
+            if q.is_identity() {
+                assert_eq!(turned, reference, "q = 0 is the 1.3.0 output");
+            }
+        }
+    }
+
+    #[test]
+    fn surfaces_of_a_turned_jar_take_the_light_of_their_outside_cell() {
+        let interior = l_shape();
+        let q = Rotation::from_quarter_turns(1);
+        let outside = q.apply_assembly(&interior).expect("turn");
+        let turn = OutsideTurn { rotation: q, interior: interior.clone(), outside };
+        let mut light = OutsideLight::default();
+        // Interior cell (1,0,0) stands at outside cell R(1,0,0).
+        let o = turn.outside_cell([1, 0, 0]);
+        light.insert(o, Light::new(13, 15));
+        let key = InteriorKey::Surface { cell: [1, 0, 0], side: Side::Up, layer: 0 };
+        assert_eq!(surface_light(key, &light, &LightPolicy::default(), &turn), Some(Light::new(13, 15)));
+        assert_eq!(turn.interior_cell(o), [1, 0, 0]);
     }
 }

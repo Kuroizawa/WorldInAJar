@@ -10,7 +10,8 @@ use crate::face::Face;
 use crate::layout::CellLayout;
 use crate::record::JarRecord;
 
-/// Portal cell metadata on a jar record: outward horizontal face plus assembly cell offset.
+/// Portal cell metadata on a jar record: outward horizontal face plus assembly cell offset, in
+/// the frame it was built for (see [`DoorInfo::interior`] and [`DoorInfo::outside`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DoorInfo {
     /// Outward horizontal portal face.
@@ -24,16 +25,29 @@ pub struct DoorInfo {
 }
 
 impl DoorInfo {
-    /// Extracts portal info from a [`JarRecord`], returning `None` if the jar has no portal.
+    /// Portal of `record` in the **interior frame** (face and cell of the interior assembly),
+    /// `None` if the jar has no portal.
     #[must_use]
-    pub const fn from_record(record: &JarRecord) -> Option<Self> {
-        match record.door() {
+    pub const fn interior(record: &JarRecord) -> Option<Self> {
+        match record.interior_door_face() {
             Some(face) => Some(Self {
                 face,
-                x: record.door_x(),
-                y: record.door_y(),
-                z: record.door_z(),
+                x: record.interior_door_x(),
+                y: record.interior_door_y(),
+                z: record.interior_door_z(),
             }),
+            None => None,
+        }
+    }
+
+    /// Portal of `record` in the **outside frame** (`R(face)`, cell of the outside assembly).
+    #[must_use]
+    pub const fn outside(record: &JarRecord) -> Option<Self> {
+        match record.outside_door_face() {
+            Some(face) => {
+                let c = record.outside_door_cell();
+                Some(Self { face, x: c.x, y: c.y, z: c.z })
+            }
             None => None,
         }
     }
@@ -76,7 +90,7 @@ impl CellGeo {
         Self {
             min: [origin.min_x, origin.min_y, origin.min_z],
             scale: record.scale(),
-            assembly: record.assembly().clone(),
+            assembly: record.interior_assembly().clone(),
         }
     }
 
@@ -299,15 +313,14 @@ impl CellGeo {
     /// Computes `[x, y, z, yaw, pitch]` outside the jar's portal door for normal `/jar exit`
     /// and eviction when a placed jar is destroyed.
     ///
-    /// Returns `None` if `record` has no portal. Yaw and pitch are always `0.0`.
+    /// Returns `None` if `record` has no portal. Yaw and pitch are always `0.0`. Outside frame:
+    /// in front of the turned portal block, on the turned portal face.
     ///
     /// Java: `InteriorService.exit` step 3 (spec02 §3.9.4).
     #[must_use]
     pub fn exit_location(record: &JarRecord) -> Option<[f64; 5]> {
-        let door = record.door()?;
-        let door_bx = record.x().wrapping_add(record.door_x());
-        let door_by = record.y().wrapping_add(record.door_y());
-        let door_bz = record.z().wrapping_add(record.door_z());
+        let door = record.outside_door_face()?;
+        let [door_bx, door_by, door_bz] = record.outside_door_block()?;
         Some([
             f64::from(door_bx) + 0.5 + f64::from(door.mod_x()) * 1.5,
             f64::from(door_by) + 0.2,
@@ -324,9 +337,9 @@ impl CellGeo {
     #[must_use]
     pub fn real_world_anchor_placed(record: &JarRecord) -> [f64; 5] {
         [
-            f64::from(record.x()) + f64::from(record.width()) / 2.0,
-            f64::from(record.y()) + f64::from(record.height()),
-            f64::from(record.z()) + f64::from(record.depth()) / 2.0,
+            f64::from(record.x()) + f64::from(record.outside_assembly().width()) / 2.0,
+            f64::from(record.y()) + f64::from(record.outside_assembly().height()),
+            f64::from(record.z()) + f64::from(record.outside_assembly().depth()) / 2.0,
             0.0,
             0.0,
         ]
@@ -438,7 +451,7 @@ mod tests {
             assert_eq!(geo.shell_bounds(), ([-1, 63, -1], [32, 96, 32]));
             assert_eq!(geo.chunk_range(), (0, 0, 1, 1));
             assert_eq!(geo.shell_chunk_range(), (-1, -1, 2, 2));
-            let door = DoorInfo::from_record(&rec);
+            let door = DoorInfo::interior(&rec);
             assert_eq!(geo.entry_location(door, 45.0, -10.0), want_entry);
             assert_eq!(CellGeo::exit_location(&rec), Some(want_exit));
             assert!(geo.contains(0.0, 64.0, 0.0));
@@ -502,7 +515,7 @@ mod tests {
 
         // Door cell (1,0,1) spans x=[376, 407], y=[64, 95], z=[32, 63].
         // East door: x = 344 + (1+1)*32 - 1.5 = 406.5; y = 64.1; z = 0 + 1*32 + 16 = 48.0.
-        let door = DoorInfo::from_record(&rec);
+        let door = DoorInfo::interior(&rec);
         assert_eq!(
             geo.entry_location(door, -90.0, 12.5),
             [406.5, 64.1, 48.0, -90.0, 12.5]

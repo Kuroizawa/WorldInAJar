@@ -83,7 +83,7 @@ impl CommandHandler for AdminInfoHandler {
         );
         text::send_player(
             &player,
-            &msg::admin_info_size(jar.width(), jar.height(), jar.depth(), jar.scale(), jar.cell()),
+            &msg::admin_info_size(jar.outside_assembly().width(), jar.outside_assembly().height(), jar.outside_assembly().depth(), jar.scale(), jar.cell()),
         );
         text::send_player(
             &player,

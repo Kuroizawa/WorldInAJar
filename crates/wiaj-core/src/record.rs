@@ -6,6 +6,7 @@ use crate::assembly::{Cell, JarAssembly, JarPart};
 use crate::error::CoreError;
 use crate::face::Face;
 use crate::ids::{JarId, PlayerId};
+use crate::rotation::Rotation;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -106,6 +107,12 @@ pub struct JarRecord {
     last_holder: Option<PlayerId>,
     respawn: Option<RespawnPoint>,
     epoch: u32,
+    /// Plan 19: interior → outside quarter turns of the last placement.
+    rotation: Rotation,
+    /// Plan 19: horizontal face, in the interior frame, that faced the last breaking player.
+    front: Option<Face>,
+    /// `rotation` applied to `assembly` (the shape of the glass footprint).
+    outside_assembly: JarAssembly,
 }
 
 impl JarRecord {
@@ -177,6 +184,7 @@ impl JarRecord {
             ));
         }
 
+        let outside_assembly = assembly.clone();
         Ok(Self {
             id,
             owner,
@@ -196,7 +204,40 @@ impl JarRecord {
             last_holder,
             respawn,
             epoch: 0,
+            rotation: Rotation::IDENTITY,
+            front: None,
+            outside_assembly,
         })
+    }
+
+    /// Returns a copy with rotation `rotation` and remembered front `front` (plan 19). The
+    /// front must be horizontal.
+    pub fn with_rotation(mut self, rotation: Rotation, front: Option<Face>) -> Result<Self, CoreError> {
+        if front.is_some_and(|f| !f.is_horizontal()) {
+            return Err(CoreError::InvalidArgument("A jar front must be horizontal".to_owned()));
+        }
+        self.outside_assembly = rotation.apply_assembly(&self.assembly)?;
+        self.rotation = rotation;
+        self.front = front;
+        Ok(self)
+    }
+
+    /// Plan 19: interior → outside quarter turns of the last placement (kept while carried).
+    #[must_use]
+    pub const fn rotation(&self) -> Rotation {
+        self.rotation
+    }
+
+    /// Plan 19: horizontal face in the interior frame that faced the last player who broke the
+    /// jar (`None` = never recorded).
+    #[must_use]
+    pub const fn front(&self) -> Option<Face> {
+        self.front
+    }
+
+    /// Returns a copy remembering `front` (interior frame).
+    pub fn with_front(&self, front: Option<Face>) -> Result<Self, CoreError> {
+        self.clone().with_rotation(self.rotation, front)
     }
 
     /// Item epoch of the jar (`0` until the first recall). Jar items carry the epoch they were
@@ -263,19 +304,41 @@ impl JarRecord {
         self.z
     }
 
-    /// Outward-facing horizontal portal face, or `None` if no portal is installed.
+    /// Outward-facing horizontal portal face **in the interior frame**, or `None` if no portal
+    /// is installed.
     ///
     /// Java: `JarRecord.door`.
     #[must_use]
-    pub const fn door(&self) -> Option<Face> {
+    pub const fn interior_door_face(&self) -> Option<Face> {
         self.door
+    }
+
+    /// Outward-facing portal face **in the outside frame** (`R(door)`).
+    #[must_use]
+    pub const fn outside_door_face(&self) -> Option<Face> {
+        match self.door {
+            Some(f) => Some(self.rotation.apply_face(f)),
+            None => None,
+        }
+    }
+
+    /// Portal cell in the interior assembly (stored verbatim even when the door is `None`).
+    #[must_use]
+    pub const fn interior_door_cell(&self) -> Cell {
+        Cell::new(self.door_x, self.door_y, self.door_z)
+    }
+
+    /// Portal cell in the outside assembly (the interior portal cell turned by `R`).
+    #[must_use]
+    pub const fn outside_door_cell(&self) -> Cell {
+        self.rotation.apply_cell(&self.assembly, self.interior_door_cell())
     }
 
     /// Assembly cell X carrying the portal (stored verbatim even when `door` is `None`).
     ///
     /// Java: `JarRecord.doorX`.
     #[must_use]
-    pub const fn door_x(&self) -> i32 {
+    pub const fn interior_door_x(&self) -> i32 {
         self.door_x
     }
 
@@ -283,7 +346,7 @@ impl JarRecord {
     ///
     /// Java: `JarRecord.doorY`.
     #[must_use]
-    pub const fn door_y(&self) -> i32 {
+    pub const fn interior_door_y(&self) -> i32 {
         self.door_y
     }
 
@@ -291,7 +354,7 @@ impl JarRecord {
     ///
     /// Java: `JarRecord.doorZ`.
     #[must_use]
-    pub const fn door_z(&self) -> i32 {
+    pub const fn interior_door_z(&self) -> i32 {
         self.door_z
     }
 
@@ -311,11 +374,11 @@ impl JarRecord {
         self.scale
     }
 
-    /// Parts list in construction order.
+    /// Parts list in construction order (interior frame).
     ///
     /// Java: `JarRecord.parts`.
     #[must_use]
-    pub fn parts(&self) -> &[JarPart] {
+    pub fn interior_parts(&self) -> &[JarPart] {
         self.assembly.parts()
     }
 
@@ -335,36 +398,19 @@ impl JarRecord {
         self.door.is_some()
     }
 
-    /// Cached validated assembly geometry.
+    /// Cached validated assembly geometry in the **interior frame** (as built inside).
     ///
     /// Java: `JarRecord.assembly`.
     #[must_use]
-    pub const fn assembly(&self) -> &JarAssembly {
+    pub const fn interior_assembly(&self) -> &JarAssembly {
         &self.assembly
     }
 
-    /// Cached assembly bounding-box width.
-    ///
-    /// Java: `JarRecord.width`.
+    /// Cached assembly in the **outside frame**: the interior assembly turned by
+    /// [`JarRecord::rotation`] (the glass footprint relative to `(x, y, z)`).
     #[must_use]
-    pub const fn width(&self) -> i32 {
-        self.assembly.width()
-    }
-
-    /// Cached assembly bounding-box height.
-    ///
-    /// Java: `JarRecord.height`.
-    #[must_use]
-    pub const fn height(&self) -> i32 {
-        self.assembly.height()
-    }
-
-    /// Cached assembly bounding-box depth.
-    ///
-    /// Java: `JarRecord.depth`.
-    #[must_use]
-    pub const fn depth(&self) -> i32 {
-        self.assembly.depth()
+    pub const fn outside_assembly(&self) -> &JarAssembly {
+        &self.outside_assembly
     }
 
     /// Interior X extent (`width * scale`, wrapping 32-bit int multiply).
@@ -372,7 +418,7 @@ impl JarRecord {
     /// Java: `JarRecord.interiorSizeX`.
     #[must_use]
     pub const fn interior_size_x(&self) -> i32 {
-        self.width().wrapping_mul(self.scale)
+        self.assembly.width().wrapping_mul(self.scale)
     }
 
     /// Interior Y extent (`height * scale`, wrapping 32-bit int multiply).
@@ -380,7 +426,7 @@ impl JarRecord {
     /// Java: `JarRecord.interiorSizeY`.
     #[must_use]
     pub const fn interior_size_y(&self) -> i32 {
-        self.height().wrapping_mul(self.scale)
+        self.assembly.height().wrapping_mul(self.scale)
     }
 
     /// Interior Z extent (`depth * scale`, wrapping 32-bit int multiply).
@@ -388,7 +434,7 @@ impl JarRecord {
     /// Java: `JarRecord.interiorSizeZ`.
     #[must_use]
     pub const fn interior_size_z(&self) -> i32 {
-        self.depth().wrapping_mul(self.scale)
+        self.assembly.depth().wrapping_mul(self.scale)
     }
 
     /// Optional custom jar name.
@@ -431,14 +477,15 @@ impl JarRecord {
     pub fn is_at(&self, world: &str, block_x: i32, block_y: i32, block_z: i32) -> bool {
         self.placed
             && self.world == world
-            && self.assembly.contains(
+            && self.outside_assembly.contains(
                 block_x.wrapping_sub(self.x),
                 block_y.wrapping_sub(self.y),
                 block_z.wrapping_sub(self.z),
             )
     }
 
-    /// Pure equivalent of `JarRecord.outsideCenter`: origin plus `(width/2, height/2, depth/2)`.
+    /// Pure equivalent of `JarRecord.outsideCenter`: origin plus half the **outside** bounding
+    /// box `(width/2, height/2, depth/2)`.
     ///
     /// Note: assumes normalized parts (does not add `min_x/y/z`), matching Java.
     ///
@@ -446,41 +493,43 @@ impl JarRecord {
     #[must_use]
     pub fn outside_center(&self) -> [f64; 3] {
         [
-            f64::from(self.x) + f64::from(self.width()) / 2.0,
-            f64::from(self.y) + f64::from(self.height()) / 2.0,
-            f64::from(self.z) + f64::from(self.depth()) / 2.0,
+            f64::from(self.x) + f64::from(self.outside_assembly.width()) / 2.0,
+            f64::from(self.y) + f64::from(self.outside_assembly.height()) / 2.0,
+            f64::from(self.z) + f64::from(self.outside_assembly.depth()) / 2.0,
         ]
     }
 
-    /// Pure equivalent of `JarRecord.doorBlockLocation`: outside block carrying the portal,
-    /// or `None` if this jar has no portal.
+    /// Pure equivalent of `JarRecord.doorBlockLocation`: outside block carrying the portal
+    /// (the turned portal cell), or `None` if this jar has no portal.
     ///
     /// Java: `JarRecord.doorBlockLocation`.
     #[must_use]
-    pub const fn door_block(&self) -> Option<[i32; 3]> {
+    pub const fn outside_door_block(&self) -> Option<[i32; 3]> {
         match self.door {
-            Some(_) => Some([
-                self.x.wrapping_add(self.door_x),
-                self.y.wrapping_add(self.door_y),
-                self.z.wrapping_add(self.door_z),
-            ]),
+            Some(_) => {
+                let c = self.outside_door_cell();
+                Some([
+                    self.x.wrapping_add(c.x),
+                    self.y.wrapping_add(c.y),
+                    self.z.wrapping_add(c.z),
+                ])
+            }
             None => None,
         }
     }
 
-    /// Returns a new placed record at `(world, x, y, z)`.
+    /// Returns a new placed record at `(world, x, y, z)` (minimum corner of the outside
+    /// footprint) turned by `rotation`. The portal face and cell stay as they are in the
+    /// interior frame; `front` is kept.
     ///
-    /// Note: `_face` is intentionally ignored (the portal face and cell are preserved),
-    /// matching Java `JarRecord.movedTo`.
-    ///
-    /// Java: `JarRecord.movedTo`.
+    /// Java: `JarRecord.movedTo` (which never turns a jar; plan 19).
     pub fn moved_to(
         &self,
         world: impl Into<String>,
         x: i32,
         y: i32,
         z: i32,
-        _face: Option<Face>,
+        rotation: Rotation,
     ) -> Result<Self, CoreError> {
         Self::new_with_meta(
             self.id,
@@ -501,7 +550,7 @@ impl JarRecord {
             self.last_holder,
             self.respawn,
         )
-        .map(|r| r.with_epoch(self.epoch))
+        .and_then(|r| r.with_epoch(self.epoch).with_rotation(rotation, self.front))
     }
 
     /// Returns a new unplaced record retaining the last world and coordinates.
@@ -527,7 +576,7 @@ impl JarRecord {
             self.last_holder,
             self.respawn,
         )
-        .map(|r| r.with_epoch(self.epoch))
+        .and_then(|r| r.with_epoch(self.epoch).with_rotation(self.rotation, self.front))
     }
 
     /// Returns a new record with the given portal cell and face (re-validated).
@@ -561,7 +610,7 @@ impl JarRecord {
             self.last_holder,
             self.respawn,
         )
-        .map(|r| r.with_epoch(self.epoch))
+        .and_then(|r| r.with_epoch(self.epoch).with_rotation(self.rotation, self.front))
     }
 
     /// Returns a new record with `door = None` and portal coordinates zeroed to `(0, 0, 0)`.
@@ -587,7 +636,7 @@ impl JarRecord {
             self.last_holder,
             self.respawn,
         )
-        .map(|r| r.with_epoch(self.epoch))
+        .and_then(|r| r.with_epoch(self.epoch).with_rotation(self.rotation, self.front))
     }
 
     /// Returns a new record with an updated custom name (re-validated).
@@ -611,7 +660,7 @@ impl JarRecord {
             self.last_holder,
             self.respawn,
         )
-        .map(|r| r.with_epoch(self.epoch))
+        .and_then(|r| r.with_epoch(self.epoch).with_rotation(self.rotation, self.front))
     }
 
     /// Returns a new record with an updated last holder (re-validated).
@@ -635,7 +684,7 @@ impl JarRecord {
             last_holder,
             self.respawn,
         )
-        .map(|r| r.with_epoch(self.epoch))
+        .and_then(|r| r.with_epoch(self.epoch).with_rotation(self.rotation, self.front))
     }
 
     /// Returns a new record with an updated respawn point (re-validated).
@@ -659,7 +708,7 @@ impl JarRecord {
             self.last_holder,
             respawn,
         )
-        .map(|r| r.with_epoch(self.epoch))
+        .and_then(|r| r.with_epoch(self.epoch).with_rotation(self.rotation, self.front))
     }
 
     /// Selects the default exposed portal cell on `assembly` for `face`.
@@ -831,10 +880,10 @@ mod tests {
         .unwrap();
 
         assert!(std::ptr::eq(assembly.cells(), assembly.cells()));
-        assert!(std::ptr::eq(jar.assembly(), jar.assembly()));
-        assert!(std::ptr::eq(jar.assembly().cells(), jar.assembly().cells()));
-        assert_eq!(jar.width(), 3);
-        assert_eq!(jar.height(), 2);
+        assert!(std::ptr::eq(jar.interior_assembly(), jar.interior_assembly()));
+        assert!(std::ptr::eq(jar.interior_assembly().cells(), jar.interior_assembly().cells()));
+        assert_eq!(jar.interior_assembly().width(), 3);
+        assert_eq!(jar.interior_assembly().height(), 2);
     }
 
     // Spec §17 #12: JarRecord does not normalize parts; outsideCenter & defaultPortalCell assume normalized
@@ -858,10 +907,10 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(jar.parts(), shifted.as_slice());
+        assert_eq!(jar.interior_parts(), shifted.as_slice());
         // outside_center uses width/2.0 without adding min_x (2)
         assert_eq!(jar.outside_center(), [11.0, 64.5, 20.5]);
-        assert_eq!(jar.door_block(), Some([13, 64, 20]));
+        assert_eq!(jar.outside_door_block(), Some([13, 64, 20]));
     }
 
     // Spec §17 #13: defaultPortalCell ignores modY and rejects UP/DOWN/None
@@ -897,19 +946,19 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!((a.door_x(), a.door_y(), a.door_z()), (5, 6, 7));
-        assert_eq!(a.door_block(), None);
+        assert_eq!((a.interior_door_x(), a.interior_door_y(), a.interior_door_z()), (5, 6, 7));
+        assert_eq!(a.outside_door_block(), None);
         let cleared = a.without_portal().unwrap();
-        assert_eq!((cleared.door_x(), cleared.door_y(), cleared.door_z()), (0, 0, 0));
+        assert_eq!((cleared.interior_door_x(), cleared.interior_door_y(), cleared.interior_door_z()), (0, 0, 0));
         assert_ne!(a, cleared);
 
         let via_with = cleared.with_portal(2, 3, 4, None).unwrap();
-        assert_eq!((via_with.door_x(), via_with.door_y(), via_with.door_z()), (2, 3, 4));
+        assert_eq!((via_with.interior_door_x(), via_with.interior_door_y(), via_with.interior_door_z()), (2, 3, 4));
     }
 
     // Spec §17 #15: movedTo ignores its face argument
     #[test]
-    fn quirk_record_moved_to_ignores_face() {
+    fn quirk_record_moved_to_keeps_the_interior_portal() {
         let jar = JarRecord::new(
             test_jar_id(),
             None,
@@ -927,11 +976,11 @@ mod tests {
             false,
         )
         .unwrap();
-        let moved = jar.moved_to("world_nether", 10, 70, -5, Some(Face::South)).unwrap();
+        let moved = jar.moved_to("world_nether", 10, 70, -5, Rotation::IDENTITY).unwrap();
         assert_eq!(moved.world(), "world_nether");
         assert_eq!(moved.outside_origin(), [10, 70, -5]);
         assert!(moved.placed());
-        assert_eq!(moved.door(), Some(Face::North));
+        assert_eq!(moved.interior_door_face(), Some(Face::North));
     }
 
     // Spec §17 #16: pickedUp keeps world/coords; isAt returns false for unplaced jars

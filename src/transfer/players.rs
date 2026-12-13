@@ -24,7 +24,7 @@ use wiaj_core::layout::CellLayout;
 use wiaj_core::sessions::Session;
 use wiaj_core::transfer::{
     APPROACH_EPSILON, InteriorDoor, PLAYER_HEIGHT, PLAYER_WIDTH, box_contains,
-    exterior_scan_box, inside_destination, outside_destination, outward_progress, outward_velocity,
+    inside_destination, outside_destination, outward_progress, outward_velocity,
     synthetic_previous, within_exterior_window, within_interior_window,
 };
 
@@ -200,14 +200,15 @@ async fn interior_candidate(
     let layout = world::active_layout();
     let Some(info) = state::with_repo(|r| {
         let rec = r.by_id(jar_id)?;
-        let door = rec.door()?;
+        // Interior frame: the portal wall as built inside.
+        let door = rec.interior_door_face()?;
         let cell = CellLayout::cell(rec.cell(), layout.stride, layout.gap, layout.base_y);
         Some(InteriorInfo {
             id: rec.id(),
             door: InteriorDoor {
                 door,
                 cell_min: [cell.min_x, cell.min_y, cell.min_z],
-                door_cell: [rec.door_x(), rec.door_y(), rec.door_z()],
+                door_cell: [rec.interior_door_x(), rec.interior_door_y(), rec.interior_door_z()],
                 scale: rec.scale(),
             },
         })
@@ -243,11 +244,13 @@ async fn exterior_candidate(
             if !rec.placed() {
                 return None;
             }
+            // Outside frame: the turned portal.
+            let (door, door_block, scan_box) = crate::transfer::items::exterior_door_of(rec)?;
             Some(ExteriorInfo {
                 id,
-                door: rec.door()?,
-                door_block: rec.door_block()?,
-                scan_box: exterior_scan_box(rec.outside_origin(), rec.width(), rec.height(), rec.depth()),
+                door,
+                door_block,
+                scan_box,
             })
         })
         .flatten() else {
@@ -336,7 +339,7 @@ async fn transfer_inside(
     let layout = world::active_layout();
     let Some((door, rec)) = state::with_repo(|r| {
         let rec = r.by_id(jar_id)?;
-        let door = rec.door()?;
+        let door = rec.interior_door_face()?;
         Some((door, rec.clone()))
     })
     .flatten() else {
@@ -346,7 +349,7 @@ async fn transfer_inside(
     let d = InteriorDoor {
         door,
         cell_min: [cell.min_x, cell.min_y, cell.min_z],
-        door_cell: [rec.door_x(), rec.door_y(), rec.door_z()],
+        door_cell: [rec.interior_door_x(), rec.interior_door_y(), rec.interior_door_z()],
         scale: rec.scale(),
     };
     let Some(dest) = inside_destination(&d, Some(PLAYER_WIDTH), true) else {
@@ -363,7 +366,10 @@ async fn transfer_inside(
         state::with_transfer(|t| t.cooldowns.mark(snap.id, now));
         return;
     };
-    let velocity = velocity.or_else(|| read_velocity_of(&player, stats));
+    // Plan 19 §2.6: velocity and yaw are turned into the interior frame (R⁻¹).
+    let inv = rec.rotation().inverse();
+    let velocity = velocity.or_else(|| read_velocity_of(&player, stats)).map(|v| inv.apply_vec3(v));
+    let yaw = inv.apply_yaw(snap.yaw);
 
     // Session first, with a pending window (the teleport is detached): like `enter`.
     state::with_sessions(|s| {
@@ -372,7 +378,7 @@ async fn transfer_inside(
             Session {
                 jar: jar_id,
                 pos: dest,
-                yaw: snap.yaw,
+                yaw,
                 pitch: snap.pitch,
                 pending_until: Some(now.saturating_add(ENTRY_PENDING_TICKS)),
             },
@@ -383,7 +389,7 @@ async fn transfer_inside(
     let interior_world = world::world_name();
     // `policy::teleport`: get_world_by_name + get_id + teleport.
     stats.host_calls = stats.host_calls.saturating_add(TELEPORT_CALLS);
-    if !policy::teleport_exact(server, &player, &interior_world, dest, snap.yaw, snap.pitch).await {
+    if !policy::teleport_exact(server, &player, &interior_world, dest, yaw, snap.pitch).await {
         state::with_sessions(|s| {
             s.remove(snap.id);
         });
@@ -411,10 +417,11 @@ async fn transfer_outside(
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(snap.id)) else {
         return;
     };
-    let velocity = velocity.or_else(|| read_velocity_of(&player, stats));
+    // Plan 19 §2.6: velocity and yaw are turned into the outside frame (R).
+    let velocity = velocity.or_else(|| read_velocity_of(&player, stats)).map(|v| rec.rotation().apply_vec3(v));
 
     let (world_name, dest, yaw, pitch) = if rec.placed() {
-        let (Some(door), Some(door_block)) = (rec.door(), rec.door_block()) else {
+        let (Some(door), Some(door_block)) = (rec.outside_door_face(), rec.outside_door_block()) else {
             return;
         };
         let Some(dest) = outside_destination(door, door_block, PLAYER_WIDTH, true) else {
@@ -431,7 +438,7 @@ async fn transfer_outside(
             state::with_transfer(|t| t.cooldowns.mark(snap.id, now));
             return;
         };
-        (rec.world().to_owned(), dest, snap.yaw, snap.pitch)
+        (rec.world().to_owned(), dest, rec.rotation().apply_yaw(snap.yaw), snap.pitch)
     } else {
         // A carried jar has no door to walk out of. Java threw the player out next to the carrier
         // (spec03 §B.8); the owner decided that an occupant stays locked inside and watches the

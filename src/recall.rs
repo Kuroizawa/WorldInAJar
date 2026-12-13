@@ -144,7 +144,7 @@ pub async fn retrieve(server: &Server, player: &Player, jar_id: JarId) -> Result
     report.epoch = bumped.unwrap_or(rec.epoch());
     let names = lore::visible_occupant_names(server, jar_id);
     let name = state::with_repo(|r| r.name(jar_id).map(str::to_owned)).flatten();
-    let assembly = rec.assembly().clone();
+    let assembly = rec.interior_assembly().clone();
     let scale = rec.scale();
     let make = || items::make_jar(Some(jar_id), &assembly, scale, &names, name.as_deref());
     player.set_inventory_item(slot, Some(make().await)).await;
@@ -508,7 +508,7 @@ pub fn apply_remove_entity(world: &World, uuid_hex: &str, attempts: u32) -> Defe
 /// chunk is replaced by air now, glass in an unloaded chunk (or in a world that is not loaded)
 /// by a deferred `ClearBlocksIf { only_if: glass }`. Non-glass blocks are never touched.
 async fn clear_footprint(server: &Server, rec: &JarRecord) {
-    let cells = footprint_cells(rec.outside_origin(), rec.assembly());
+    let cells = footprint_cells(rec.outside_origin(), rec.outside_assembly());
     match crate::worlds::by_key(server, rec.world()) {
         Some(w) => listener::break_::clear_glass_positions(&w, rec.world(), cells).await,
         None => {

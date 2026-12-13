@@ -25,6 +25,11 @@ use std::collections::HashSet;
 /// Current `pending_ops.json` schema version.
 pub const PENDING_OPS_VERSION: i64 = 1;
 
+/// Schema version written when a record of the journal is turned (plan 19): a plugin that does
+/// not know `rotation` refuses the journal instead of completing the operation with unturned
+/// records. Journals without a turned record keep version 1, so 1.3.0 can still read them.
+pub const PENDING_OPS_VERSION_ROTATED: i64 = 2;
+
 /// The records and offsets of one structural operation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OpData {
@@ -108,6 +113,21 @@ pub struct OldCellPlan {
 }
 
 impl PendingOpRecord {
+    /// Every record the operation carries.
+    #[must_use]
+    pub fn records(&self) -> Vec<&JarRecord> {
+        match &self.data {
+            OpData::Attach { target, combined, source, .. } => {
+                let mut v = vec![target, combined];
+                if let Some(s) = source {
+                    v.push(s);
+                }
+                v
+            }
+            OpData::Detach { old, remaining, detached, .. } => vec![old, remaining, detached],
+        }
+    }
+
     /// Jar ids that must stay reserved (no place/break/enter) while the operation runs.
     #[must_use]
     pub fn reserved_ids(&self) -> Vec<JarId> {
@@ -175,14 +195,14 @@ impl PendingOpRecord {
                     cell: target.cell(),
                     geo: geo(target),
                     offset_cells: *target_offset,
-                    cells: target.assembly().cells().to_vec(),
+                    cells: target.interior_assembly().cells().to_vec(),
                 }];
                 if let Some(src) = source {
                     sources.push(SourcePlan {
                         cell: src.cell(),
                         geo: geo(src),
                         offset_cells: *source_offset,
-                        cells: src.assembly().cells().to_vec(),
+                        cells: src.interior_assembly().cells().to_vec(),
                     });
                 }
                 vec![ComposePlan {
@@ -235,7 +255,7 @@ impl PendingOpRecord {
                         jar: combined.id(),
                         new_geo: geo(combined),
                         offset_cells: *target_offset,
-                        cells: target.assembly().cells().iter().copied().collect::<HashSet<_>>(),
+                        cells: target.interior_assembly().cells().iter().copied().collect::<HashSet<_>>(),
                     }],
                 }];
                 if let Some(src) = source {
@@ -247,7 +267,7 @@ impl PendingOpRecord {
                             jar: combined.id(),
                             new_geo: geo(combined),
                             offset_cells: *source_offset,
-                            cells: src.assembly().cells().iter().copied().collect::<HashSet<_>>(),
+                            cells: src.interior_assembly().cells().iter().copied().collect::<HashSet<_>>(),
                         }],
                     });
                 }
@@ -284,7 +304,7 @@ impl PendingOpRecord {
 
 /// `old = new - offset`: the cells (old coordinates) that moved into `new` with `offset`.
 fn old_cells_of(new: &JarRecord, offset: [i32; 3]) -> Vec<Cell> {
-    new.assembly()
+    new.interior_assembly()
         .cells()
         .iter()
         .map(|c| {
@@ -350,7 +370,9 @@ impl PendingOps {
     #[must_use]
     pub fn to_json(&self) -> String {
         let mut root = Map::new();
-        root.insert("version".to_owned(), Value::from(PENDING_OPS_VERSION));
+        let rotated = self.ops.iter().any(|o| o.records().iter().any(|r| !r.rotation().is_identity()));
+        let version = if rotated { PENDING_OPS_VERSION_ROTATED } else { PENDING_OPS_VERSION };
+        root.insert("version".to_owned(), Value::from(version));
         root.insert(
             "ops".to_owned(),
             Value::Array(self.ops.iter().map(op_to_value).collect()),
@@ -372,9 +394,9 @@ impl PendingOps {
             .get("version")
             .and_then(Value::as_i64)
             .ok_or_else(|| CoreError::Parse("pending_ops.json is missing integer 'version'".to_owned()))?;
-        if version != PENDING_OPS_VERSION {
+        if version != PENDING_OPS_VERSION && version != PENDING_OPS_VERSION_ROTATED {
             return Err(CoreError::Parse(format!(
-                "Unsupported pending_ops.json version: {version} (supported: {PENDING_OPS_VERSION})"
+                "Unsupported pending_ops.json version: {version} (supported: {PENDING_OPS_VERSION}, {PENDING_OPS_VERSION_ROTATED})"
             )));
         }
         let mut out = Self::new();
@@ -571,6 +593,25 @@ mod tests {
     }
 
     #[test]
+    fn a_turned_record_writes_version_2_and_roundtrips() {
+        use crate::rotation::Rotation;
+        let mut j = PendingOps::new();
+        j.add(detach_op());
+        assert!(j.to_json().contains("\"version\": 1"), "unturned journals stay readable by 1.3.0");
+        let mut op = attach_op();
+        if let OpData::Attach { combined, .. } = &mut op.data {
+            *combined = combined.clone().with_rotation(Rotation::from_quarter_turns(3), Some(Face::West)).expect("turn");
+        }
+        j.add(op);
+        let text = j.to_json();
+        assert!(text.contains("\"version\": 2"), "{text}");
+        let back = PendingOps::from_json(&text).expect("parse");
+        assert_eq!(back, j);
+        let turned = back.ops().iter().flat_map(PendingOpRecord::records).find(|r| !r.rotation().is_identity());
+        assert_eq!(turned.map(|r| (r.rotation().quarter_turns(), r.front())), Some((3, Some(Face::West))));
+    }
+
+    #[test]
     fn blank_attach_has_no_source() {
         let mut op = attach_op();
         if let OpData::Attach { source, .. } = &mut op.data {
@@ -605,7 +646,7 @@ mod tests {
         assert!(PendingOps::from_json("nope").is_err());
         assert!(PendingOps::from_json("[]").is_err());
         assert!(PendingOps::from_json(r#"{"ops":[]}"#).is_err());
-        assert!(PendingOps::from_json(r#"{"version":2,"ops":[]}"#).is_err());
+        assert!(PendingOps::from_json(r#"{"version":3,"ops":[]}"#).is_err());
         assert!(PendingOps::from_json(r#"{"version":1,"ops":{}}"#).is_err());
         assert!(PendingOps::from_json(r#"{"version":1,"ops":[{"op":1,"kind":"bogus"}]}"#).is_err());
         assert!(PendingOps::from_json(r#"{"version":1,"ops":[3]}"#).is_err());

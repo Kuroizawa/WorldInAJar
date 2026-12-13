@@ -23,6 +23,13 @@
 //! * **Lifecycle**: [`forget`] (pick-up, delete, combine, detach) deletes the file; [`on_refresh`]
 //!   drops a cache whose placement changed and asks for a new capture.
 //!
+//! * **Frames (plan 19)**: everything in the cache is in the **outside frame** (offsets from the
+//!   jar origin, the outside assembly's floor cells, light per offset) and its key holds the
+//!   outside assembly. A jar placed again at the same spot with another rotation keeps a valid
+//!   cache when its outside shape is the same (the interior scene turns the samples when it
+//!   draws them) and gets a new key, hence a new capture, when the shape changed; a restart in
+//!   between changes nothing.
+//!
 //! No viewers, no wanted or dirty jar and nothing unsaved: [`tick`] returns after two cheap checks
 //! (zero host calls, no allocation).
 
@@ -232,7 +239,7 @@ pub fn transport_block(world: &str, pos: [i32; 3]) {
     let radius = cfg.preview.interior.outside_radius;
     let hits: Vec<JarId> = state::with_repo(|r| {
         r.jars_in_world(world)
-            .filter(|j| j.placed() && sample_box_contains(j.outside_origin(), j.assembly(), radius, pos))
+            .filter(|j| j.placed() && sample_box_contains(j.outside_origin(), j.outside_assembly(), radius, pos))
             .map(JarRecord::id)
             .collect()
     })
@@ -262,7 +269,7 @@ pub fn on_refresh(jar: JarId) {
         rec.outside_origin(),
         cfg.preview.interior.outside_radius,
         rec.scale(),
-        rec.assembly(),
+        rec.outside_assembly(),
     );
     let stale = state::with_outside(|o| o.cache.key_of(jar).is_some_and(|k| k != key)).unwrap_or(false);
     if stale {
@@ -469,7 +476,7 @@ pub fn cached_area(server: &Server, rec: &JarRecord) -> Option<CachedArea> {
     let min_y = world.get_min_y();
     drop(world);
     count_host(2);
-    let params = interior::make_params(&cfg, rec.world(), rec.outside_origin(), rec.scale(), rec.assembly(), min_y);
+    let params = interior::make_params(&cfg, rec.world(), rec.outside_origin(), rec.scale(), rec.outside_assembly(), min_y);
     let offsets = Arc::clone(&params.offsets);
     let radius = params.radius;
     let scale = params.scale;
@@ -480,7 +487,7 @@ pub fn cached_area(server: &Server, rec: &JarRecord) -> Option<CachedArea> {
         origin: rec.outside_origin(),
         radius,
         scale,
-        size: [rec.assembly().width(), rec.assembly().height(), rec.assembly().depth()],
+        size: [rec.outside_assembly().width(), rec.outside_assembly().height(), rec.outside_assembly().depth()],
         key,
         entries: job.offsets().len().saturating_add(job.floor_len()),
     };
@@ -691,7 +698,7 @@ fn begin(server: &Server, cfg: &wiaj_core::config::Config, jar: JarId, now: u64)
         return;
     };
     let min_y = world.get_min_y();
-    let params = interior::make_params(cfg, rec.world(), rec.outside_origin(), rec.scale(), rec.assembly(), min_y);
+    let params = interior::make_params(cfg, rec.world(), rec.outside_origin(), rec.scale(), rec.outside_assembly(), min_y);
     let radius = params.radius;
     let scale = params.scale;
     let key = params.key;
@@ -703,7 +710,7 @@ fn begin(server: &Server, cfg: &wiaj_core::config::Config, jar: JarId, now: u64)
         origin: rec.outside_origin(),
         radius,
         scale,
-        size: [rec.assembly().width(), rec.assembly().height(), rec.assembly().depth()],
+        size: [rec.outside_assembly().width(), rec.outside_assembly().height(), rec.outside_assembly().depth()],
         key,
         entries: job.offsets().len().saturating_add(job.floor_len()),
     };

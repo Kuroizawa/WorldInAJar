@@ -109,6 +109,10 @@ impl CombinationPlanner {
     /// Contact cells are tried in ascending `(y, z, x)` order. Candidates that overlap, overflow,
     /// obstruct `target`'s portal face, or exceed any configured size limit are skipped.
     ///
+    /// Plan 19: everything here is in the **outside frame**: the target's outside assembly and
+    /// outside portal, and `source_assembly` as it would stand turned by the target's rotation
+    /// (see [`turned_source_assembly`]).
+    ///
     /// Java: `CombinationPlanner.attachmentCandidates`.
     #[allow(clippy::too_many_arguments)]
     #[must_use]
@@ -149,9 +153,10 @@ impl CombinationPlanner {
                 .wrapping_add(face.mod_z())
                 .wrapping_sub(contact.z);
 
+            let target_outside = target.outside_assembly();
             let mut global_parts =
-                Vec::with_capacity(target.parts().len() + source_assembly.parts().len());
-            for &part in target.parts() {
+                Vec::with_capacity(target_outside.parts().len() + source_assembly.parts().len());
+            for &part in target_outside.parts() {
                 global_parts.push(part.translated(target.x(), target.y(), target.z()));
             }
             for &part in source_assembly.parts() {
@@ -166,10 +171,9 @@ impl CombinationPlanner {
                 continue;
             };
 
-            if let Some(door) = target.door() {
-                let portal_x = target.x().wrapping_add(target.door_x());
-                let portal_y = target.y().wrapping_add(target.door_y());
-                let portal_z = target.z().wrapping_add(target.door_z());
+            if let (Some(door), Some([portal_x, portal_y, portal_z])) =
+                (target.outside_door_face(), target.outside_door_block())
+            {
                 if global.contains(
                     portal_x.wrapping_add(door.mod_x()),
                     portal_y,
@@ -204,6 +208,9 @@ impl CombinationPlanner {
 
     /// Plans detachment of the part occupying local cell `(cell_x, cell_y, cell_z)` in `old_jar`.
     ///
+    /// Plan 19: entirely in the **interior frame** (the clicked cell is an interior-assembly
+    /// cell; shifts, cells and portals of the plan are interior-frame values).
+    ///
     /// Returns `Ok(None)` when the cell is not in `old_jar` or when `old_jar` has only one part.
     ///
     /// Java: `CombinationPlanner.detach`.
@@ -213,17 +220,17 @@ impl CombinationPlanner {
         cell_y: i32,
         cell_z: i32,
     ) -> Result<Option<DetachmentPlan>, CoreError> {
-        let Some(detached_part) = old_jar.assembly().part_at(cell_x, cell_y, cell_z) else {
+        let Some(detached_part) = old_jar.interior_assembly().part_at(cell_x, cell_y, cell_z) else {
             return Ok(None);
         };
-        if old_jar.parts().len() <= 1 {
+        if old_jar.interior_parts().len() <= 1 {
             return Ok(None);
         }
 
-        let Some(pos) = old_jar.parts().iter().position(|p| *p == detached_part) else {
+        let Some(pos) = old_jar.interior_parts().iter().position(|p| *p == detached_part) else {
             return Ok(None);
         };
-        let mut remaining_parts = old_jar.parts().to_vec();
+        let mut remaining_parts = old_jar.interior_parts().to_vec();
         remaining_parts.remove(pos);
         if remaining_parts.is_empty() {
             return Ok(None);
@@ -252,24 +259,20 @@ impl CombinationPlanner {
             }
         }
         let mut remaining_cells: HashSet<Cell> =
-            old_jar.assembly().cells().iter().copied().collect();
+            old_jar.interior_assembly().cells().iter().copied().collect();
         for c in &detached_cells {
             remaining_cells.remove(c);
         }
 
         let portal_detached = old_jar.has_portal()
-            && detached_cells.contains(&Cell::new(
-                old_jar.door_x(),
-                old_jar.door_y(),
-                old_jar.door_z(),
-            ));
+            && detached_cells.contains(&old_jar.interior_door_cell());
         let remaining_portal = if old_jar.has_portal() && !portal_detached {
-            old_jar.door()
+            old_jar.interior_door_face()
         } else {
             None
         };
         let detached_portal = if portal_detached {
-            old_jar.door()
+            old_jar.interior_door_face()
         } else {
             None
         };
@@ -277,9 +280,9 @@ impl CombinationPlanner {
         let (remaining_portal_x, remaining_portal_y, remaining_portal_z) =
             if remaining_portal.is_some() {
                 (
-                    old_jar.door_x().wrapping_sub(shift_x),
-                    old_jar.door_y().wrapping_sub(shift_y),
-                    old_jar.door_z().wrapping_sub(shift_z),
+                    old_jar.interior_door_x().wrapping_sub(shift_x),
+                    old_jar.interior_door_y().wrapping_sub(shift_y),
+                    old_jar.interior_door_z().wrapping_sub(shift_z),
                 )
             } else {
                 (0, 0, 0)
@@ -288,9 +291,9 @@ impl CombinationPlanner {
         let (detached_portal_x, detached_portal_y, detached_portal_z) =
             if detached_portal.is_some() {
                 (
-                    old_jar.door_x().wrapping_sub(detached_part.x()),
-                    old_jar.door_y().wrapping_sub(detached_part.y()),
-                    old_jar.door_z().wrapping_sub(detached_part.z()),
+                    old_jar.interior_door_x().wrapping_sub(detached_part.x()),
+                    old_jar.interior_door_y().wrapping_sub(detached_part.y()),
+                    old_jar.interior_door_z().wrapping_sub(detached_part.z()),
                 )
             } else {
                 (0, 0, 0)
@@ -327,6 +330,10 @@ impl CombinationPlanner {
 /// - Otherwise `(None, [0, 0, 0], false)`; the source's portal side, if any, is returned to the
 ///   player by the caller.
 ///
+/// Plan 19: **outside frame** (the target's outside portal; the source portal turned by the
+/// target's rotation, as the source stands in the candidate). [`interior_attachment`] turns the
+/// result into the interior frame.
+///
 /// Java: `JarListener.applyAttachment` steps 3 and 10 (`sourcePortalAdopted`).
 #[must_use]
 pub fn combined_portal(
@@ -336,23 +343,27 @@ pub fn combined_portal(
 ) -> (Option<Face>, [i32; 3], bool) {
     let global = candidate.global();
     let min = [global.min_x(), global.min_y(), global.min_z()];
-    if let Some(face) = target.door() {
+    if let (Some(face), Some(block)) = (target.outside_door_face(), target.outside_door_block()) {
         return (
             Some(face),
             [
-                target.x().wrapping_add(target.door_x()).wrapping_sub(min[0]),
-                target.y().wrapping_add(target.door_y()).wrapping_sub(min[1]),
-                target.z().wrapping_add(target.door_z()).wrapping_sub(min[2]),
+                block[0].wrapping_sub(min[0]),
+                block[1].wrapping_sub(min[1]),
+                block[2].wrapping_sub(min[2]),
             ],
             false,
         );
     }
     if let Some(src) = source
-        && let Some(face) = src.door()
+        && let Some(src_face) = src.interior_door_face()
     {
-        let gx = candidate.source_origin_x().wrapping_add(src.door_x());
-        let gy = candidate.source_origin_y().wrapping_add(src.door_y());
-        let gz = candidate.source_origin_z().wrapping_add(src.door_z());
+        // The source stands turned by the target's rotation (plan 19 §2.7).
+        let q = target.rotation();
+        let face = q.apply_face(src_face);
+        let cell = q.apply_cell(src.interior_assembly(), src.interior_door_cell());
+        let gx = candidate.source_origin_x().wrapping_add(cell.x);
+        let gy = candidate.source_origin_y().wrapping_add(cell.y);
+        let gz = candidate.source_origin_z().wrapping_add(cell.z);
         let front_covered = global.contains(
             gx.wrapping_add(face.mod_x()),
             gy,
@@ -402,6 +413,160 @@ pub fn attachment_offsets(target: &JarRecord, candidate: &AttachmentCandidate) -
             candidate.source_origin_z().wrapping_sub(min[2]),
         ],
     }
+}
+
+/// The assembly `source_interior` as it stands outside when attached to `target`: turned by
+/// the target's rotation (plan 19 §2.7, "the held jar takes the placed jar's rotation").
+pub fn turned_source_assembly(
+    target: &JarRecord,
+    source_interior: &JarAssembly,
+) -> Result<JarAssembly, CoreError> {
+    target.rotation().apply_assembly(&source_interior.normalized()?)
+}
+
+/// An attachment converted into the **interior frame** of the combined jar (plan 19 §2.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InteriorAttachment {
+    /// Outside-world block of the combined footprint's minimum corner (the record origin).
+    pub outside_min: [i32; 3],
+    /// Combined assembly in the interior frame (normalised); turned by the target's rotation it
+    /// is the outside footprint.
+    pub assembly: JarAssembly,
+    /// Portal face of the combined jar in the interior frame.
+    pub portal: Option<Face>,
+    /// Portal cell of the combined jar in the interior assembly.
+    pub portal_cell: [i32; 3],
+    /// Whether the source's portal was adopted.
+    pub adopted: bool,
+    /// Interior-frame cell offset of the target's interior assembly inside the combined one.
+    pub target_offset: [i32; 3],
+    /// Interior-frame cell offset of the source's interior assembly inside the combined one.
+    pub source_offset: [i32; 3],
+}
+
+/// Converts `candidate` (outside frame, planned with the target's outside assembly and the source
+/// turned by the target's rotation) into the interior frame of the combined jar: the combined
+/// assembly, portal and both compose offsets go through `R⁻¹`. The contents of both jars are only
+/// translated (`R⁻¹ · R = id` for the source, which stood turned by the same `R`).
+///
+/// `source_interior` is the source's interior assembly (normalised; a blank item's assembly).
+pub fn interior_attachment(
+    target: &JarRecord,
+    source: Option<&JarRecord>,
+    source_interior: &JarAssembly,
+    candidate: &AttachmentCandidate,
+) -> Result<InteriorAttachment, CoreError> {
+    let q = target.rotation();
+    let inv = q.inverse();
+    let global = candidate.global();
+    let min = [global.min_x(), global.min_y(), global.min_z()];
+    let outside = global.normalized()?;
+    let assembly = inv.apply_assembly(&outside)?;
+    let (face, cell, adopted) = combined_portal(target, source, candidate);
+    let to_interior = |c: Cell| inv.apply_cell(&outside, c);
+
+    // A cell `c` of an interior assembly `a` standing at outside block `origin` (with rotation
+    // `q`) lands on combined interior cell `R⁻¹(q(c) + origin − min)`; the difference to `c` is
+    // the same for every cell (a pure translation).
+    let offset_of = |a: &JarAssembly, origin: [i32; 3]| -> Result<[i32; 3], CoreError> {
+        let mut found: Option<[i32; 3]> = None;
+        for &c in a.cells() {
+            let turned = q.apply_cell(a, c);
+            let combined = to_interior(Cell::new(
+                turned.x.wrapping_add(origin[0]).wrapping_sub(min[0]),
+                turned.y.wrapping_add(origin[1]).wrapping_sub(min[1]),
+                turned.z.wrapping_add(origin[2]).wrapping_sub(min[2]),
+            ));
+            let off = [
+                combined.x.wrapping_sub(c.x),
+                combined.y.wrapping_sub(c.y),
+                combined.z.wrapping_sub(c.z),
+            ];
+            match found {
+                None => found = Some(off),
+                Some(prev) if prev != off => {
+                    return Err(CoreError::InvalidArgument(
+                        "attachment is not a translation in the interior frame".to_owned(),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        found.ok_or_else(|| CoreError::InvalidArgument("empty assembly".to_owned()))
+    };
+    let source_norm = source_interior.normalized()?;
+    let target_offset = offset_of(
+        target.interior_assembly(),
+        [target.x(), target.y(), target.z()],
+    )?;
+    let source_offset = offset_of(
+        &source_norm,
+        [
+            candidate.source_origin_x(),
+            candidate.source_origin_y(),
+            candidate.source_origin_z(),
+        ],
+    )?;
+    let (portal, portal_cell) = match face {
+        Some(f) => {
+            let c = to_interior(Cell::new(cell[0], cell[1], cell[2]));
+            (Some(inv.apply_face(f)), [c.x, c.y, c.z])
+        }
+        None => (None, cell),
+    };
+    Ok(InteriorAttachment {
+        outside_min: min,
+        assembly,
+        portal,
+        portal_cell,
+        adopted,
+        target_offset,
+        source_offset,
+    })
+}
+
+/// Outside block of interior cell `cell` of placed jar `jar` (the turned cell at the record
+/// origin, plan 19).
+#[must_use]
+pub fn outside_block_of_cell(jar: &JarRecord, cell: Cell) -> [i32; 3] {
+    let c = jar.rotation().apply_cell(jar.interior_assembly(), cell);
+    [
+        jar.x().wrapping_add(c.x),
+        jar.y().wrapping_add(c.y),
+        jar.z().wrapping_add(c.z),
+    ]
+}
+
+/// Interior cell of `jar` whose outside block is `pos` (plan 19), or `None` if `pos` is not part
+/// of the jar's footprint.
+#[must_use]
+pub fn interior_cell_at(jar: &JarRecord, pos: [i32; 3]) -> Option<Cell> {
+    let outside = jar.outside_assembly();
+    let c = Cell::new(
+        pos[0].wrapping_sub(jar.x()),
+        pos[1].wrapping_sub(jar.y()),
+        pos[2].wrapping_sub(jar.z()),
+    );
+    if !outside.contains(c.x, c.y, c.z) {
+        return None;
+    }
+    Some(jar.rotation().inverse().apply_cell(outside, c))
+}
+
+/// Minimum outside block (the record origin of a jar made of them) of the interior cells `cells`
+/// of placed jar `jar`, `None` for no cells (plan 19: detach keeps the rotation, so a part's
+/// footprint is where its cells stand now).
+pub fn outside_min_of_cells<'a>(
+    jar: &JarRecord,
+    cells: impl IntoIterator<Item = &'a Cell>,
+) -> Option<[i32; 3]> {
+    cells.into_iter().fold(None, |acc: Option<[i32; 3]>, &c| {
+        let b = outside_block_of_cell(jar, c);
+        Some(match acc {
+            None => b,
+            Some(m) => [m[0].min(b[0]), m[1].min(b[1]), m[2].min(b[2])],
+        })
+    })
 }
 
 #[cfg(test)]
@@ -710,7 +875,7 @@ mod tests {
             target.y(),
             target.z(),
             Face::East,
-            source.assembly(),
+            source.interior_assembly(),
             9,
             320,
             256,
@@ -765,7 +930,7 @@ mod tests {
             64,
             10,
             Face::West,
-            source.assembly(),
+            source.interior_assembly(),
             9,
             320,
             256,
@@ -906,5 +1071,201 @@ mod tests {
         );
         assert!(c3.len() <= 729);
         assert!(c3.is_empty());
+    }
+}
+
+/// Plan 19 matrix rows 7, 11 and 12: attach and detach on turned jars.
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    use crate::ids::JarId;
+    use crate::rotation::Rotation;
+    use std::collections::BTreeSet;
+
+    const ALL_FACES: [Face; 6] = [Face::North, Face::East, Face::South, Face::West, Face::Up, Face::Down];
+
+    fn rec(id: u128, [x, y, z]: [i32; 3], parts: Vec<JarPart>, door: Option<(Face, [i32; 3])>, q: Rotation) -> JarRecord {
+        let (face, cell) = door.map_or((None, [0, 0, 0]), |(f, c)| (Some(f), c));
+        JarRecord::new(JarId::from_u128(id), None, "world", x, y, z, face, cell[0], cell[1], cell[2], 0, 16, parts, true)
+            .and_then(|r| r.with_rotation(q, Some(Face::North)))
+            .expect("record")
+    }
+
+    /// The L shape `(0,0,0) (1,0,0) (0,0,1)` with its portal on the south side of `(1,0,0)`.
+    fn l_target(q: Rotation, portal: bool) -> JarRecord {
+        let parts = vec![JarPart::new(0, 0, 0, 2, 1, 1).unwrap(), JarPart::new(0, 0, 1, 1, 1, 1).unwrap()];
+        rec(1, [10, 64, 20], parts, portal.then_some((Face::South, [1, 0, 0])), q)
+    }
+
+    /// A 1×1×2 bar with its portal on the east side of `(0,0,1)`.
+    fn bar_source(portal: bool) -> JarRecord {
+        rec(2, [0, 70, 0], vec![JarPart::new(0, 0, 0, 1, 1, 2).unwrap()], portal.then_some((Face::East, [0, 0, 1])), Rotation::IDENTITY)
+    }
+
+    fn outside_blocks(jar: &JarRecord) -> BTreeSet<[i32; 3]> {
+        jar.interior_assembly().cells().iter().map(|&c| outside_block_of_cell(jar, c)).collect()
+    }
+
+    #[test]
+    fn a_turned_l_jar_has_its_footprint_part_lookup_and_portal_where_the_turn_puts_them() {
+        for q in Rotation::ALL {
+            let jar = l_target(q, true);
+            let blocks = outside_blocks(&jar);
+            assert_eq!(blocks.len(), 3);
+            // Footprint = the outside assembly at the record origin.
+            let footprint: BTreeSet<[i32; 3]> =
+                jar.outside_assembly().cells().iter().map(|c| [jar.x() + c.x, jar.y() + c.y, jar.z() + c.z]).collect();
+            assert_eq!(blocks, footprint, "q {q:?}");
+            for &c in jar.interior_assembly().cells() {
+                assert_eq!(interior_cell_at(&jar, outside_block_of_cell(&jar, c)), Some(c));
+            }
+            assert_eq!(interior_cell_at(&jar, [jar.x() - 1, jar.y(), jar.z()]), None);
+            // The portal: outside face R(door) at the turned cell, its front block free.
+            let face = jar.outside_door_face().expect("portal");
+            assert_eq!(face, q.apply_face(Face::South));
+            let block = jar.outside_door_block().expect("portal");
+            assert_eq!(block, outside_block_of_cell(&jar, Cell::new(1, 0, 0)));
+            assert!(!blocks.contains(&[block[0] + face.mod_x(), block[1], block[2] + face.mod_z()]));
+        }
+    }
+
+    /// Builds the combined record the way `attach.rs` does.
+    fn combined_record(target: &JarRecord, ia: &InteriorAttachment) -> JarRecord {
+        let door = ia.portal.map(|f| (f, ia.portal_cell));
+        rec(1, ia.outside_min, ia.assembly.parts().to_vec(), door, target.rotation())
+    }
+
+    #[test]
+    fn attaching_to_a_turned_jar_keeps_both_interiors_and_the_outside_footprint() {
+        let mut checked = 0;
+        for q in Rotation::ALL {
+            for face in ALL_FACES {
+                for (target_portal, source_portal) in [(true, true), (false, true), (false, false)] {
+                    let target = l_target(q, target_portal);
+                    let source = bar_source(source_portal);
+                    let turned = turned_source_assembly(&target, source.interior_assembly()).expect("turn");
+                    // Click every outside block of the target whose `face` side is exposed.
+                    let blocks = outside_blocks(&target);
+                    for b in &blocks {
+                        let next = [b[0] + face.mod_x(), b[1] + face.mod_y(), b[2] + face.mod_z()];
+                        if blocks.contains(&next) {
+                            continue;
+                        }
+                        let candidates =
+                            CombinationPlanner::attachment_candidates(&target, b[0], b[1], b[2], face, &turned, 9, 320, 256);
+                        for cand in &candidates {
+                            let ia = interior_attachment(&target, Some(&source), source.interior_assembly(), cand)
+                                .expect("pure translation");
+                            let combined = combined_record(&target, &ia);
+                            // Outside: the combined jar stands exactly on the candidate's blocks.
+                            let global: BTreeSet<[i32; 3]> =
+                                cand.global().cells().iter().map(|c| [c.x, c.y, c.z]).collect();
+                            assert_eq!(outside_blocks(&combined), global, "q {q:?} face {face:?}");
+                            // Interior of the target: every cell keeps its outside block.
+                            for &c in target.interior_assembly().cells() {
+                                let moved = Cell::new(c.x + ia.target_offset[0], c.y + ia.target_offset[1], c.z + ia.target_offset[2]);
+                                assert!(combined.interior_assembly().contains(moved.x, moved.y, moved.z));
+                                assert_eq!(outside_block_of_cell(&combined, moved), outside_block_of_cell(&target, c));
+                            }
+                            // Interior of the source: unturned, only translated; it stands where
+                            // the candidate put its turned shape.
+                            for &c in source.interior_assembly().cells() {
+                                let moved = Cell::new(c.x + ia.source_offset[0], c.y + ia.source_offset[1], c.z + ia.source_offset[2]);
+                                let t = q.apply_cell(source.interior_assembly(), c);
+                                let at = [cand.source_origin_x() + t.x, cand.source_origin_y() + t.y, cand.source_origin_z() + t.z];
+                                assert_eq!(outside_block_of_cell(&combined, moved), at);
+                            }
+                            // Portal: the target's is kept where it was; otherwise the source's
+                            // is adopted turned by R, or there is none.
+                            if target_portal {
+                                assert!(!ia.adopted);
+                                assert_eq!(combined.outside_door_face(), target.outside_door_face());
+                                assert_eq!(combined.outside_door_block(), target.outside_door_block());
+                            } else if ia.adopted {
+                                assert!(source_portal);
+                                assert_eq!(combined.outside_door_face(), Some(q.apply_face(Face::East)));
+                                let t = q.apply_cell(source.interior_assembly(), Cell::new(0, 0, 1));
+                                let at = [cand.source_origin_x() + t.x, cand.source_origin_y() + t.y, cand.source_origin_z() + t.z];
+                                assert_eq!(combined.outside_door_block(), Some(at));
+                            } else {
+                                assert_eq!(combined.interior_door_face(), None);
+                            }
+                            assert_eq!(combined.rotation(), q);
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "only {checked} attachments checked");
+    }
+
+    #[test]
+    fn detaching_from_a_turned_jar_keeps_every_cell_where_it_stands() {
+        for q in Rotation::ALL {
+            let old = l_target(q, true);
+            for &clicked in old.interior_assembly().cells() {
+                let Some(plan) = CombinationPlanner::detach(&old, clicked.x, clicked.y, clicked.z).expect("plan") else {
+                    continue;
+                };
+                let rem_min = outside_min_of_cells(&old, &plan.remaining_cells).expect("cells");
+                let det_min = outside_min_of_cells(&old, &plan.detached_cells).expect("cells");
+                let remaining_door = plan.remaining_portal.map(|f| (f, [plan.remaining_portal_x, plan.remaining_portal_y, plan.remaining_portal_z]));
+                let detached_door = plan.detached_portal.map(|f| (f, [plan.detached_portal_x, plan.detached_portal_y, plan.detached_portal_z]));
+                let remaining = rec(1, rem_min, plan.remaining.parts().to_vec(), remaining_door, q);
+                let detached = rec(3, det_min, plan.detached.parts().to_vec(), detached_door, q);
+                assert_eq!(rem_min[1], 64);
+                for &c in &plan.remaining_cells {
+                    let local = Cell::new(c.x - plan.shift_x, c.y - plan.shift_y, c.z - plan.shift_z);
+                    assert_eq!(outside_block_of_cell(&remaining, local), outside_block_of_cell(&old, c), "q {q:?}");
+                }
+                let p = plan.detached_part;
+                for &c in &plan.detached_cells {
+                    let local = Cell::new(c.x - p.x(), c.y - p.y(), c.z - p.z());
+                    assert_eq!(outside_block_of_cell(&detached, local), outside_block_of_cell(&old, c), "q {q:?}");
+                }
+                // The portal side stays on the same outside face and block.
+                let kept = if plan.remaining_portal.is_some() { &remaining } else { &detached };
+                assert_eq!(kept.outside_door_face(), old.outside_door_face());
+                assert_eq!(kept.outside_door_block(), old.outside_door_block());
+            }
+        }
+    }
+
+    #[test]
+    fn a_portal_installed_on_a_turned_jar_appears_on_the_clicked_outside_face() {
+        // Row 9 (interact.rs `install_portal`): validated on the outside assembly, stored as
+        // `(interior_cell_at(block), R⁻¹(face))`.
+        let mut installed = 0;
+        for q in Rotation::ALL {
+            let jar = l_target(q, false);
+            let blocks = outside_blocks(&jar);
+            for b in &blocks {
+                for face in [Face::North, Face::East, Face::South, Face::West] {
+                    if blocks.contains(&[b[0] + face.mod_x(), b[1], b[2] + face.mod_z()]) {
+                        continue;
+                    }
+                    let cell = interior_cell_at(&jar, *b).expect("own block");
+                    let stored = q.inverse().apply_face(face);
+                    let with = rec(1, [jar.x(), jar.y(), jar.z()], jar.interior_parts().to_vec(), Some((stored, [cell.x, cell.y, cell.z])), q);
+                    assert_eq!(with.outside_door_face(), Some(face), "q {q:?}");
+                    assert_eq!(with.outside_door_block(), Some(*b));
+                    installed += 1;
+                }
+            }
+        }
+        // The L has 8 exposed horizontal faces in every orientation.
+        assert_eq!(installed, 4 * 8);
+    }
+
+    #[test]
+    fn the_detached_front_is_the_side_facing_the_detaching_player() {
+        // detach.rs: `front = R⁻¹(facing)`; placing it again shows that side to the placer.
+        for q in Rotation::ALL {
+            for facing in [Face::North, Face::East, Face::South, Face::West] {
+                let front = crate::interaction::broken_front(q, facing).expect("horizontal");
+                assert_eq!(q.apply_face(front), facing);
+            }
+        }
     }
 }

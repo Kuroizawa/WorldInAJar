@@ -109,7 +109,7 @@ pub fn run_shell(server: &Server, player: &pumpkin_plugin_api::Player) {
     }
     info!(
         "SELFTEST OK shell_live cells={} chunks={checked} unloaded={unloaded} reads={reads} materialized={} legacy={} jar={} cell={}",
-        jar.assembly().cells().len(),
+        jar.interior_assembly().cells().len(),
         mat_rt::cell_fully_materialized(jar.cell(), &geo),
         mat_rt::is_legacy(jar.cell()),
         jar.id(),

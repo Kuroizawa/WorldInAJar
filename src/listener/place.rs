@@ -19,6 +19,7 @@ use wiaj_core::face::Face;
 use wiaj_core::interaction::{footprint_cells, placement_origin};
 use wiaj_core::item_codec::JarClass;
 use wiaj_core::record::JarRecord;
+use wiaj_core::rotation::Rotation;
 
 use crate::interior::palette;
 use crate::listener::no_physics_flags;
@@ -149,27 +150,47 @@ async fn handle_glass(server: &Server, mut event: BlockPlaceEvent) -> BlockPlace
         return event;
     }
 
-    // Step 7: the record wins over the item's own data.
+    // Step 7: the record wins over the item's own data (interior frame).
     if let Some(jar) = existing_jar.as_ref() {
-        assembly = jar.assembly().clone();
+        assembly = jar.interior_assembly().clone();
         scale = jar.scale();
     }
 
-    // Step 8: placement origin (the placed block becomes the minimal (y, z, x) cell).
-    let origin = placement_origin(&assembly, placed_pos);
+    // Step 10 (moved before the footprint, plan 19 §2.3): the side that faces the placing player
+    // (outside frame); a carried jar is turned so that its remembered front faces it. Decided
+    // here, stored only when the placement succeeds.
+    let facing = Face::from_yaw(event.player.get_yaw()).opposite();
+    let rotation = match existing_jar.as_ref() {
+        Some(jar) if !jar.placed() => wiaj_core::interaction::placement_rotation(
+            jar.rotation(),
+            jar.front(),
+            facing,
+            state::config().jar.rotate_on_place,
+        ),
+        // A new record (blank item, unknown id, creative copy): unturned, portal toward the placer.
+        _ => Rotation::IDENTITY,
+    };
+    let Ok(outside_assembly) = rotation.apply_assembly(&assembly) else {
+        event.cancelled = true;
+        text::send_player(&event.player, msg::INVALID_ASSEMBLY);
+        return event;
+    };
 
-    // Step 9: footprint must fit (height, loaded chunks, free of blocks and of other jars).
-    if !can_place_footprint(&world, &world_name, origin, &assembly, placed_pos) {
+    // Step 8: placement origin (the placed block becomes the minimal (y, z, x) cell of the
+    // outside assembly).
+    let origin = placement_origin(&outside_assembly, placed_pos);
+
+    // Step 9: footprint must fit (height, loaded chunks, free of blocks and of other jars), by
+    // the turned shape.
+    if !can_place_footprint(&world, &world_name, origin, &outside_assembly, placed_pos) {
         event.cancelled = true;
         text::send_player(
             &event.player,
-            &msg::not_enough_space(assembly.width(), assembly.height(), assembly.depth()),
+            &msg::not_enough_space(outside_assembly.width(), outside_assembly.height(), outside_assembly.depth()),
         );
         return event;
     }
-
-    // Step 10: the portal faces the placing player.
-    let door = Face::from_yaw(event.player.get_yaw()).opposite();
+    let door = facing;
 
     // Step 11 (stale sweep): step 9 already rejects any footprint that overlaps a placed record
     // (including `placed_pos`), so there is never a stale record at the placed block here.
@@ -185,7 +206,7 @@ async fn handle_glass(server: &Server, mut event: BlockPlaceEvent) -> BlockPlace
 
     let placed_jar = match existing_jar {
         Some(ref jar) if !jar.placed() => {
-            let Ok(moved) = jar.moved_to(&world_name, origin[0], origin[1], origin[2], Some(door))
+            let Ok(moved) = jar.moved_to(&world_name, origin[0], origin[1], origin[2], rotation)
             else {
                 event.cancelled = true;
                 text::send_player(&event.player, msg::STORAGE_UNAVAILABLE);
@@ -242,9 +263,11 @@ async fn handle_glass(server: &Server, mut event: BlockPlaceEvent) -> BlockPlace
     // Step 15: confirmation (event stays uncancelled so the host places the block).
     text::send_player(&event.player, msg::JAR_PLACED);
     debug!(
-        "jar {} placed in {world_name} at {origin:?} door={}",
+        "jar {} placed in {world_name} at {origin:?} facing={} rotation={} front={:?}",
         placed_jar.id(),
-        door.name()
+        door.name(),
+        placed_jar.rotation(),
+        placed_jar.front()
     );
     event
 }
@@ -336,7 +359,7 @@ fn can_place_footprint(
 /// `placeFootprint(jar, GLASS)` (spec03 §A.3 step 13).
 async fn place_footprint(world: &World, world_name: &str, jar: &JarRecord, skip: Option<[i32; 3]>) {
     let glass = palette::glass_state_id();
-    for pos in footprint_cells(jar.outside_origin(), jar.assembly()) {
+    for pos in footprint_cells(jar.outside_origin(), jar.outside_assembly()) {
         if Some(pos) != skip
             && let Some(id) = glass
             && world.is_chunk_loaded(pos[0] >> 4, pos[2] >> 4)

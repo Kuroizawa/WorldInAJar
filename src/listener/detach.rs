@@ -12,7 +12,8 @@
 
 use pumpkin_plugin_api::{Player, Server};
 use tracing::{debug, warn};
-use wiaj_core::planner::{CombinationPlanner, DetachmentPlan};
+use wiaj_core::face::Face;
+use wiaj_core::planner::{self, CombinationPlanner, DetachmentPlan};
 use wiaj_core::record::JarRecord;
 use wiaj_core::relocate::RelocTarget;
 
@@ -39,13 +40,12 @@ pub async fn detach_part(server: &Server, player: Option<&Player>, jar: &JarReco
         }
     };
 
-    // 1
-    let origin = jar.outside_origin();
-    let cell = [
-        pos[0].wrapping_sub(origin[0]),
-        pos[1].wrapping_sub(origin[1]),
-        pos[2].wrapping_sub(origin[2]),
-    ];
+    // 1 (plan 19: the broken block is an outside block; the plan works on interior cells)
+    let Some(clicked_cell) = planner::interior_cell_at(jar, pos) else {
+        fail(None).await;
+        return;
+    };
+    let cell = [clicked_cell.x, clicked_cell.y, clicked_cell.z];
     // 2
     if !hooks::reserve(jar.id(), None) {
         fail(Some(msg::JAR_ALREADY_BEING_CHANGED)).await;
@@ -83,13 +83,27 @@ pub async fn detach_part(server: &Server, player: Option<&Player>, jar: &JarReco
     // carried jar with a new id and a new cell, owned by the old jar's owner.
     let part = plan.detached_part;
     let detached_id = state::random_jar_id(); // host call: never inside the repository lock
+    // Plan 19 §2.7: both jars keep the rotation, so each footprint is where its cells stand now.
+    let (Some(remaining_origin), Some(detached_origin)) = (
+        planner::outside_min_of_cells(jar, &plan.remaining_cells),
+        planner::outside_min_of_cells(jar, &plan.detached_cells),
+    ) else {
+        hooks::release(jar.id(), None);
+        fail(None).await;
+        return;
+    };
+    // The detached part's front faces the detaching player (interior frame).
+    let detached_front = match player {
+        Some(p) => Some(jar.rotation().inverse().apply_face(Face::from_yaw(p.get_yaw()).opposite())),
+        None => jar.front(),
+    };
     let created = state::with_repo(|r| {
         let remaining = r.replace_in_new_cell(
             jar,
             jar.world(),
-            origin[0].wrapping_add(plan.shift_x),
-            origin[1].wrapping_add(plan.shift_y),
-            origin[2].wrapping_add(plan.shift_z),
+            remaining_origin[0],
+            remaining_origin[1],
+            remaining_origin[2],
             plan.remaining_portal,
             plan.remaining_portal_x,
             plan.remaining_portal_y,
@@ -97,20 +111,26 @@ pub async fn detach_part(server: &Server, player: Option<&Player>, jar: &JarReco
             &plan.remaining,
             true,
         )?;
-        let detached = r.create_carried(
-            detached_id,
-            jar.owner(),
-            jar.world(),
-            origin[0].wrapping_add(part.x()),
-            origin[1].wrapping_add(part.y()),
-            origin[2].wrapping_add(part.z()),
-            plan.detached_portal,
-            plan.detached_portal_x,
-            plan.detached_portal_y,
-            plan.detached_portal_z,
-            jar.scale(),
-            &plan.detached,
-        );
+        let detached = r
+            .create_carried(
+                detached_id,
+                jar.owner(),
+                jar.world(),
+                detached_origin[0],
+                detached_origin[1],
+                detached_origin[2],
+                plan.detached_portal,
+                plan.detached_portal_x,
+                plan.detached_portal_y,
+                plan.detached_portal_z,
+                jar.scale(),
+                &plan.detached,
+            )
+            .and_then(|d| d.with_rotation(jar.rotation(), detached_front))
+            .map(|d| {
+                r.put(d.clone());
+                d
+            });
         match detached {
             Ok(d) => Ok((remaining, d)),
             Err(e) => {
@@ -233,13 +253,7 @@ pub async fn detach_part(server: &Server, player: Option<&Player>, jar: &JarReco
     clear_glass_positions(
         &world,
         jar.world(),
-        plan.detached_cells.iter().map(|c| {
-            [
-                origin[0].wrapping_add(c.x),
-                origin[1].wrapping_add(c.y),
-                origin[2].wrapping_add(c.z),
-            ]
-        }),
+        plan.detached_cells.iter().map(|&c| planner::outside_block_of_cell(jar, c)),
     ).await;
     // Step 5.
     hooks::preview::remove(jar.id());
@@ -252,7 +266,7 @@ pub async fn detach_part(server: &Server, player: Option<&Player>, jar: &JarReco
         f64::from(pos[2]) + 0.5,
     ];
     let item_id = detached.id();
-    let item_assembly = detached.assembly().clone();
+    let item_assembly = detached.interior_assembly().clone();
     let item_scale = detached.scale();
     drop::drop_or_fallback(server, player, jar.world(), drop_pos, true, async move || {
         items::make_jar(Some(item_id), &item_assembly, item_scale, &[], None).await

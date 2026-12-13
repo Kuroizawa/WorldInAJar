@@ -170,7 +170,15 @@ impl ContentEntities {
 /// The entity of a content display whose block-local placement maps through `map` (block-local
 /// point to translation) and whose scale is multiplied by `u`.
 #[must_use]
-pub fn entity(pos: [f64; 3], d: &ContentDisplay, map: &dyn Fn([f64; 3]) -> [f32; 3], u: f64) -> EntityData {
+/// `turn` (plan 19) is composed with the display's own left rotation (`map` already turns the
+/// position).
+pub fn entity(
+    pos: [f64; 3],
+    d: &ContentDisplay,
+    map: &dyn Fn([f64; 3]) -> [f32; 3],
+    u: f64,
+    turn: wiaj_core::rotation::Rotation,
+) -> EntityData {
     let translation = map(d.point);
     let scale = [(d.scale[0] * u) as f32, (d.scale[1] * u) as f32, (d.scale[2] * u) as f32];
     let (kind, payload, state) = match &d.payload {
@@ -185,7 +193,7 @@ pub fn entity(pos: [f64; 3], d: &ContentDisplay, map: &dyn Fn([f64; 3]) -> [f32;
         inset_translation: translation,
         scale,
         light: d.light,
-        rotation: d.rotation,
+        rotation: turn.compose_quaternion(d.rotation),
         argb: 0,
         payload,
     }

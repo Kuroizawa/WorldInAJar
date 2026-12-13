@@ -20,7 +20,7 @@ use wiaj_core::repo::JarRepository;
 use wiaj_core::sessions::Session;
 use wiaj_core::snapshot::Snapshot;
 use wiaj_core::transfer::{
-    InteriorDoor, PLAYER_HEIGHT, PLAYER_WIDTH, exterior_scan_box, inside_destination,
+    InteriorDoor, PLAYER_HEIGHT, PLAYER_WIDTH, inside_destination,
     outside_destination, within_exterior_window, within_interior_window,
 };
 
@@ -81,31 +81,40 @@ fn first_world_name(server: &Server) -> Result<String, String> {
 pub fn check_transfer_geometry() -> Result<(), String> {
     let layout = world::active_layout();
     let single = JarAssembly::single();
+    // Plan 19: every door face on an unturned and on turned jars (interior door inside, turned
+    // door outside).
     for door in Face::HORIZONTAL {
-        let rec = record(JarId::from_u128(ID_WALK), CELL_WALK, Some(door), &single, true, "world|minecraft:overworld")?;
+        for q in wiaj_core::rotation::Rotation::ALL {
+        let rec = record(JarId::from_u128(ID_WALK), CELL_WALK, Some(door), &single, true, "world|minecraft:overworld")?
+            .with_rotation(q, None)
+            .map_err(|e| e.to_string())?;
         let cell = CellLayout::cell(rec.cell(), layout.stride, layout.gap, layout.base_y);
         let d = InteriorDoor {
-            door,
+            door: rec.interior_door_face().ok_or("no interior door")?,
             cell_min: [cell.min_x, cell.min_y, cell.min_z],
-            door_cell: [rec.door_x(), rec.door_y(), rec.door_z()],
+            door_cell: [rec.interior_door_x(), rec.interior_door_y(), rec.interior_door_z()],
             scale: rec.scale(),
         };
         let geo = CellGeo::from_record_with_layout(&rec, layout.stride, layout.gap, layout.base_y);
         let inside = inside_destination(&d, Some(PLAYER_WIDTH), true).ok_or("no inside destination")?;
         if !geo.contains(inside[0], inside[1], inside[2]) {
-            return Err(format!("{door:?}: inside destination {inside:?} is not inside the jar"));
+            return Err(format!("{door:?} q={q}: inside destination {inside:?} is not inside the jar"));
         }
         if !within_interior_window(&d, inside, PLAYER_WIDTH, PLAYER_HEIGHT) {
-            return Err(format!("{door:?}: inside destination is not in the interior approach window"));
+            return Err(format!("{door:?} q={q}: inside destination is not in the interior approach window"));
         }
-        let block = rec.door_block().ok_or("no door block")?;
-        let outside = outside_destination(door, block, PLAYER_WIDTH, true).ok_or("no outside destination")?;
-        if !within_exterior_window(door, block, outside, PLAYER_WIDTH, PLAYER_HEIGHT) {
-            return Err(format!("{door:?}: outside destination is not in the exterior approach window"));
+        let (out_face, block, scan) =
+            crate::transfer::items::exterior_door_of(&rec).ok_or("no exterior door")?;
+        if out_face != q.apply_face(door) {
+            return Err(format!("{door:?} q={q}: outside door {out_face:?} is not the turned door"));
         }
-        let scan = exterior_scan_box(rec.outside_origin(), rec.width(), rec.height(), rec.depth());
+        let outside = outside_destination(out_face, block, PLAYER_WIDTH, true).ok_or("no outside destination")?;
+        if !within_exterior_window(out_face, block, outside, PLAYER_WIDTH, PLAYER_HEIGHT) {
+            return Err(format!("{door:?} q={q}: outside destination is not in the exterior approach window"));
+        }
         if !wiaj_core::transfer::box_contains(scan, outside) {
-            return Err(format!("{door:?}: outside destination is outside the scan box"));
+            return Err(format!("{door:?} q={q}: outside destination is outside the scan box"));
+        }
         }
     }
     Ok(())
@@ -142,7 +151,9 @@ pub fn check_portal_spatial_index() -> Result<(), String> {
                 repo.remove(*id);
             }
             _ => {
-                repo.put(rec.moved_to("world|minecraft:overworld", 500, 70, 500, Some(Face::East)).map_err(|e| e.to_string())?);
+                // Plan 19: a turned placement (the footprint index uses the outside assembly).
+                let q = wiaj_core::rotation::Rotation::from_quarter_turns(i32::try_from(n).unwrap_or(0));
+                repo.put(rec.moved_to("world|minecraft:overworld", 500, 70, 500, q).map_err(|e| e.to_string())?);
             }
         }
         if !repo.portal_index_is_consistent() {

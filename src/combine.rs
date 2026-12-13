@@ -313,7 +313,7 @@ async fn relocate_occupants(server: &Server, op: &PendingOp) {
         r.by_id(op.fallback).map(|rec| {
             (
                 CellGeo::from_record_with_layout(rec, layout.stride, layout.gap, layout.base_y),
-                DoorInfo::from_record(rec),
+                DoorInfo::interior(rec),
             )
         })
     })

@@ -11,13 +11,20 @@ use crate::error::CoreError;
 use crate::face::Face;
 use crate::ids::{JarId, PlayerId};
 use crate::lore::cmp_case_insensitive;
+use crate::rotation::Rotation;
 use crate::record::{JarRecord, RespawnPoint};
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// Current `jars.json` schema version.
+/// `jars.json` schema version written while no jar is turned (readable by 1.3.0 and older,
+/// which ignore the plan 19 fields `rotation` and `front`).
 pub const REPO_SCHEMA_VERSION: i64 = 1;
+
+/// `jars.json` schema version written as soon as one jar has a rotation other than 0 (plan 19).
+/// A plugin older than 1.4.0 refuses this version (it quarantines the file and allocates nothing)
+/// instead of loading turned jars as unturned ones, whose footprints it would get wrong.
+pub const REPO_SCHEMA_VERSION_ROTATED: i64 = 2;
 
 /// Result of parsing a `jars.json` document into a [`JarRepository`].
 #[derive(Clone, Debug, PartialEq)]
@@ -228,9 +235,9 @@ impl JarRepository {
             .ok_or_else(|| {
                 CoreError::Parse("jars.json is missing integer 'version' field".to_owned())
             })?;
-        if version != REPO_SCHEMA_VERSION {
+        if version != REPO_SCHEMA_VERSION && version != REPO_SCHEMA_VERSION_ROTATED {
             return Err(CoreError::Parse(format!(
-                "Unsupported jars.json version: {version} (supported: {REPO_SCHEMA_VERSION})"
+                "Unsupported jars.json version: {version} (supported: {REPO_SCHEMA_VERSION}, {REPO_SCHEMA_VERSION_ROTATED})"
             )));
         }
 
@@ -339,7 +346,9 @@ impl JarRepository {
     #[must_use]
     pub fn to_json(&self) -> String {
         let mut root = Map::new();
-        root.insert("version".to_owned(), Value::from(REPO_SCHEMA_VERSION));
+        let rotated = self.records.values().any(|r| !r.rotation().is_identity());
+        let version = if rotated { REPO_SCHEMA_VERSION_ROTATED } else { REPO_SCHEMA_VERSION };
+        root.insert("version".to_owned(), Value::from(version));
         root.insert("next_cell".to_owned(), Value::from(self.next_cell));
         if let Some(layout) = self.layout {
             let mut layout_obj = Map::new();
@@ -473,7 +482,9 @@ impl JarRepository {
             scale,
             normalized.parts().to_vec(),
             true,
-        )?;
+        )?
+        // Plan 19 §2.3: a new jar is unturned and its portal side is its front.
+        .with_rotation(Rotation::IDENTITY, Some(door).filter(|f| f.is_horizontal()))?;
         self.store_internal(record.clone());
         self.dirty = true;
         Ok(record)
@@ -524,7 +535,9 @@ impl JarRepository {
     }
 
     /// Replaces `previous` in a brand-new interior cell while preserving `id`, `owner`, `scale`,
-    /// and metadata (`name`, `last_holder`, `respawn`).
+    /// and metadata (`name`, `last_holder`, `respawn`), and the rotation and front of `previous`
+    /// (plan 19). `(x, y, z)` is the minimum corner of the outside footprint; `assembly` and the
+    /// portal are in the interior frame.
     ///
     /// Consumes a cell index before validating the new record (matching Java quirk §17 #22).
     ///
@@ -566,7 +579,9 @@ impl JarRepository {
             meta_source.last_holder(),
             meta_source.respawn(),
         )?
-        .with_epoch(meta_source.epoch());
+        .with_epoch(meta_source.epoch())
+        // Plan 19 §2.7: the new record keeps the rotation and front of `previous`.
+        .with_rotation(previous.rotation(), previous.front())?;
         self.store_internal(record.clone());
         self.dirty = true;
         Ok(record)
@@ -859,7 +874,7 @@ impl JarRepository {
                 continue;
             }
             for &record in records {
-                let near = record.assembly().cells().iter().any(|cell| {
+                let near = record.outside_assembly().cells().iter().any(|cell| {
                     let bx = record.x().wrapping_add(cell.x);
                     let by = record.y().wrapping_add(cell.y);
                     let bz = record.z().wrapping_add(cell.z);
@@ -1169,7 +1184,7 @@ impl JarRepository {
         }
         let world_id = self.intern_world(record.world());
         let id = record.id();
-        for &cell in record.assembly().cells() {
+        for &cell in record.outside_assembly().cells() {
             let key = (
                 world_id,
                 record.x().wrapping_add(cell.x),
@@ -1191,7 +1206,7 @@ impl JarRepository {
             return;
         };
         let id = record.id();
-        for &cell in record.assembly().cells() {
+        for &cell in record.outside_assembly().cells() {
             let key = (
                 world_id,
                 record.x().wrapping_add(cell.x),
@@ -1292,9 +1307,9 @@ fn viewer_chunk_range(record: &JarRecord, radius: f64) -> (i32, i32, i32, i32) {
 fn portal_chunk_range(record: &JarRecord) -> (i32, i32, i32, i32) {
     crate::transfer::exterior_scan_chunks(
         record.outside_origin(),
-        record.width(),
-        record.height(),
-        record.depth(),
+        record.outside_assembly().width(),
+        record.outside_assembly().height(),
+        record.outside_assembly().depth(),
     )
 }
 
@@ -1465,6 +1480,28 @@ fn parse_jar_record(value: &Value) -> Result<JarRecord, String> {
             .ok_or_else(|| "field 'epoch' must be a non-negative 32-bit integer".to_owned())?,
     };
 
+    // Plan 19: rotation (quarter turns, absent before 1.4.0 = 0) and front (absent = None).
+    let rotation = match obj.get("rotation") {
+        None | Some(Value::Null) => Rotation::IDENTITY,
+        Some(v) => v
+            .as_i64()
+            .and_then(Rotation::from_persisted)
+            .ok_or_else(|| "field 'rotation' must be an integer 0..=3".to_owned())?,
+    };
+    let front = match obj.get("front") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "field 'front' must be a face name or null".to_owned())?;
+            let face = Face::from_name(s).ok_or_else(|| format!("unknown front face '{s}'"))?;
+            if !face.is_horizontal() {
+                return Err(format!("front face '{s}' must be horizontal"));
+            }
+            Some(face)
+        }
+    };
+
     JarRecord::new_with_meta(
         id,
         owner,
@@ -1484,7 +1521,7 @@ fn parse_jar_record(value: &Value) -> Result<JarRecord, String> {
         last_holder,
         respawn,
     )
-    .map(|r| r.with_epoch(epoch))
+    .and_then(|r| r.with_epoch(epoch).with_rotation(rotation, front))
     .map_err(|e| e.to_string())
 }
 
@@ -1545,7 +1582,7 @@ fn record_to_json(record: &JarRecord) -> Value {
     obj.insert("x".to_owned(), Value::from(record.x()));
     obj.insert("y".to_owned(), Value::from(record.y()));
     obj.insert("z".to_owned(), Value::from(record.z()));
-    match record.door() {
+    match record.interior_door_face() {
         Some(face) => {
             obj.insert("door".to_owned(), Value::String(face.name().to_owned()));
         }
@@ -1553,14 +1590,14 @@ fn record_to_json(record: &JarRecord) -> Value {
             obj.insert("door".to_owned(), Value::Null);
         }
     }
-    obj.insert("door_x".to_owned(), Value::from(record.door_x()));
-    obj.insert("door_y".to_owned(), Value::from(record.door_y()));
-    obj.insert("door_z".to_owned(), Value::from(record.door_z()));
+    obj.insert("door_x".to_owned(), Value::from(record.interior_door_x()));
+    obj.insert("door_y".to_owned(), Value::from(record.interior_door_y()));
+    obj.insert("door_z".to_owned(), Value::from(record.interior_door_z()));
     obj.insert("cell".to_owned(), Value::from(record.cell()));
     obj.insert("scale".to_owned(), Value::from(record.scale()));
 
     let parts_json: Vec<Value> = record
-        .parts()
+        .interior_parts()
         .iter()
         .map(|p| {
             Value::Array(vec![
@@ -1587,6 +1624,13 @@ fn record_to_json(record: &JarRecord) -> Value {
     }
     if record.epoch() > 0 {
         obj.insert("epoch".to_owned(), Value::from(record.epoch()));
+    }
+    // Plan 19: written only when not the default, so unturned jars keep the 1.3.0 bytes.
+    if !record.rotation().is_identity() {
+        obj.insert("rotation".to_owned(), Value::from(record.rotation().quarter_turns()));
+    }
+    if let Some(front) = record.front() {
+        obj.insert("front".to_owned(), Value::String(front.name().to_owned()));
     }
     if let Some(respawn) = record.respawn() {
         let mut r = Map::new();
@@ -1640,7 +1684,7 @@ mod tests {
         assert_eq!(rec.epoch(), 2);
         // Every `with_*` / pickup / move keeps the epoch.
         assert_eq!(rec.picked_up().unwrap().epoch(), 2);
-        assert_eq!(rec.moved_to("world|minecraft:overworld", 5, 64, 5, None).unwrap().epoch(), 2);
+        assert_eq!(rec.moved_to("world|minecraft:overworld", 5, 64, 5, Rotation::IDENTITY).unwrap().epoch(), 2);
         assert_eq!(rec.with_name(Some("x".to_owned())).unwrap().epoch(), 2);
         assert_eq!(rec.with_last_holder(Some(pid(4))).unwrap().epoch(), 2);
         assert_eq!(rec.without_portal().unwrap().epoch(), 2);
@@ -1677,6 +1721,91 @@ mod tests {
         assert_eq!(old.len(), 0);
         let (plain, pid_) = epoch_test_repo();
         assert_eq!(JarRepository::from_json(&plain.to_json()).unwrap().repo.epoch(pid_), Some(0));
+    }
+
+    /// Plan 19 row 4: a `jars.json` exactly as 1.3.0 writes it (version 1, no `rotation`, no
+    /// `front`): an L-shaped placed jar and a carried single jar.
+    const FIXTURE_1_3_0: &str = r#"{
+  "version": 1,
+  "next_cell": 2,
+  "jars": [
+    {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "world": "minecraft:overworld",
+      "x": 10, "y": 64, "z": -3,
+      "door": "SOUTH", "door_x": 1, "door_y": 0, "door_z": 0,
+      "cell": 0, "scale": 16,
+      "parts": [[0, 0, 0, 2, 1, 1], [0, 0, 1, 1, 1, 1]],
+      "placed": true
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000002",
+      "world": "minecraft:overworld",
+      "x": 0, "y": 70, "z": 0,
+      "door": "EAST", "door_x": 0, "door_y": 0, "door_z": 0,
+      "cell": 1, "scale": 16,
+      "parts": [[0, 0, 0, 1, 1, 1]],
+      "placed": false
+    }
+  ]
+}"#;
+
+    #[test]
+    fn a_1_3_0_file_loads_unturned_without_a_front_and_saves_unchanged() {
+        use crate::rotation::Rotation;
+        let loaded = JarRepository::from_json(FIXTURE_1_3_0).expect("1.3.0 file");
+        assert!(loaded.skipped.is_empty(), "{:?}", loaded.skipped);
+        let repo = loaded.repo;
+        let l = repo.by_id(JarId::from_u128(1)).expect("L jar");
+        assert_eq!(l.rotation(), Rotation::IDENTITY);
+        assert_eq!(l.front(), None);
+        // Both frames coincide: the outside geometry is the interior geometry of 1.3.0.
+        assert_eq!(l.outside_assembly(), l.interior_assembly());
+        assert_eq!(l.outside_door_face(), Some(Face::South));
+        let c = l.interior_door_cell();
+        assert_eq!(l.outside_door_block(), Some([10 + c.x(), 64 + c.y(), -3 + c.z()]));
+        // Written back as version 1 without any plan-19 key.
+        let out = repo.to_json();
+        assert!(out.contains("\"version\": 1"), "{out}");
+        assert!(!out.contains("rotation") && !out.contains("front"), "{out}");
+        let again = JarRepository::from_json(&out).expect("reload").repo;
+        assert_eq!(again.to_json(), out);
+    }
+
+    #[test]
+    fn a_turned_jar_writes_version_2_and_round_trips_rotation_and_front() {
+        use crate::rotation::Rotation;
+        let mut repo = JarRepository::from_json(FIXTURE_1_3_0).expect("fixture").repo;
+        let id = JarId::from_u128(1);
+        let turned = repo
+            .by_id(id)
+            .cloned()
+            .expect("jar")
+            .with_rotation(Rotation::from_quarter_turns(1), Some(Face::West))
+            .expect("turn");
+        repo.put(turned);
+        let out = repo.to_json();
+        assert!(out.contains("\"version\": 2"), "{out}");
+        assert!(out.contains("\"rotation\": 1") && out.contains("\"front\": \"WEST\""), "{out}");
+        let back = JarRepository::from_json(&out).expect("v2").repo;
+        let r = back.by_id(id).expect("jar");
+        assert_eq!((r.rotation(), r.front()), (Rotation::from_quarter_turns(1), Some(Face::West)));
+        // The stored portal stays in the interior frame; outside it is R(door).
+        assert_eq!(r.interior_door_face(), Some(Face::South));
+        assert_eq!(r.outside_door_face(), Some(Face::West));
+        assert_eq!(back.to_json(), out);
+        // A front alone (new jar, q = 0) keeps version 1: 1.3.0 reads it and ignores the key.
+        let mut fresh = JarRepository::empty();
+        fresh
+            .create(JarId::from_u128(9), None, "minecraft:overworld", 0, 64, 0, Face::North, 16, &JarAssembly::single())
+            .expect("create");
+        let text = fresh.to_json();
+        assert!(text.contains("\"version\": 1") && text.contains("\"front\": \"NORTH\""), "{text}");
+        // Bad values are rejected per record (quarantined), never guessed.
+        let bad = out.replace("\"rotation\": 1", "\"rotation\": 7");
+        assert_eq!(JarRepository::from_json(&bad).expect("file").skipped.len(), 1);
+        let up = out.replace("\"front\": \"WEST\"", "\"front\": \"UP\"");
+        assert_eq!(JarRepository::from_json(&up).expect("file").skipped.len(), 1);
     }
 
     #[test]
@@ -1780,7 +1909,7 @@ mod tests {
             Err(CoreError::Parse(_))
         ));
         assert!(matches!(
-            JarRepository::from_json(r#"{"version": 2, "next_cell": 0, "jars": []}"#),
+            JarRepository::from_json(r#"{"version": 3, "next_cell": 0, "jars": []}"#),
             Err(CoreError::Parse(_))
         ));
         assert!(matches!(
@@ -2120,7 +2249,7 @@ mod tests {
                             let x = rng.range(4) as i32;
                             let y = rng.range(3) as i32;
                             let z = rng.range(4) as i32;
-                            rec.moved_to(w, x, y, z, None).unwrap()
+                            rec.moved_to(w, x, y, z, Rotation::IDENTITY).unwrap()
                         } else {
                             rec.picked_up().unwrap()
                         };
@@ -2148,15 +2277,15 @@ mod tests {
                             let nx = cand.global().min_x();
                             let ny = cand.global().min_y();
                             let nz = cand.global().min_z();
-                            let (door, dx, dy, dz) = if let Some(d) = rec.door() {
+                            let (door, dx, dy, dz) = if let Some(d) = rec.interior_door_face() {
                                 let shift_x = nx - rec.x();
                                 let shift_y = ny - rec.y();
                                 let shift_z = nz - rec.z();
                                 (
                                     Some(d),
-                                    rec.door_x() - shift_x,
-                                    rec.door_y() - shift_y,
-                                    rec.door_z() - shift_z,
+                                    rec.interior_door_x() - shift_x,
+                                    rec.interior_door_y() - shift_y,
+                                    rec.interior_door_z() - shift_z,
                                 )
                             } else {
                                 (None, 0, 0, 0)
@@ -2181,7 +2310,7 @@ mod tests {
                 3 if !active_ids.is_empty() => {
                     let id = active_ids[rng.range(active_ids.len())];
                     if let Some(rec) = repo.by_id(id).cloned() {
-                        let cells = rec.assembly().cells();
+                        let cells = rec.interior_assembly().cells();
                         let cell = cells[rng.range(cells.len())];
                         if let Ok(Some(plan)) =
                             CombinationPlanner::detach(&rec, cell.x, cell.y, cell.z)
@@ -2501,7 +2630,7 @@ mod tests {
         assert!(repo.portal_index_is_consistent());
 
         // placed again elsewhere (different chunk)
-        let moved = carried.moved_to("world|minecraft:overworld", 200, 64, -40, Some(Face::South)).expect("moved");
+        let moved = carried.moved_to("world|minecraft:overworld", 200, 64, -40, Rotation::IDENTITY).expect("moved");
         repo.put(moved.clone());
         assert!(repo.portal_index_is_consistent());
         assert!(repo.portal_jars_in_chunk("world|minecraft:overworld", 0, 1).is_empty());
@@ -2646,7 +2775,7 @@ mod tests {
         repo.put(carried.clone());
         assert!(repo.viewer_jars_in_chunk("world|minecraft:overworld", 0, 0).is_empty());
         assert!(repo.viewer_index_is_consistent());
-        let moved = carried.moved_to("world|minecraft:overworld", 200, 64, -40, Some(Face::South)).expect("moved");
+        let moved = carried.moved_to("world|minecraft:overworld", 200, 64, -40, Rotation::IDENTITY).expect("moved");
         repo.put(moved);
         assert!(repo.viewer_index_is_consistent());
         assert!(!repo.viewer_jars_in_chunk("world|minecraft:overworld", 12, -3).is_empty());

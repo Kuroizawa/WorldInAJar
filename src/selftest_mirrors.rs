@@ -195,7 +195,7 @@ pub fn check_interior_incremental() -> Result<(), String> {
                 light: wiaj_core::preview::interior::OutsideLight::default(),
                 ..InteriorScene::default()
             }
-            .items(32, size, &surfaces, &pl.facts, &wiaj_core::preview::LightPolicy::default())
+            .items(32, size, &surfaces, &pl.facts, &wiaj_core::preview::LightPolicy::default(), &wiaj_core::preview::interior::OutsideTurn::identity(&assembly))
         })
         .unwrap_or_default()
     };

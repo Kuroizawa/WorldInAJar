@@ -18,7 +18,6 @@ use pumpkin_plugin_api::item_stack::DataComponentValue;
 use pumpkin_plugin_api::world::BlockPos;
 use pumpkin_plugin_api::{ItemStack, Server};
 use tracing::debug;
-use wiaj_core::assembly::Cell;
 use wiaj_core::container_merge::{SlotOp, SlotView, effective_max, plan_insert};
 use wiaj_core::layout::CellLayout;
 use wiaj_core::portal_geometry::PortalAttachmentGeometry;
@@ -189,14 +188,15 @@ pub async fn insert_into_attached_hoppers(
     rec: &JarRecord,
     stack: ItemStack,
 ) -> (Option<ItemStack>, Option<[i32; 3]>) {
-    let Some(door) = rec.door() else {
+    // Interior frame: hoppers touch the inside of the portal wall as built.
+    let Some(door) = rec.interior_door_face() else {
         return (Some(stack), None);
     };
     let layout = world::active_layout();
     let cell = CellLayout::cell(rec.cell(), layout.stride, layout.gap, layout.base_y);
     let positions = match PortalAttachmentGeometry::touching_interior_face(
-        rec.assembly(),
-        Cell::new(rec.door_x(), rec.door_y(), rec.door_z()),
+        rec.interior_assembly(),
+        rec.interior_door_cell(),
         cell.min_x,
         cell.min_y,
         cell.min_z,

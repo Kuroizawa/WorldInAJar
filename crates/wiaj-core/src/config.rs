@@ -62,6 +62,11 @@ max-combined-size = 9
 # Minutes a player must continuously keep a jar item in their inventory before they become
 # its "last holder", allowing them to recall it later with /jar back.
 last-holder-minutes = 5
+# A jar remembers which of its sides faced the player who broke it and is turned (in quarter
+# turns) when placed again so that this side faces the placing player; its inside never changes.
+# false: a jar keeps the orientation it has (new jars still get their portal on the side facing
+# you). Applies at once (no /jar reload needed for jars placed afterwards).
+rotate-on-place = true
 
 # Isolation of jar interiors from the real world. Changes apply on /jar reload.
 [isolation]
@@ -364,6 +369,9 @@ pub struct JarConfig {
     /// use `0.05` = 3 s); a non-positive value is `1` like Java's clamp, a positive one is at
     /// least [`MIN_LAST_HOLDER_MINUTES`]. Read live at every scan, so `/jar reload` applies it.
     pub last_holder_minutes: f64,
+    /// Plan 19: turn a placed jar so that the side it was broken from faces the placer
+    /// (`jar.rotate-on-place`, default `true`). Port-only.
+    pub rotate_on_place: bool,
 }
 
 impl Default for JarConfig {
@@ -372,6 +380,7 @@ impl Default for JarConfig {
             scale: 8,
             max_combined_size: 9,
             last_holder_minutes: 5.0,
+            rotate_on_place: true,
         }
     }
 }
@@ -1077,6 +1086,9 @@ fn parse_jar(tbl: &Table, out: &mut JarConfig, warnings: &mut Vec<String>) {
                 let raw = parse_f64(v, "jar.last-holder-minutes", def.last_holder_minutes, warnings);
                 out.last_holder_minutes = clamp_last_holder_minutes(raw);
             }
+            "rotate-on-place" => {
+                out.rotate_on_place = parse_bool(v, "jar.rotate-on-place", def.rotate_on_place, warnings);
+            }
             other => warnings.push(format!("Unknown config key 'jar.{other}'; ignoring.")),
         }
     }
@@ -1709,7 +1721,17 @@ fn parse_performance(tbl: &Table, out: &mut PerformanceConfig, warnings: &mut Ve
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+
+    #[test]
+    fn rotate_on_place_defaults_on_and_parses() {
+        assert!(Config::default().jar.rotate_on_place);
+        assert!(!Config::from_toml("[jar]\nrotate-on-place = false").unwrap().0.jar.rotate_on_place);
+        let (cfg, warnings) = Config::from_toml("[jar]\nrotate-on-place = \"maybe\"").unwrap();
+        assert!(cfg.jar.rotate_on_place);
+        assert!(!warnings.is_empty());
+    }
 
     // Plan R10: DEFAULT_CONFIG_TOML parses to Config::default() with zero warnings
     #[test]

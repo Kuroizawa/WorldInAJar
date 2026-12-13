@@ -270,6 +270,87 @@ pub fn floor_transform(cell: [i32; 3], s: i32, size: [i32; 3]) -> ([f32; 3], [f3
     )
 }
 
+/// Plan 19 §2.8: how the outside world, sampled in the **outside frame** (offsets `d` from the
+/// jar origin, outside assembly), is drawn in the **interior frame** of a turned jar.
+///
+/// A point `p` (outside blocks from the origin block corner) is drawn at `s · R⁻¹(p − Dw/2)`
+/// relative to the interior centre ([`interior_center`]), `Dw` the size of the outside bounding
+/// box; every display gets the quaternion of `R⁻¹` composed with its own. Cells of the outside
+/// assembly map to cells of the interior assembly by `R⁻¹`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutsideTurn {
+    /// Interior → outside rotation `R` of the jar.
+    pub rotation: crate::rotation::Rotation,
+    /// The interior assembly (interior frame).
+    pub interior: JarAssembly,
+    /// The outside assembly (outside frame, `R` applied to `interior`).
+    pub outside: JarAssembly,
+}
+
+impl OutsideTurn {
+    /// The turn of `rec`.
+    #[must_use]
+    pub fn of_record(rec: &crate::record::JarRecord) -> Self {
+        Self {
+            rotation: rec.rotation(),
+            interior: rec.interior_assembly().clone(),
+            outside: rec.outside_assembly().clone(),
+        }
+    }
+
+    /// The identity turn over `assembly` (an unturned jar: both frames coincide).
+    #[must_use]
+    pub fn identity(assembly: &JarAssembly) -> Self {
+        Self {
+            rotation: crate::rotation::Rotation::IDENTITY,
+            interior: assembly.clone(),
+            outside: assembly.clone(),
+        }
+    }
+
+    /// Whether the frames coincide.
+    #[must_use]
+    pub const fn is_identity(&self) -> bool {
+        self.rotation.is_identity()
+    }
+
+    /// Translation (relative to the interior centre) of outside point `p` (outside blocks from
+    /// the origin block corner), at scale `s`.
+    #[must_use]
+    pub fn point(&self, p: [f64; 3], s: i32) -> [f32; 3] {
+        let sf = f64::from(s);
+        let o = &self.outside;
+        let rel = [
+            p[0] - f64::from(o.min_x()) - f64::from(o.width()) / 2.0,
+            p[1] - f64::from(o.min_y()) - f64::from(o.height()) / 2.0,
+            p[2] - f64::from(o.min_z()) - f64::from(o.depth()) / 2.0,
+        ];
+        let r = self.rotation.inverse().apply_vec3(rel);
+        [(r[0] * sf) as f32, (r[1] * sf) as f32, (r[2] * sf) as f32]
+    }
+
+    /// `(translation, left rotation)` of a display whose box in the outside frame starts at
+    /// `corner` (outside blocks from the origin corner) and whose own left rotation is `left`.
+    #[must_use]
+    pub fn display(&self, corner: [f64; 3], s: i32, left: [f32; 4]) -> ([f32; 3], [f32; 4]) {
+        (self.point(corner, s), self.rotation.inverse().compose_quaternion(left))
+    }
+
+    /// The interior-assembly cell of outside-assembly cell `c`.
+    #[must_use]
+    pub fn interior_cell(&self, c: [i32; 3]) -> [i32; 3] {
+        let r = self.rotation.inverse().apply_cell(&self.outside, crate::assembly::Cell::new(c[0], c[1], c[2]));
+        [r.x, r.y, r.z]
+    }
+
+    /// The outside-assembly cell of interior-assembly cell `c`.
+    #[must_use]
+    pub fn outside_cell(&self, c: [i32; 3]) -> [i32; 3] {
+        let r = self.rotation.apply_cell(&self.interior, crate::assembly::Cell::new(c[0], c[1], c[2]));
+        [r.x, r.y, r.z]
+    }
+}
+
 /// One wall of a cell, in the order surfaces are created (`WEST, EAST, DOWN, UP, NORTH, SOUTH`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Side {

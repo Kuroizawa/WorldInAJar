@@ -73,7 +73,7 @@ pub(crate) fn exit_wall_jar_at(pos: [i32; 3]) -> Option<JarRecord> {
             };
             let geo =
                 CellGeo::from_record_with_layout(rec, layout.stride, layout.gap, layout.base_y);
-            if geo.is_exit_wall(DoorInfo::from_record(rec), pos[0], pos[1], pos[2]) {
+            if geo.is_exit_wall(DoorInfo::interior(rec), pos[0], pos[1], pos[2]) {
                 return Some(rec.clone());
             }
         }

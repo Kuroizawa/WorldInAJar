@@ -173,7 +173,7 @@ pub async fn integrity_jar(server: &Server, jar_id: JarId) -> u32 {
 
     let mut repaired = 0u32;
     let mut chunk_cache: Option<((i32, i32), bool)> = None;
-    for pos in footprint_cells(rec.outside_origin(), rec.assembly()) {
+    for pos in footprint_cells(rec.outside_origin(), rec.outside_assembly()) {
         let chunk = (pos[0] >> 4, pos[2] >> 4);
         let loaded = match chunk_cache {
             Some((c, l)) if c == chunk => l,

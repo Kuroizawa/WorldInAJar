@@ -34,11 +34,12 @@ use pumpkin_plugin_api::uuid::Uuid;
 use pumpkin_plugin_api::world::EquipmentSlot;
 use pumpkin_plugin_api::{Attribute, Entity, EntityType, PersistentDataHolder, Player, Server};
 use tracing::{debug, error, info, warn};
+use wiaj_core::rotation::JarFrame;
 use wiaj_core::deferred::Action;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::interior_geo::CellGeo;
 use wiaj_core::preview::interior::{
-    clamp_render_scale, occupant_marker_pos, outside_marker_pos,
+    clamp_render_scale,
 };
 use wiaj_core::preview::mirror::{
     BodyPose, Dir, LABEL_RANGE, Look, LookChange, MAX_MOVES_PER_TICK, MIRROR_FIRE_TICKS, PROPS_REFRESH_TICKS, Pose,
@@ -504,14 +505,17 @@ struct Src {
     pose: Pose,
 }
 
+/// Plan 19 §2.8: through the jar frame, so a turned jar turns the marker's position and yaw;
+/// at rotation 0 this is exactly the old `occupant_marker_pos` / `outside_marker_pos`.
 fn map_pose(act: &Activity, src: Pose) -> Pose {
-    let pos = match act.dir {
-        Dir::Out => occupant_marker_pos(src.pos, act.cell_min, act.rec.outside_origin(), act.rec.scale()),
-        Dir::In => outside_marker_pos(src.pos, act.rec.outside_origin(), act.cell_min, act.rec.scale()),
+    let frame = JarFrame::of_record(&act.rec, act.cell_min);
+    let (pos, yaw) = match act.dir {
+        Dir::Out => (frame.to_outside(src.pos), frame.yaw_to_outside(src.yaw)),
+        Dir::In => (frame.to_interior(src.pos), frame.yaw_to_interior(src.yaw)),
     };
     Pose {
         pos,
-        yaw: src.yaw,
+        yaw,
         pitch: src.pitch,
     }
 }

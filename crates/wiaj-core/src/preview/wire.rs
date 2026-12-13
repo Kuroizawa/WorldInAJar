@@ -448,6 +448,9 @@ pub struct BlockDisplaySpec {
     pub scale: [f32; 3],
     /// Brightness override (Plan 17); `None` = the client's light at `pos` (Java behaviour).
     pub brightness: Option<Light>,
+    /// Left rotation `x, y, z, w` (plan 19: the quarter turn of a turned jar; identity is not
+    /// sent).
+    pub rotation: [f32; 4],
 }
 
 /// Fields of the *Add Entity* packet (`CSpawnEntity` of the plugin API).
@@ -511,6 +514,9 @@ pub fn block_display_metadata(spec: &BlockDisplaySpec) -> Vec<u8> {
     }
     if spec.scale != [1.0; 3] {
         w = w.vector3(index::SCALE, spec.scale);
+    }
+    if spec.rotation != [0.0, 0.0, 0.0, 1.0] {
+        w = w.quaternion(index::LEFT_ROTATION, spec.rotation);
     }
     if let Some(light) = spec.brightness {
         w = w.int(index::BRIGHTNESS, light.packed());
@@ -803,11 +809,34 @@ mod tests {
             translation: [0.25, 0.5, 0.75],
             scale: [0.5, 0.5, 0.5],
             brightness: None,
+            rotation: [0.0, 0.0, 0.0, 1.0],
         };
         let want: Vec<u8> = vec![
             0x05, 0x08, 0x01, //
             0x0B, 0x27, 0x3E, 0x80, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x3F, 0x40, 0x00, 0x00, //
             0x0C, 0x27, 0x3F, 0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, //
+            0x11, 0x03, 0x43, 0x00, 0x00, 0x00, //
+            0x17, 0x0E, 0x01, //
+            0xFF,
+        ];
+        assert_eq!(block_display_metadata(&spec), want);
+    }
+
+    /// Plan 19: a miniature block of a jar turned by two quarters carries `R_y(180)` =
+    /// `(0, 1, 0, 0)` as its left rotation (`0D 28 ...`), between scale and view range.
+    #[test]
+    fn golden_turned_block_display_metadata() {
+        let spec = BlockDisplaySpec {
+            pos: [0.0; 3],
+            state: 1,
+            translation: [0.0; 3],
+            scale: [1.0; 3],
+            brightness: None,
+            rotation: crate::rotation::Rotation::from_quarter_turns(2).quaternion(),
+        };
+        let want: Vec<u8> = vec![
+            0x05, 0x08, 0x01, //
+            0x0D, 0x28, 0x00, 0x00, 0x00, 0x00, 0x3F, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
             0x11, 0x03, 0x43, 0x00, 0x00, 0x00, //
             0x17, 0x0E, 0x01, //
             0xFF,
@@ -823,6 +852,7 @@ mod tests {
             translation: [0.0; 3],
             scale: [1.0; 3],
             brightness: None,
+            rotation: [0.0, 0.0, 0.0, 1.0],
         };
         assert_eq!(
             block_display_metadata(&spec),

@@ -124,15 +124,28 @@ fn floor_chunk(v: f64) -> i32 {
 /// The `InteriorDoor` of a jar record (`None` for a jar without a portal).
 #[must_use]
 pub fn interior_door_of(rec: &JarRecord) -> Option<InteriorDoor> {
-    let door = rec.door()?;
+    // Interior frame: the portal wall as built inside.
+    let door = rec.interior_door_face()?;
     let layout = world::active_layout();
     let cell = CellLayout::cell(rec.cell(), layout.stride, layout.gap, layout.base_y);
     Some(InteriorDoor {
         door,
         cell_min: [cell.min_x, cell.min_y, cell.min_z],
-        door_cell: [rec.door_x(), rec.door_y(), rec.door_z()],
+        door_cell: [rec.interior_door_x(), rec.interior_door_y(), rec.interior_door_z()],
         scale: rec.scale(),
     })
+}
+
+/// The outside door of a placed jar record: `(R(door), turned door block, exterior scan box)`
+/// (outside frame, plan 19).
+#[must_use]
+pub fn exterior_door_of(rec: &JarRecord) -> Option<(Face, [i32; 3], [f64; 6])> {
+    let outside = rec.outside_assembly();
+    Some((
+        rec.outside_door_face()?,
+        rec.outside_door_block()?,
+        exterior_scan_box(rec.outside_origin(), outside.width(), outside.height(), outside.depth()),
+    ))
 }
 
 /// Every door region that contains `pos` within `margin` blocks (scan boxes for exterior doors,
@@ -165,11 +178,7 @@ pub fn doors_near(world_name: &str, pos: [f64; 3], margin: f64) -> Vec<Door> {
             if !rec.placed() {
                 return None;
             }
-            Some((
-                rec.door()?,
-                rec.door_block()?,
-                exterior_scan_box(rec.outside_origin(), rec.width(), rec.height(), rec.depth()),
-            ))
+            exterior_door_of(rec)
         })
         .flatten();
         if let Some((door, door_block, scan_box)) = info
@@ -282,7 +291,7 @@ fn watched_doors(players: &[PlayerSnapshot]) -> Vec<Watched> {
                 Door::Exterior { jar, .. } => {
                     let Some(scan) = state::with_repo(|r| {
                         r.by_id(*jar)
-                            .map(|rec| exterior_scan_box(rec.outside_origin(), rec.width(), rec.height(), rec.depth()))
+                            .and_then(|rec| exterior_door_of(rec).map(|(_, _, scan)| scan))
                     })
                     .flatten() else {
                         continue;
@@ -439,7 +448,8 @@ async fn transfer_inside(
     };
     // From here on the stack exists only in memory: it must reach a hopper, the ground or the
     // persisted queue.
-    let velocity = clamp_arrival_velocity(velocity, d.door, true);
+    // Plan 19 §2.6: the velocity is turned into the interior frame (R⁻¹) before the clamp.
+    let velocity = clamp_arrival_velocity(rec.rotation().inverse().apply_vec3(velocity), d.door, true);
     let total = stack.get_count().await;
     let (remainder, used) = containers::insert_into_attached_hoppers(server, &rec, stack).await;
     let left = match remainder.as_ref() {
@@ -477,7 +487,7 @@ async fn transfer_outside(
         return false;
     };
     if rec.placed() {
-        let (Some(door), Some(door_block)) = (rec.door(), rec.door_block()) else {
+        let (Some(door), Some(door_block)) = (rec.outside_door_face(), rec.outside_door_block()) else {
             return false;
         };
         let Some(dest) = outside_destination(door, door_block, ITEM_WIDTH, false) else {
@@ -491,7 +501,8 @@ async fn transfer_outside(
         let Some(stack) = take_original(entity, id, calls) else {
             return false;
         };
-        let velocity = clamp_arrival_velocity(velocity, door, false);
+        // Plan 19 §2.6: the velocity is turned into the outside frame (R).
+        let velocity = clamp_arrival_velocity(rec.rotation().apply_vec3(velocity), door, false);
         deliver_drop(server, rec.world(), dest, stack, Some(velocity), moving, now).await;
         debug!("item entity {id} left jar {from_jar}");
         return true;

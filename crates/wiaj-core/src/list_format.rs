@@ -26,16 +26,26 @@ pub fn format_list_entry(record: &JarRecord) -> String {
         None => "null".to_owned(),
     };
     let state = if record.placed() { "placed" } else { "item" };
-    let portal = match record.door() {
+    // Plan 19: a placed jar prints its portal as seen outside (turned cell and face); a carried
+    // jar has no outside, so its portal is printed in the interior frame.
+    let (door_face, door_cell) = if record.placed() {
+        (record.outside_door_face(), record.outside_door_cell())
+    } else {
+        (record.interior_door_face(), record.interior_door_cell())
+    };
+    let portal = match door_face {
         Some(face) => format!(
             "{},{},{},{}",
-            record.door_x(),
-            record.door_y(),
-            record.door_z(),
+            door_cell.x(),
+            door_cell.y(),
+            door_cell.z(),
             face
         ),
         None => "none".to_owned(),
     };
+    // The size of the footprint as it stands (outside frame; the interior one while carried
+    // is the same shape turned).
+    let size = if record.placed() { record.outside_assembly() } else { record.interior_assembly() };
     out.push_str(&format!(
         " §7owner={owner} state={state} outside={}:{},{},{} cell={} scale={} size={}x{}x{} parts={} portal={portal}",
         crate::world_key::display_name(record.world()),
@@ -44,11 +54,17 @@ pub fn format_list_entry(record: &JarRecord) -> String {
         record.z(),
         record.cell(),
         record.scale(),
-        record.width(),
-        record.height(),
-        record.depth(),
-        record.parts().len(),
+        size.width(),
+        size.height(),
+        size.depth(),
+        record.interior_parts().len(),
     ));
+    if !record.rotation().is_identity() || record.front().is_some() {
+        out.push_str(&format!(" rotation={}", record.rotation()));
+        if let Some(front) = record.front() {
+            out.push_str(&format!(" front={front}"));
+        }
+    }
     out
 }
 

@@ -917,11 +917,27 @@ async fn transfer_mob(
         return false;
     };
     // The copy never leaves with a velocity that points back at the door it arrives through.
-    let (face, arriving_inside) = match door {
-        Door::Exterior { door, .. } => (*door, true),
-        Door::Interior { door, .. } => (door.door, false),
+    // Plan 19 §2.6: the velocity is turned into the destination's frame first (in: R⁻¹, out: R)
+    // and clamped against the destination door in that frame.
+    let (jar_id, arriving_inside) = match door {
+        Door::Exterior { jar, .. } => (*jar, true),
+        Door::Interior { jar, .. } => (*jar, false),
     };
-    cap.props.velocity = wiaj_core::transfer::clamp_arrival_velocity(cap.props.velocity, face, arriving_inside);
+    let Some((rotation, interior_face, outside_face)) = state::with_repo(|r| {
+        r.by_id(jar_id).map(|rec| (rec.rotation(), rec.interior_door_face(), rec.outside_door_face()))
+    })
+    .flatten() else {
+        return false;
+    };
+    let (velocity, face) = if arriving_inside {
+        (rotation.inverse().apply_vec3(cap.props.velocity), interior_face)
+    } else {
+        (rotation.apply_vec3(cap.props.velocity), outside_face)
+    };
+    cap.props.velocity = match face {
+        Some(face) => wiaj_core::transfer::clamp_arrival_velocity(velocity, face, arriving_inside),
+        None => velocity,
+    };
     let ok = recreate(ctx, entity, cap, &dest, stats).await;
     if ok {
         debug!("mob {type_key} went through a portal to {} {:?}", dest.world, dest.pos);
@@ -962,14 +978,15 @@ fn destination(server: &Server, entity: &Entity, door: &Door, width: f64, stats:
             Some(Dest {
                 world: world::world_name(),
                 pos,
-                yaw,
+                // Plan 19 §2.6: yaw into the interior frame.
+                yaw: rec.rotation().inverse().apply_yaw(yaw),
                 pitch,
             })
         }
         Door::Interior { jar, .. } => {
             let rec = state::with_repo(|r| r.by_id(*jar).cloned()).flatten()?;
             if rec.placed() {
-                let (face, block): (Face, [i32; 3]) = (rec.door()?, rec.door_block()?);
+                let (face, block): (Face, [i32; 3]) = (rec.outside_door_face()?, rec.outside_door_block()?);
                 let pos = outside_destination(face, block, width, true)?;
                 stats.calls(1);
                 crate::worlds::by_key(server, rec.world())?;
@@ -983,7 +1000,8 @@ fn destination(server: &Server, entity: &Entity, door: &Door, width: f64, stats:
                 return Some(Dest {
                     world: rec.world().to_owned(),
                     pos,
-                    yaw,
+                    // Plan 19 §2.6: yaw into the outside frame.
+                    yaw: rec.rotation().apply_yaw(yaw),
                     pitch,
                 });
             }

@@ -36,7 +36,7 @@ use wiaj_core::preview::interior::interior_block_transform;
 use wiaj_core::preview::wire::Light;
 use wiaj_core::preview::content::{self, Content, ContentReads, ContentTarget, MAX_CONTENT_READS_PER_TICK};
 use wiaj_core::preview::interior::{
-    InteriorJob, JobParams, OcclusionCache, OffsetCache, OutsideLight, OutsideSample, PURE_UNIT, READ_UNIT, Stage,
+    InteriorJob, JobParams, OcclusionCache, OffsetCache, OutsideLight, OutsideSample, OutsideTurn, PURE_UNIT, READ_UNIT, Stage,
     interior_center,
     occlusion_key,
 };
@@ -107,9 +107,13 @@ pub struct InScene {
     world: String,
     origin: [i32; 3],
     scale: i32,
+    /// Interior size in blocks (interior frame).
     size: [i32; 3],
     cell_min: [i32; 3],
+    /// Outside assembly: the sampling of the outside world is in the outside frame (plan 19).
     assembly: JarAssembly,
+    /// Plan 19: how outside-frame samples are drawn in the interior frame.
+    turn: OutsideTurn,
     sealed: bool,
     /// Confirmed Java occupants that see (or are about to see) the scene.
     pub viewers: HashSet<PlayerId>,
@@ -182,10 +186,10 @@ impl InScene {
             && a.outside_origin() == record.outside_origin()
             && a.scale() == record.scale()
             && a.cell() == record.cell()
-            && a.assembly() == record.assembly()
-            && a.door() == record.door()
-            && (a.door().is_none()
-                || (a.door_x(), a.door_y(), a.door_z()) == (record.door_x(), record.door_y(), record.door_z()))
+            && a.interior_assembly() == record.interior_assembly()
+            && a.rotation() == record.rotation()
+            && a.interior_door_face() == record.interior_door_face()
+            && (a.interior_door_face().is_none() || a.interior_door_cell() == record.interior_door_cell())
     }
 
     /// Whether this (non-sealed) scene's sampling box contains the outside block `pos`.
@@ -282,10 +286,15 @@ fn entity_of(s: &InScene, item: &InteriorItem) -> EntityData {
 /// World-space centre of the drawn box of `item` (for nearest-first ordering).
 fn box_center(s: &InScene, item: &InteriorItem) -> [f64; 3] {
     let c = center_of(s);
+    // Plan 19: the half extent turned with the display's left rotation (identity: unchanged).
+    let half = |i: usize| -> f64 {
+        if item.is_quad() { 0.0 } else { f64::from(item.scale.get(i).copied().unwrap_or(0.0)) * 0.5 }
+    };
+    let h = wiaj_core::preview::transform::rotate_by_quaternion(item.rotation, [half(0), half(1), half(2)]);
     let at = |i: usize| -> f64 {
         c.get(i).copied().unwrap_or(0.0)
             + f64::from(item.translation.get(i).copied().unwrap_or(0.0))
-            + if item.is_quad() { 0.0 } else { f64::from(item.scale.get(i).copied().unwrap_or(0.0)) * 0.5 }
+            + h.get(i).copied().unwrap_or(0.0)
     };
     [at(0), at(1), at(2)]
 }
@@ -333,15 +342,17 @@ pub fn create_scene(
 ) {
     let sealed = crate::topology::scene_sealed(rec);
     let size = [rec.interior_size_x(), rec.interior_size_y(), rec.interior_size_z()];
-    let door = rec.door().map(|face| DoorSpec {
+    // Interior frame: walls, floor, ceiling and the portal as built inside.
+    let door = rec.interior_door_face().map(|face| DoorSpec {
         face,
-        cell: [rec.door_x(), rec.door_y(), rec.door_z()],
+        cell: [rec.interior_door_x(), rec.interior_door_y(), rec.interior_door_z()],
     });
+    let turn = OutsideTurn::of_record(rec);
     let none = OutsideLight::default();
-    let surfaces: Vec<InteriorItem> = build_surfaces(rec.assembly(), rec.scale(), size, door, states, sealed)
+    let surfaces: Vec<InteriorItem> = build_surfaces(rec.interior_assembly(), rec.scale(), size, door, states, sealed)
         .into_iter()
         .map(|item| InteriorItem {
-            light: surface_light(item.key, &none, &light),
+            light: surface_light(item.key, &none, &light, &turn),
             ..item
         })
         .collect();
@@ -352,7 +363,8 @@ pub fn create_scene(
         scale: rec.scale(),
         size,
         cell_min,
-        assembly: rec.assembly().clone(),
+        assembly: rec.outside_assembly().clone(),
+        turn,
         sealed,
         viewers: HashSet::new(),
         surfaces: surfaces.clone(),
@@ -987,7 +999,7 @@ pub fn prepare_entry(server: &Server, rec: &JarRecord) {
         })
     })
     .unwrap_or((None, false));
-    let mut job = make_job(&cfg, rec.world(), rec.outside_origin(), rec.scale(), rec.assembly(), min_y, prev);
+    let mut job = make_job(&cfg, rec.world(), rec.outside_origin(), rec.scale(), rec.outside_assembly(), min_y, prev);
     let mut calls = 2u64;
     for (cx, cz) in job.chunks() {
         calls += 1;
@@ -1008,7 +1020,7 @@ pub fn prepare_entry(server: &Server, rec: &JarRecord) {
         });
         reads = reads.saturating_add(made as u64);
     }
-    let layout = outside::layout_of_job(rec.world(), rec.outside_origin(), cfg.preview.interior.outside_radius, rec.scale(), rec.assembly(), &job);
+    let layout = outside::layout_of_job(rec.world(), rec.outside_origin(), cfg.preview.interior.outside_radius, rec.scale(), rec.outside_assembly(), &job);
     if job.stage() != Stage::Read {
         // The area was read completely, live: the outside cache keeps this copy (the player is
         // about to leave these chunks).
@@ -1071,7 +1083,9 @@ struct Ctx {
     origin: [i32; 3],
     scale: i32,
     size: [i32; 3],
+    /// Outside assembly (sampling frame).
     assembly: JarAssembly,
+    turn: OutsideTurn,
     surfaces: Vec<InteriorItem>,
     prev: Option<Arc<Vec<u16>>>,
     viewer_pos: [f64; 3],
@@ -1187,6 +1201,7 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                 scale: scene.scale,
                 size: scene.size,
                 assembly: scene.assembly.clone(),
+                turn: scene.turn.clone(),
                 surfaces: scene.surfaces.clone(),
                 prev: scene.prev_states.clone(),
                 viewer_pos: [0.0; 3],
@@ -1419,7 +1434,7 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                     quads: out.quads,
                     fluid_colors: [fl.water_color, fl.lava_color],
                 };
-                state::with_palette(|pl| Some(sampled.items(ctx.scale, ctx.size, &ctx.surfaces, &pl.facts, &ctx.light)))
+                state::with_palette(|pl| Some(sampled.items(ctx.scale, ctx.size, &ctx.surfaces, &pl.facts, &ctx.light, &ctx.turn)))
                     .flatten()
             };
             let truncated = out.truncated;
@@ -1671,7 +1686,7 @@ fn refresh_contents(jar: JarId, interior_world: &str) {
     }
     let cfg = state::config();
     let switches = cfg.preview.content.switches();
-    let Some((found, center, scale, size)) = state::with_preview(|p| {
+    let Some((found, center, scale, size, turn)) = state::with_preview(|p| {
         let s = p.interior.scenes.get(&jar)?;
         // The drawn block of each target: its state and light (a target that is not drawn any
         // more has no display). Before the replaced blocks were taken out.
@@ -1699,7 +1714,7 @@ fn refresh_contents(jar: JarId, interior_world: &str) {
             s.contents.len(),
             found.len()
         );
-        Some((found, center_of(s), s.scale, s.size))
+        Some((found, center_of(s), s.scale, s.size, s.turn.clone()))
     })
     .flatten() else {
         return;
@@ -1734,10 +1749,16 @@ fn refresh_contents(jar: JarId, interior_world: &str) {
                 replaced.insert(d);
             }
             let map = |p: [f64; 3]| {
-                let at = |i: usize| (f64::from(corner.get(i).copied().unwrap_or(0.0)) + p.get(i).copied().unwrap_or(0.0) * unit) as f32;
-                [at(0), at(1), at(2)]
+                if turn.is_identity() {
+                    let at = |i: usize| (f64::from(corner.get(i).copied().unwrap_or(0.0)) + p.get(i).copied().unwrap_or(0.0) * unit) as f32;
+                    [at(0), at(1), at(2)]
+                } else {
+                    // Plan 19: the point of the outside block `d` (outside frame), drawn turned.
+                    let at = |i: usize| f64::from(d.get(i).copied().unwrap_or(0)) + p.get(i).copied().unwrap_or(0.0);
+                    turn.point([at(0), at(1), at(2)], scale)
+                }
             };
-            list.push(((d, disp.part), content_entities::entity(center, &disp, &map, unit)));
+            list.push(((d, disp.part), content_entities::entity(center, &disp, &map, unit, turn.rotation.inverse())));
         }
     }
     state::with_preview(|p| {

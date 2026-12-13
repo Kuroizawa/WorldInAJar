@@ -104,6 +104,7 @@ impl EntityData {
             translation,
             scale: self.scale,
             brightness: self.light,
+            rotation: self.rotation,
         }
     }
 
@@ -149,15 +150,20 @@ impl EntityData {
     /// World-space centre of the drawn box (distance sorting only).
     #[must_use]
     pub fn center(&self) -> [f64; 3] {
+        // The half extent of a block display, turned with its left rotation (plan 19: a turned
+        // jar's displays carry a quarter-turn rotation; identity leaves it exactly as before).
+        let half = |i: usize| -> f64 {
+            if matches!(self.kind, EntityKind::Quad | EntityKind::Text | EntityKind::Item) {
+                0.0
+            } else {
+                f64::from(self.scale.get(i).copied().unwrap_or(1.0)) * 0.5
+            }
+        };
+        let h = wiaj_core::preview::transform::rotate_by_quaternion(self.rotation, [half(0), half(1), half(2)]);
         let c = |i: usize| -> f64 {
             let p = self.pos.get(i).copied().unwrap_or(0.0);
             let t = self.translation.get(i).copied().unwrap_or(0.0);
-            let s = if matches!(self.kind, EntityKind::Quad | EntityKind::Text | EntityKind::Item) {
-                0.0
-            } else {
-                self.scale.get(i).copied().unwrap_or(1.0)
-            };
-            p + f64::from(t) + f64::from(s) * 0.5
+            p + f64::from(t) + h.get(i).copied().unwrap_or(0.0)
         };
         [c(0), c(1), c(2)]
     }

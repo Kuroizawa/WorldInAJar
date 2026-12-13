@@ -19,7 +19,7 @@ use wiaj_core::preview::fluid_mesh::{Quad, QuadKey, fluid_light, shaded_argb};
 use wiaj_core::preview::content as be;
 use wiaj_core::preview::content_display::{BlockContents, ContentSwitches, cap_contents, content_displays, within_text_range};
 use wiaj_core::preview::form::{ContentForm, FluidKind};
-use wiaj_core::preview::transform::{exterior_point, exterior_quad_transform, exterior_unit, portal_transform};
+use wiaj_core::preview::transform::{MiniatureTurn, exterior_point, exterior_quad_transform, exterior_unit, portal_transform};
 use wiaj_core::preview::viewer::chunk_of;
 use wiaj_core::preview::wire::Light;
 use wiaj_core::preview::{
@@ -73,7 +73,11 @@ pub struct Scene {
     world: String,
     cell: i32,
     scale: i32,
+    /// Interior-frame assembly (what the sample job walks).
     assembly: JarAssembly,
+    /// Plan 19: how the interior-frame miniature is turned into the outside frame.
+    turn: MiniatureTurn,
+    /// Portal in the outside frame.
     door: Option<SceneDoor>,
     /// Lighting of the miniature (Plan 17): `[preview.lighting]` and whether the jar's world has
     /// sky light.
@@ -104,12 +108,14 @@ pub struct Scene {
 
 impl Scene {
     fn new(jar: &JarRecord, cell_scale: i32, light: LightPolicy) -> Self {
-        let door = jar.door().map(|face| {
+        // Outside frame: the portal surface and the door-side test use the turned portal.
+        let door = jar.outside_door_face().map(|face| {
             let o = jar.outside_origin();
+            let c = jar.outside_door_cell();
             SceneDoor {
                 face,
-                cell: [jar.door_x(), jar.door_y(), jar.door_z()],
-                column: [o[0].saturating_add(jar.door_x()), o[2].saturating_add(jar.door_z())],
+                cell: [c.x, c.y, c.z],
+                column: [o[0].saturating_add(c.x), o[2].saturating_add(c.z)],
             }
         });
         Self {
@@ -117,7 +123,9 @@ impl Scene {
             world: jar.world().to_owned(),
             cell: jar.cell(),
             scale: cell_scale,
-            assembly: jar.assembly().clone(),
+            // Interior frame: the snapshot is sampled as built inside.
+            assembly: jar.interior_assembly().clone(),
+            turn: MiniatureTurn::of_record(jar),
             door,
             light,
             viewers: HashSet::new(),
@@ -145,10 +153,10 @@ impl Scene {
             && a.outside_origin() == record.outside_origin()
             && a.scale() == record.scale()
             && a.cell() == record.cell()
-            && a.assembly() == record.assembly()
-            && a.door() == record.door()
-            && (a.door().is_none()
-                || (a.door_x(), a.door_y(), a.door_z()) == (record.door_x(), record.door_y(), record.door_z()))
+            && a.interior_assembly() == record.interior_assembly()
+            && a.rotation() == record.rotation()
+            && a.interior_door_face() == record.interior_door_face()
+            && (a.interior_door_face().is_none() || a.interior_door_cell() == record.interior_door_cell())
     }
 
     /// Outside box of the jar `[lo, hi]` in world coordinates (the text range is measured to it).
@@ -156,9 +164,9 @@ impl Scene {
         let o = self.jar.outside_origin();
         let lo = [f64::from(o[0]), f64::from(o[1]), f64::from(o[2])];
         let hi = [
-            lo[0] + f64::from(self.jar.width()),
-            lo[1] + f64::from(self.jar.height()),
-            lo[2] + f64::from(self.jar.depth()),
+            lo[0] + f64::from(self.jar.outside_assembly().width()),
+            lo[1] + f64::from(self.jar.outside_assembly().height()),
+            lo[2] + f64::from(self.jar.outside_assembly().depth()),
         ];
         (lo, hi)
     }
@@ -286,6 +294,8 @@ pub fn apply_samples(p: &mut PreviewState, jar: JarId, new: Vec<Sample>) {
     let mut added: Vec<i32> = Vec::with_capacity(d.add.len());
     for s in &d.add {
         let (translation, scale) = exterior_block_transform(s, scene.scale);
+        // Plan 19: the cube is turned as a whole (display rotation, never the block state).
+        let (translation, rotation) = scene.turn.display(translation, crate::preview::virtual_::NO_ROTATION);
         let Some(id) = layer.alloc(EntityData {
             kind: EntityKind::Block,
             pos: origin,
@@ -294,7 +304,7 @@ pub fn apply_samples(p: &mut PreviewState, jar: JarId, new: Vec<Sample>) {
             inset_translation: translation,
             scale,
             light: s.light,
-            rotation: crate::preview::virtual_::NO_ROTATION,
+            rotation,
             argb: 0,
             payload: None,
         }) else {
@@ -387,6 +397,7 @@ pub fn apply_quads(p: &mut PreviewState, jar: JarId, quads: &[Quad], colors: [u3
             continue;
         }
         let (translation, rotation, scale) = exterior_quad_transform(q, scene.scale);
+        let (translation, rotation) = scene.turn.display(translation, rotation);
         let Some(id) = layer.alloc(EntityData {
             kind: EntityKind::Quad,
             pos: origin,
@@ -646,7 +657,7 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64, radius
         let Some(rec) = state::with_repo(|r| r.by_id(jid).cloned()).flatten() else {
             continue;
         };
-        let portal_state = rec.door().and_then(|face| {
+        let portal_state = rec.outside_door_face().and_then(|face| {
             let axis = portal_axis(face)?;
             palette::string_to_state(&format!("minecraft:nether_portal[axis={axis}]"))
         });
@@ -859,11 +870,11 @@ pub fn tick_sample(_server: &Server, budget: &mut Budget) {
             let capped = maximum > 0 && samples.len().saturating_add(quads.len()) >= maximum;
             let switches = cfg.preview.content.switches();
             let seen = state::with_preview(|p| {
-                p.scenes.get(&jid).map(|s| (exterior_origin(&s.jar), s.viewer_pos.values().copied().collect::<Vec<_>>()))
+                p.scenes.get(&jid).map(|s| (exterior_origin(&s.jar), s.turn, s.viewer_pos.values().copied().collect::<Vec<_>>()))
             })
             .flatten();
             let (content_list, replaced) = seen
-                .map(|(o, viewers)| content_list(cell, scale, o, &viewers, &samples, &switches))
+                .map(|(o, turn, viewers)| content_list(cell, scale, o, turn, &viewers, &samples, &switches))
                 .unwrap_or_default();
             // A banner, head or pot drawn as its item is not drawn as a block as well.
             if !replaced.is_empty() {
@@ -912,6 +923,7 @@ fn content_list(
     cell: i32,
     scale: i32,
     origin: [f64; 3],
+    turn: MiniatureTurn,
     viewers: &[[f64; 3]],
     samples: &[Sample],
     sw: &ContentSwitches,
@@ -947,7 +959,7 @@ fn content_list(
             let sample = samples.get(i)?;
             contents::note_unknown_items(&form, &parsed);
             let local = sample.local;
-            let [cx, cy, cz] = exterior_point(local, [0.5; 3], scale);
+            let [cx, cy, cz] = turn.point(exterior_point(local, [0.5; 3], scale));
             let [ox, oy, oz] = origin;
             let at = [ox + f64::from(cx), oy + f64::from(cy), oz + f64::from(cz)];
             let dist2 = if viewers.is_empty() {
@@ -966,8 +978,8 @@ fn content_list(
             if d.replaces_block {
                 replaced.insert(local);
             }
-            let map = |p: [f64; 3]| exterior_point(local, p, scale);
-            out.push(((local, d.part), contents::entity(origin, &d, &map, unit)));
+            let map = |p: [f64; 3]| turn.point(exterior_point(local, p, scale));
+            out.push(((local, d.part), contents::entity(origin, &d, &map, unit, turn.rotation)));
         }
     }
     (out, replaced)

@@ -56,7 +56,8 @@ pub async fn attach(
         clicked[1].wrapping_sub(origin[1]),
         clicked[2].wrapping_sub(origin[2]),
     ];
-    if target.assembly().contains(
+    // Plan 19: the clicked block and face are in the outside frame: outside assembly and portal.
+    if target.outside_assembly().contains(
         cell[0].wrapping_add(face.mod_x()),
         cell[1].wrapping_add(face.mod_y()),
         cell[2].wrapping_add(face.mod_z()),
@@ -65,7 +66,8 @@ pub async fn attach(
         return;
     }
     // 3
-    if target.door() == Some(face) && [target.door_x(), target.door_y(), target.door_z()] == cell {
+    let outside_door = target.outside_door_cell();
+    if target.outside_door_face() == Some(face) && [outside_door.x, outside_door.y, outside_door.z] == cell {
         text::send_player(player, msg::REMOVE_PORTAL_BEFORE_ATTACH);
         return;
     }
@@ -87,10 +89,19 @@ pub async fn attach(
     } else {
         None
     };
-    let source_assembly: JarAssembly = match (source.as_ref(), blank_assembly.as_ref()) {
-        (Some(s), _) => s.assembly().clone(),
+    let source_interior: JarAssembly = match (source.as_ref(), blank_assembly.as_ref()) {
+        (Some(s), _) => s.interior_assembly().clone(),
         (None, Some(a)) => a.clone(),
         (None, None) => return, // silent
+    };
+    // Plan 19 §2.7: the held jar takes the placed jar's rotation; the planner works with the
+    // assembly as it will stand outside (normalised).
+    let source_assembly = match planner::turned_source_assembly(target, &source_interior) {
+        Ok(a) => a,
+        Err(err) => {
+            warn!("Could not turn the held jar's assembly: {err}");
+            return;
+        }
     };
     // 6
     if let Some(s) = source.as_ref()
@@ -154,6 +165,7 @@ pub async fn attach(
         source_id,
         blank_assembly,
         source_assembly,
+        source_interior,
         clicked,
         candidates,
     };
@@ -167,7 +179,10 @@ struct AttachInput<'a> {
     source: Option<JarRecord>,
     source_id: Option<JarId>,
     blank_assembly: Option<JarAssembly>,
+    /// The source as it will stand outside (turned by the target's rotation, normalised).
     source_assembly: JarAssembly,
+    /// The source's own (interior-frame) assembly.
+    source_interior: JarAssembly,
     clicked: [i32; 3],
     candidates: Vec<AttachmentCandidate>,
 }
@@ -221,9 +236,19 @@ async fn apply_attachment(input: &AttachInput<'_>) {
     }
 
     // Step 3: geometry (pure).
-    let (portal_face, portal_cell, adopted) =
-        planner::combined_portal(target, source.as_ref(), plan);
-    let offsets = planner::attachment_offsets(target, plan);
+    // Plan 19 §2.7: planned in the outside frame, stored in the interior frame of the combined
+    // jar (which keeps the target's rotation and front).
+    let geometry = match planner::interior_attachment(target, source.as_ref(), &input.source_interior, plan) {
+        Ok(g) => g,
+        Err(err) => {
+            warn!("Could not convert the attachment into the interior frame: {err}");
+            release();
+            text::send_player(player, msg::DOES_NOT_FIT);
+            return;
+        }
+    };
+    let (portal_face, portal_cell, adopted) = (geometry.portal, geometry.portal_cell, geometry.adopted);
+    let offsets = &geometry;
 
     // An occupied target is brought up to date BEFORE its record points at the new cell (the
     // final pass resolves the cell through the repository).
@@ -236,14 +261,14 @@ async fn apply_attachment(input: &AttachInput<'_>) {
         r.replace_in_new_cell(
             target,
             target.world(),
-            offsets.global_min[0],
-            offsets.global_min[1],
-            offsets.global_min[2],
+            geometry.outside_min[0],
+            geometry.outside_min[1],
+            geometry.outside_min[2],
             portal_face,
             portal_cell[0],
             portal_cell[1],
             portal_cell[2],
-            plan.global(),
+            &geometry.assembly,
             true,
         )
     });
@@ -262,7 +287,7 @@ async fn apply_attachment(input: &AttachInput<'_>) {
     };
 
     // Steps 5/11: compose the old snapshots into the new cell's snapshot.
-    let target_cells: Vec<_> = target.assembly().cells().to_vec();
+    let target_cells: Vec<_> = target.interior_assembly().cells().to_vec();
     let mut sources = vec![ComposeSource {
         cell: target.cell(),
         // The final pass for the target already ran (above); its record now points elsewhere.
@@ -283,7 +308,7 @@ async fn apply_attachment(input: &AttachInput<'_>) {
         }],
     }];
     if let Some(src) = source.as_ref() {
-        let src_cells: Vec<_> = src.assembly().cells().to_vec();
+        let src_cells: Vec<_> = src.interior_assembly().cells().to_vec();
         sources.push(ComposeSource {
             cell: src.cell(),
             jar_id: Some(src.id()), // occupied sources get their final scan pass in compose_into

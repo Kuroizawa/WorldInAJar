@@ -1700,7 +1700,7 @@ fn start_combine_flow(server: &Server) -> Result<ComboCheck, String> {
         64,
         100,
         Face::East,
-        source.assembly(),
+        source.interior_assembly(),
         9,
         320,
         256,
@@ -1731,7 +1731,7 @@ fn start_combine_flow(server: &Server) -> Result<ComboCheck, String> {
             true,
         )
         .map_err(|e| e.to_string())?;
-    if combined.id() != target.id() || combined.cell() == target.cell() || combined.width() != 2 {
+    if combined.id() != target.id() || combined.cell() == target.cell() || combined.outside_assembly().width() != 2 {
         return Err("replace_in_new_cell did not keep the id / allocate a new cell".to_owned());
     }
 
@@ -1759,22 +1759,22 @@ fn start_combine_flow(server: &Server) -> Result<ComboCheck, String> {
         content::ComposeSource {
             cell: TEST_COMBO_A_CELL,
             jar_id: None,
-            source_geo: test_geo(target.assembly()),
+            source_geo: test_geo(target.interior_assembly()),
             offset_cells: offsets.target_offset,
-            cells: target.assembly().cells().to_vec(),
+            cells: target.interior_assembly().cells().to_vec(),
         },
         content::ComposeSource {
             cell: TEST_COMBO_B_CELL,
             jar_id: None,
-            source_geo: test_geo(source.assembly()),
+            source_geo: test_geo(source.interior_assembly()),
             offset_cells: offsets.source_offset,
-            cells: source.assembly().cells().to_vec(),
+            cells: source.interior_assembly().cells().to_vec(),
         },
     ];
     let token = content::compose_into(
         server,
         TEST_COMBO_OUT_CELL,
-        test_geo(combined.assembly()),
+        test_geo(combined.interior_assembly()),
         &sources,
     )?;
     Ok(ComboCheck {
@@ -1875,11 +1875,11 @@ fn start_detach_flow(server: &Server, check: ComboCheck) -> Result<ComboCheck, S
         return Err("detached records are inconsistent".to_owned());
     }
 
-    let old_geo = test_geo(combined.assembly());
+    let old_geo = test_geo(combined.interior_assembly());
     let t_detached = content::compose_into(
         server,
         TEST_DETACH_DETACHED_CELL,
-        test_geo(detached.assembly()),
+        test_geo(detached.interior_assembly()),
         &[content::ComposeSource {
             cell: TEST_COMBO_OUT_CELL,
             jar_id: None,
@@ -1895,7 +1895,7 @@ fn start_detach_flow(server: &Server, check: ComboCheck) -> Result<ComboCheck, S
     let t_remaining = content::compose_into(
         server,
         TEST_DETACH_REMAINING_CELL,
-        test_geo(remaining.assembly()),
+        test_geo(remaining.interior_assembly()),
         &[content::ComposeSource {
             cell: TEST_COMBO_OUT_CELL,
             jar_id: None,

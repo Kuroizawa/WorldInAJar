@@ -11,6 +11,7 @@ use tracing::{debug, warn};
 use wiaj_core::deferred::Action;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::interaction::{BreakFollowUp, break_follow_up, footprint_cells};
+use wiaj_core::face::Face;
 use wiaj_core::record::JarRecord;
 
 use crate::interior::palette;
@@ -219,7 +220,7 @@ async fn after_break_step(
     let player_handle = player.and_then(|id| server.get_player_by_uuid(state::uuid_from_player_id(id)));
 
     // 7.3: detach granularity is a part (spec03 §A.4 step 7.3, Plan 06 B).
-    if detach_requested && current.parts().len() > 1 {
+    if detach_requested && current.interior_parts().len() > 1 {
         detach::detach_part(server, player_handle.as_ref(), &current, pos).await;
         return false;
     }
@@ -246,7 +247,17 @@ async fn pick_up(
     broken: [i32; 3],
     player: Option<&Player>,
 ) {
-    let Ok(carried) = current.picked_up() else {
+    // Plan 19 §2.2: a player breaking the jar leaves its front (the side that faced them, in the
+    // interior frame); the rotation is kept. Pick-ups without a breaking player keep both.
+    let picked = current.picked_up().and_then(|c| match player {
+        Some(p) => {
+            let facing = Face::from_yaw(p.get_yaw()).opposite();
+            let front = wiaj_core::interaction::broken_front(c.rotation(), facing);
+            c.with_front(front)
+        }
+        None => Ok(c),
+    });
+    let Ok(carried) = picked else {
         warn!("jar {} could not be marked picked up; restoring glass", current.id());
         restore_glass(world, broken).await;
         return;
@@ -275,7 +286,7 @@ async fn pick_up(
     // Item: id, shape, scale, occupant lore and the persisted name.
     let names = lore::visible_occupant_names(server, current.id());
     let name = state::with_repo(|r| r.name(current.id()).map(str::to_owned)).flatten();
-    let assembly = current.assembly().clone();
+    let assembly = current.interior_assembly().clone();
     let scale = current.scale();
     let id = current.id();
     let drop_pos = [
@@ -292,7 +303,7 @@ async fn pick_up(
 /// Sets every footprint block that is still glass to air (spec03 §A.28 `placeFootprint(AIR)`).
 /// Blocks in unloaded chunks are cleared later through the deferred queue (D12, R3).
 async fn clear_footprint(world: &World, jar: &JarRecord) {
-    clear_glass_positions(world, jar.world(), footprint_cells(jar.outside_origin(), jar.assembly())).await;
+    clear_glass_positions(world, jar.world(), footprint_cells(jar.outside_origin(), jar.outside_assembly())).await;
 }
 
 /// Sets every position of `positions` that is still glass to air (no physics); positions in

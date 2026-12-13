@@ -506,7 +506,8 @@ pub async fn inspect(server: &Server, player: &Player, jar: &JarRecord) -> Spect
     }
     // 9.
     let geo = geo_of(jar);
-    let entry = geo.entry_location(DoorInfo::from_record(jar), yaw, pitch);
+    // Plan 19: the outside yaw turned into the interior frame.
+    let entry = geo.entry_location(DoorInfo::interior(jar), jar.rotation().inverse().apply_yaw(yaw), pitch);
     if !geo.contains_assembly_bounds(entry[0], entry[1], entry[2]) {
         restore_player(server, pid).await;
         return SpectatorStart::Unavailable;
@@ -622,7 +623,8 @@ pub async fn restore_with(server: &Server, pid: PlayerId, recovery: &SpectatorRe
         let (pos, yaw, pitch) = if geo.contains(abs[0], abs[1], abs[2]) {
             (abs, recovery.yaw(), recovery.pitch())
         } else {
-            let e = geo.entry_location(DoorInfo::from_record(jar), player.get_yaw(), player.get_pitch());
+            // Plan 19: the player's outside yaw, turned into the interior frame.
+            let e = geo.entry_location(DoorInfo::interior(jar), jar.rotation().inverse().apply_yaw(player.get_yaw()), player.get_pitch());
             ([e[0], e[1], e[2]], e[3] as f32, e[4] as f32)
         };
         Destination { world: world::world_name(), pos, yaw, pitch }

@@ -3,6 +3,7 @@
 
 use crate::assembly::{Cell, JarAssembly};
 use crate::face::Face;
+use crate::rotation::Rotation;
 
 /// Maximum reach of a piston push/pull chain: 12 moved blocks plus the piston head itself.
 pub const PISTON_MAX_REACH: i32 = 13;
@@ -304,10 +305,117 @@ pub const fn break_follow_up(glass_still_there: bool, attempt: u8) -> BreakFollo
     }
 }
 
+/// Plan 19 §2.3: the rotation of a carried jar placed by a player facing side `facing`
+/// (outside frame, `Face::from_yaw(yaw).opposite()`): its remembered front is turned to face the
+/// placer; without a front (1.3.0 data) or with `jar.rotate-on-place = false` it keeps
+/// `current`.
+#[must_use]
+pub fn placement_rotation(
+    current: Rotation,
+    front: Option<Face>,
+    facing: Face,
+    rotate_on_place: bool,
+) -> Rotation {
+    match front {
+        Some(f) if rotate_on_place && f.is_horizontal() && facing.is_horizontal() => {
+            Rotation::between(f, facing)
+        }
+        _ => current,
+    }
+}
+
+/// Plan 19 §2.2: the front a player facing side `facing` (outside frame) leaves on a jar turned
+/// by `rotation` when breaking it (interior frame, `R⁻¹(facing)`).
+#[must_use]
+pub fn broken_front(rotation: Rotation, facing: Face) -> Option<Face> {
+    facing.is_horizontal().then(|| rotation.inverse().apply_face(facing))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::assembly::JarPart;
+
+    // ---- plan 19 (matrix rows 2, 3, 13, 19, 21) ----
+
+    const HORIZONTAL: [Face; 4] = [Face::North, Face::East, Face::South, Face::West];
+
+    /// The yaw of a player who looks at side `side` of a block (stands in front of it).
+    fn yaw_facing_side(side: Face) -> f32 {
+        // `Face::from_yaw(yaw).opposite() == side`: look in the direction opposite to `side`.
+        match side {
+            Face::South => 180.0, // looking north
+            Face::North => 0.0,   // looking south
+            Face::West => -90.0,  // looking east
+            _ => 90.0,            // East: looking west
+        }
+    }
+
+    #[test]
+    fn broken_side_faces_the_placer_for_all_16_combinations_and_every_start_rotation() {
+        for start in Rotation::ALL {
+            for broke_from in HORIZONTAL {
+                for placed_from in HORIZONTAL {
+                    // Player A breaks, player B places (row 21): only their yaws matter.
+                    let facing_a = Face::from_yaw(yaw_facing_side(broke_from)).opposite();
+                    assert_eq!(facing_a, broke_from);
+                    let front = broken_front(start, facing_a);
+                    // The physical side: the outside side `broke_from` at `start` is this interior side.
+                    assert_eq!(front.map(|f| start.apply_face(f)), Some(broke_from));
+                    let facing_b = Face::from_yaw(yaw_facing_side(placed_from)).opposite();
+                    let placed = placement_rotation(start, front, facing_b, true);
+                    let shown = front.map(|f| placed.apply_face(f));
+                    assert_eq!(shown, Some(placed_from), "start {start:?} broke {broke_from:?} placed {placed_from:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn looking_straight_down_or_up_still_has_a_side() {
+        // Row 3: pitch is not an input; any yaw, also non-finite, gives a horizontal side.
+        for yaw in [0.0_f32, 45.0, 44.9, 135.0, -135.0, 359.9, -720.0, f32::NAN, f32::INFINITY] {
+            let facing = Face::from_yaw(yaw).opposite();
+            assert!(facing.is_horizontal(), "{yaw}");
+            for r in Rotation::ALL {
+                let front = broken_front(r, facing);
+                assert!(front.is_some_and(Face::is_horizontal));
+                let _ = placement_rotation(r, front, facing, true);
+            }
+        }
+        // A vertical facing (never produced by the yaw rule) changes nothing.
+        assert_eq!(broken_front(Rotation::from_quarter_turns(1), Face::Up), None);
+        assert_eq!(
+            placement_rotation(Rotation::from_quarter_turns(2), Some(Face::North), Face::Down, true),
+            Rotation::from_quarter_turns(2)
+        );
+    }
+
+    #[test]
+    fn without_a_front_or_with_rotate_on_place_off_the_rotation_is_kept() {
+        for current in Rotation::ALL {
+            for facing in HORIZONTAL {
+                // Row 4: 1.3.0 data has no front.
+                assert_eq!(placement_rotation(current, None, facing, true), current);
+                // Row 19: the config switch.
+                for front in HORIZONTAL {
+                    assert_eq!(placement_rotation(current, Some(front), facing, false), current);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recall_keeps_the_front_so_the_previous_front_faces_the_next_placer() {
+        // Row 13: a pick-up without a player leaves front and rotation alone (break_.rs only
+        // calls `broken_front` for a breaking player); the next placement turns that front.
+        let rotation = Rotation::from_quarter_turns(1);
+        let front = broken_front(rotation, Face::East); // broken by a player at the east side
+        for placer in HORIZONTAL {
+            let placed = placement_rotation(rotation, front, placer, true);
+            assert_eq!(front.map(|f| placed.apply_face(f)), Some(placer));
+        }
+    }
 
     fn base_ctx() -> ClickContext {
         ClickContext {
