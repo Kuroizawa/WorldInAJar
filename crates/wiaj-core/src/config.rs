@@ -174,6 +174,24 @@ lava-color = "FFD45A12"
 water-block = "minecraft:blue_stained_glass"
 lava-block = "minecraft:magma_block"
 
+# Contents of block entities (plan 18): sign text, banner patterns, head skins, pot sherds,
+# campfire items and the lectern's book, as extra displays (signs, campfires, lecterns) or in place
+# of the block's display (banners, heads, pots). Only contents of blocks a preview draws are sent.
+[preview.content]
+signs = true
+banners = true
+heads = true
+pots = true
+campfires = true
+lecterns = true
+# Extra displays per scene (text displays, campfire and lectern items), nearest first. Blocks are
+# never dropped for contents.
+max-entities = 128
+# Miniature only: sign text is sent to players within this many blocks of the jar; 0 = never.
+text-range = 8
+# A sign side whose text component is larger is sent as plain text, 4 lines of 64 characters.
+max-text-bytes = 1024
+
 [preview.exterior]
 enabled = true
 # Only players in the jar's outside world and within this distance receive virtual entity packets.
@@ -491,6 +509,64 @@ pub struct PreviewConfig {
     pub blocks: BlocksConfig,
     /// `[preview.fluids]` subsection (Plan 18, port-only).
     pub fluids: FluidsConfig,
+    /// `[preview.content]` subsection (Plan 18, port-only).
+    pub content: ContentConfig,
+}
+
+/// `[preview.content]` configuration section (Plan 18 §3.6.3, port-only).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContentConfig {
+    /// `signs`: sign and hanging-sign text.
+    pub signs: bool,
+    /// `banners`: banner patterns.
+    pub banners: bool,
+    /// `heads`: head skins.
+    pub heads: bool,
+    /// `pots`: pot sherds.
+    pub pots: bool,
+    /// `campfires`: campfire items.
+    pub campfires: bool,
+    /// `lecterns`: the lectern's book.
+    pub lecterns: bool,
+    /// `max-entities`: extra displays per scene, default 128.
+    pub max_entities: i32,
+    /// `text-range`: miniature sign text only for viewers this close to the jar, default 8;
+    /// `0` = never.
+    pub text_range: f64,
+    /// `max-text-bytes`: larger sign components become cut plain text, default 1024.
+    pub max_text_bytes: i32,
+}
+
+impl Default for ContentConfig {
+    fn default() -> Self {
+        Self {
+            signs: true,
+            banners: true,
+            heads: true,
+            pots: true,
+            campfires: true,
+            lecterns: true,
+            max_entities: 128,
+            text_range: 8.0,
+            max_text_bytes: 1024,
+        }
+    }
+}
+
+impl ContentConfig {
+    /// The switches the pure content code takes.
+    #[must_use]
+    pub fn switches(&self) -> crate::preview::content_display::ContentSwitches {
+        crate::preview::content_display::ContentSwitches {
+            signs: self.signs,
+            banners: self.banners,
+            heads: self.heads,
+            pots: self.pots,
+            campfires: self.campfires,
+            lecterns: self.lecterns,
+            max_text_bytes: usize::try_from(self.max_text_bytes.max(0)).unwrap_or(0),
+        }
+    }
 }
 
 /// How the previews draw water and lava (`preview.fluids.mode`, plan 18 §3.3).
@@ -593,6 +669,7 @@ impl Default for PreviewConfig {
             lighting: LightingConfig::default(),
             blocks: BlocksConfig::default(),
             fluids: FluidsConfig::default(),
+            content: ContentConfig::default(),
         }
     }
 }
@@ -1195,7 +1272,49 @@ fn parse_preview(
                     parse_preview_fluids(sub, &mut out.fluids, warnings);
                 }
             }
+            "content" => {
+                if let Some(sub) = expect_table(v, "preview.content", warnings) {
+                    parse_preview_content(sub, &mut out.content, warnings);
+                }
+            }
             other => warnings.push(format!("Unknown config key 'preview.{other}'; ignoring.")),
+        }
+    }
+}
+
+fn parse_preview_content(tbl: &Table, out: &mut ContentConfig, warnings: &mut Vec<String>) {
+    let def = ContentConfig::default();
+    for (k, v) in tbl {
+        let path = format!("preview.content.{k}");
+        match k.as_str() {
+            "signs" => out.signs = parse_bool(v, &path, def.signs, warnings),
+            "banners" => out.banners = parse_bool(v, &path, def.banners, warnings),
+            "heads" => out.heads = parse_bool(v, &path, def.heads, warnings),
+            "pots" => out.pots = parse_bool(v, &path, def.pots, warnings),
+            "campfires" => out.campfires = parse_bool(v, &path, def.campfires, warnings),
+            "lecterns" => out.lecterns = parse_bool(v, &path, def.lecterns, warnings),
+            "max-entities" => {
+                out.max_entities = parse_i32(v, &path, def.max_entities, warnings);
+                if out.max_entities < 0 {
+                    warnings.push(format!("Config key '{path}' must be >= 0; using 0."));
+                    out.max_entities = 0;
+                }
+            }
+            "text-range" => {
+                out.text_range = parse_f64(v, &path, def.text_range, warnings);
+                if out.text_range < 0.0 {
+                    warnings.push(format!("Config key '{path}' must be >= 0; using 0."));
+                    out.text_range = 0.0;
+                }
+            }
+            "max-text-bytes" => {
+                out.max_text_bytes = parse_i32(v, &path, def.max_text_bytes, warnings);
+                if out.max_text_bytes < 64 {
+                    warnings.push(format!("Config key '{path}' must be >= 64; using 64."));
+                    out.max_text_bytes = 64;
+                }
+            }
+            other => warnings.push(format!("Unknown config key 'preview.content.{other}'; ignoring.")),
         }
     }
 }
@@ -1951,6 +2070,25 @@ viewer-scan-ticks = 99
         assert!(w.is_empty(), "{w:?}");
         let (cfg, w) = Config::from_toml("[preview.blocks]\nkeep-pairs = false\nnope = 1\n").unwrap();
         assert!(!cfg.preview.blocks.keep_pairs);
+        assert_eq!(w.len(), 1, "{w:?}");
+    }
+
+    #[test]
+    fn content_defaults_switches_and_bounds() {
+        let (cfg, w) = Config::from_toml("").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(cfg.preview.content, ContentConfig::default());
+        assert_eq!(cfg.preview.content.switches(), crate::preview::content_display::ContentSwitches::default());
+        let (cfg, w) = Config::from_toml(
+            "[preview.content]\nsigns = false\nmax-entities = 5\ntext-range = 2.5\nmax-text-bytes = 10\nwhat = 1\n",
+        )
+        .unwrap();
+        let c = &cfg.preview.content;
+        assert!(!c.signs && c.banners);
+        assert_eq!((c.max_entities, c.text_range, c.max_text_bytes), (5, 2.5, 64));
+        assert_eq!(w.len(), 2, "{w:?}");
+        let (cfg, w) = Config::from_toml("[preview.content]\ntext-range = 0\nmax-entities = -3\n").unwrap();
+        assert_eq!((cfg.preview.content.text_range, cfg.preview.content.max_entities), (0.0, 0));
         assert_eq!(w.len(), 1, "{w:?}");
     }
 

@@ -12,6 +12,7 @@
 //! `preview.block-refresh-ticks` is accepted and unused: Java rescans periodically as a safety
 //! net, here the interior scanner is the single source of block changes (`section_changed`).
 
+pub mod contents;
 pub mod exterior;
 pub mod interior;
 pub mod mirrors;

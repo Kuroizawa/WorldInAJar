@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 
 use pumpkin_plugin_api::Server;
 use pumpkin_plugin_api::java_packets::{CRemoveEntities, CSetEntityMetadata, CSpawnEntity, ClientboundPacket};
@@ -17,9 +18,11 @@ use pumpkin_plugin_api::uuid::Uuid;
 use tracing::debug;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::preview::Out;
+use wiaj_core::preview::content_display::SIGN_LINE_WIDTH;
 use wiaj_core::preview::wire::{
-    self, BlockDisplaySpec, Light, QuadSpec, R_TEXT_DISPLAY, block_change_metadata, block_display_metadata,
-    block_display_spawn, display_spawn, quad_change_metadata, quad_metadata, translation_metadata,
+    self, BlockDisplaySpec, Light, QUAD_TEXT, QuadSpec, R_TEXT_DISPLAY, TextSpec, block_change_metadata,
+    block_display_metadata, block_display_spawn, display_spawn, quad_change_metadata, quad_metadata, text_change_metadata,
+    text_metadata, translation_metadata,
 };
 
 use crate::state::{self, PreviewState};
@@ -47,6 +50,8 @@ pub enum EntityKind {
     Portal,
     /// A fluid quad (plan 18 §3.3): a text display showing only its background rectangle.
     Quad,
+    /// A content's text (plan 18 §3.6.2, sign text): a text display showing `payload`.
+    Text,
 }
 
 /// Payload of one virtual block display.
@@ -70,6 +75,8 @@ pub struct EntityData {
     pub rotation: [f32; 4],
     /// Background colour of a quad (ARGB); unused for blocks.
     pub argb: u32,
+    /// The text component of a [`EntityKind::Text`] display (network NBT).
+    pub payload: Option<Arc<Vec<u8>>>,
 }
 
 /// The identity rotation.
@@ -106,13 +113,30 @@ impl EntityData {
         }
     }
 
+    /// Wire spec of a content text display.
+    #[must_use]
+    pub fn text_spec(&self) -> TextSpec<'_> {
+        TextSpec {
+            translation: self.translation,
+            rotation: self.rotation,
+            scale: self.scale,
+            brightness: self.light,
+            component: self.payload.as_deref().map_or(&QUAD_TEXT[..], Vec::as_slice),
+            line_width: SIGN_LINE_WIDTH,
+        }
+    }
+
     /// World-space centre of the drawn box (distance sorting only).
     #[must_use]
     pub fn center(&self) -> [f64; 3] {
         let c = |i: usize| -> f64 {
             let p = self.pos.get(i).copied().unwrap_or(0.0);
             let t = self.translation.get(i).copied().unwrap_or(0.0);
-            let s = if self.kind == EntityKind::Quad { 0.0 } else { self.scale.get(i).copied().unwrap_or(1.0) };
+            let s = if matches!(self.kind, EntityKind::Quad | EntityKind::Text) {
+                0.0
+            } else {
+                self.scale.get(i).copied().unwrap_or(1.0)
+            };
             p + f64::from(t) + f64::from(s) * 0.5
         };
         [c(0), c(1), c(2)]
@@ -132,6 +156,7 @@ pub fn spawn_packets(id: i32, data: &EntityData, variant: u8) -> [ClientboundPac
     let spec = data.spec(variant);
     let (f, metadata) = match data.kind {
         EntityKind::Quad => (display_spawn(id, R_TEXT_DISPLAY, spec.pos), quad_metadata(&data.quad_spec())),
+        EntityKind::Text => (display_spawn(id, R_TEXT_DISPLAY, spec.pos), text_metadata(&data.text_spec())),
         EntityKind::Block | EntityKind::Portal => (block_display_spawn(id, spec.pos), block_display_metadata(&spec)),
     };
     [
@@ -158,6 +183,7 @@ pub fn meta_packet(id: i32, data: &EntityData, variant: u8) -> ClientboundPacket
         EntityKind::Block => block_change_metadata(data.state, data.light),
         EntityKind::Portal => translation_metadata(data.spec(variant).translation),
         EntityKind::Quad => quad_change_metadata(data.argb, data.light),
+        EntityKind::Text => text_change_metadata(data.payload.as_deref().map_or(&QUAD_TEXT[..], Vec::as_slice), data.light),
     };
     ClientboundPacket::CSetEntityMetadata(CSetEntityMetadata {
         entity_id: id,

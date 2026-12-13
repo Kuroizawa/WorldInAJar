@@ -30,6 +30,10 @@ use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::interior_geo::CellGeo;
 use wiaj_core::config::LightingMode;
 use wiaj_core::preview::LightPolicy;
+use wiaj_core::preview::content_display::content_displays;
+use wiaj_core::preview::form::ContentForm;
+use wiaj_core::preview::interior::interior_block_transform;
+use wiaj_core::preview::wire::Light;
 use wiaj_core::preview::content::{self, Content, ContentReads, ContentTarget, MAX_CONTENT_READS_PER_TICK};
 use wiaj_core::preview::interior::{
     InteriorJob, JobParams, OcclusionCache, OffsetCache, OutsideLight, OutsideSample, PURE_UNIT, READ_UNIT, Stage,
@@ -44,6 +48,7 @@ use wiaj_core::record::JarRecord;
 use wiaj_core::scan_budget::{self, SCANNER_SHARE, UnitRequest};
 
 use crate::interior::{palette, world};
+use crate::preview::contents::{self as content_entities, ContentEntities, ContentKey};
 use crate::preview::outside;
 use crate::preview::virtual_::{EntityData, EntityKind, SceneId, note_host_calls};
 use crate::state::{self, PlayerSnapshot, PreviewState};
@@ -139,6 +144,8 @@ pub struct InScene {
     job_forced: bool,
     /// Contents of the drawn block entities and their read cycle (plan 18 §3.6.1).
     pub contents: ContentReads,
+    /// Their extra displays (plan 18 §3.6.2); every viewer sees the text.
+    content_displays: ContentEntities,
 }
 
 impl InScene {
@@ -264,6 +271,7 @@ fn entity_of(s: &InScene, item: &InteriorItem) -> EntityData {
         light: item.light,
         rotation: item.rotation,
         argb: item.argb,
+        payload: None,
     }
 }
 
@@ -290,8 +298,8 @@ pub fn drop_scene(p: &mut PreviewState, jar: JarId) {
     for v in &scene.viewers {
         p.layer.hide_scene(*v, SceneId::Interior(jar));
     }
-    for id in scene.ids.values() {
-        p.layer.retire(*id);
+    for id in scene.ids.values().copied().chain(scene.content_displays.ids()) {
+        p.layer.retire(id);
     }
     refresh_active(p);
 }
@@ -362,6 +370,7 @@ pub fn create_scene(
         light_due: 0,
         job_forced: false,
         contents: ContentReads::default(),
+        content_displays: ContentEntities::default(),
     };
     // The surfaces exist at once; the outside blocks follow when the first job is done.
     for item in &surfaces {
@@ -400,6 +409,7 @@ pub fn enter_viewer(p: &mut PreviewState, jar: JarId, viewer: PlayerId, pos: [f6
         .iter()
         .filter_map(|item| scene.ids.get(&item.key).map(|id| (dist2(box_center(scene, item), pos), *id)))
         .collect();
+    list.extend(scene.content_displays.entries().map(|(id, d)| (dist2(d.center(), pos), id)));
     list.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     layer.show(
         viewer,
@@ -1460,6 +1470,7 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                 warn_now
             })
             .unwrap_or(false);
+            refresh_contents(jid, &interior_world);
             debug!(
                 "interior preview of jar {jid}: {} reads, {} blocks, {} ticks, cache hit {}, unchanged {}",
                 report.reads, report.blocks, report.ticks, report.cache_hit, report.unchanged
@@ -1548,14 +1559,21 @@ pub fn tick_contents(server: &Server, budget: &mut Budget) {
     })
     .unwrap_or_default();
     for (jid, world_key, origin, batch) in batches {
-        if !budget.time_left() {
-            // Not read this cycle; the next cycle comes with the next sampling result.
-            break;
-        }
-        let Some(world) = crate::worlds::by_key(server, &world_key) else { continue };
+        let world = if budget.time_left() { crate::worlds::by_key(server, &world_key) } else { None };
+        let Some(world) = world else {
+            // Not read this cycle (no time left, or the world is gone): the records stay, the
+            // cycle does not count as complete; the next one comes with the next sampling result.
+            state::with_preview(|p| {
+                if let Some(s) = p.interior.scenes.get_mut(&jid) {
+                    s.contents.skip();
+                }
+            });
+            continue;
+        };
         note_host_calls(1);
         let mut loaded: HashMap<(i32, i32), bool> = HashMap::new();
         let mut read: Vec<(u32, Option<Content>)> = Vec::with_capacity(batch.len());
+        let mut skipped = false;
         for t in batch {
             let [x, y, z] = [
                 origin[0].saturating_add(t.d[0]),
@@ -1567,23 +1585,32 @@ pub fn tick_contents(server: &Server, budget: &mut Budget) {
                 world.is_chunk_loaded(x >> 4, z >> 4)
             });
             if !chunk_loaded {
+                skipped = true;
                 continue;
             }
             note_host_calls(1);
             let nbt = world.get_block_entity_nbt(BlockPos { x, y, z });
             read.push((t.index, nbt.and_then(|n| content::parse(t.kind, &n))));
         }
-        let done = state::with_preview(|p| {
+        let (done, changed) = state::with_preview(|p| {
             p.interior.content_reads = p.interior.content_reads.saturating_add(read.len() as u64);
-            let s = p.interior.scenes.get_mut(&jid)?;
+            let Some(s) = p.interior.scenes.get_mut(&jid) else { return (None, false) };
             for (index, c) in read {
                 s.contents.store(index, c);
             }
-            (!s.contents.pending()).then(|| {
+            if skipped {
+                s.contents.skip();
+            }
+            let changed = s.contents.take_changed();
+            let done = s.contents.complete().then(|| {
                 (occlusion_key(&s.world, s.origin, radius, s.scale, &s.assembly), s.contents.to_cache())
-            })
+            });
+            (done, changed)
         })
-        .flatten();
+        .unwrap_or((None, false));
+        if changed {
+            refresh_contents(jid, &world::world_name());
+        }
         if let Some((key, records)) = done {
             outside::note_contents(jid, key, Arc::new(records));
         }
@@ -1616,4 +1643,76 @@ fn run_pure(job: &mut InteriorJob, pure_floor: &mut usize, budget: &mut Budget) 
     }
     state::with_preview(|p| p.interior.occlusion = cache);
     finished
+}
+
+/// Brings `jar`'s content displays in line with its read records (plan 18 §3.6.2): every target
+/// with a record, at its block display's place and light. Three short lock scopes (scene, palette,
+/// scene); no host call.
+fn refresh_contents(jar: JarId, interior_world: &str) {
+    struct Found {
+        d: [i32; 3],
+        state: u16,
+        content: Arc<Content>,
+        light: Option<Light>,
+    }
+    let cfg = state::config();
+    let switches = cfg.preview.content.switches();
+    let Some((found, center, scale, size)) = state::with_preview(|p| {
+        let s = p.interior.scenes.get(&jar)?;
+        // The drawn block of each target: its state and light (a target that is not drawn any
+        // more has no display).
+        let drawn: HashMap<[i32; 3], (u16, Option<Light>)> = s
+            .items
+            .iter()
+            .filter_map(|item| match item.key {
+                InteriorKey::Block(d) => Some((d, (item.state, item.light))),
+                _ => None,
+            })
+            .collect();
+        let found: Vec<Found> = s
+            .contents
+            .targets()
+            .iter()
+            .filter_map(|t| {
+                let content = s.contents.get(t.index)?.clone();
+                let (state, light) = *drawn.get(&t.d)?;
+                Some(Found { d: t.d, state, content, light })
+            })
+            .collect();
+        debug!(
+            "interior preview of jar {jar}: {} content target(s), {} record(s), {} with a drawn block",
+            s.contents.targets().len(),
+            s.contents.len(),
+            found.len()
+        );
+        Some((found, center_of(s), s.scale, s.size))
+    })
+    .flatten() else {
+        return;
+    };
+    let forms: Vec<Option<ContentForm>> =
+        state::with_palette(|pl| found.iter().map(|f| pl.facts.forms.content(f.state).cloned()).collect())
+            .unwrap_or_default();
+    let unit = f64::from(scale);
+    let mut list: Vec<(ContentKey, EntityData)> = Vec::new();
+    for (f, form) in found.iter().zip(forms) {
+        let Some(form) = form else { continue };
+        let (corner, _) = interior_block_transform(f.d, scale, size);
+        for disp in content_displays(&form, &f.content, f.light, &switches) {
+            let map = |p: [f64; 3]| {
+                let at = |i: usize| (f64::from(corner.get(i).copied().unwrap_or(0.0)) + p.get(i).copied().unwrap_or(0.0) * unit) as f32;
+                [at(0), at(1), at(2)]
+            };
+            list.push(((f.d, disp.part), content_entities::entity(center, &disp, &map, unit)));
+        }
+    }
+    state::with_preview(|p| {
+        let PreviewState { layer, interior, .. } = p;
+        let Some(s) = interior.scenes.get_mut(&jar) else { return };
+        if list.is_empty() && s.content_displays.is_empty() {
+            return;
+        }
+        let viewers: Vec<PlayerId> = s.viewers.iter().copied().collect();
+        s.content_displays.apply(layer, SceneId::Interior(jar), interior_world, list, &viewers, &viewers);
+    });
 }

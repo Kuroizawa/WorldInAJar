@@ -22,6 +22,7 @@
 //! * [`fluid_mesh`] - fluids as merged translucent quads (plan 18).
 
 pub mod content;
+pub mod content_display;
 pub mod diff;
 pub mod fluid_mesh;
 pub mod form;

@@ -1544,6 +1544,202 @@ impl Ctx {
                     }
                 })
             }
+            "edit_sign" => {
+                // edit_sign <x y z> <front|back> "<l1|l2|l3|l4>" (plan 18): right-clicks the sign
+                // with the hand as it is (it must be empty: the click opens the editor and makes
+                // this player its editor), then sends the sign update packet for that side.
+                let usage = "edit_sign <x y z> <front|back> \"<l1|l2|l3|l4>\"";
+                let (b, n) = self.block_arg(&a, 0)?;
+                let front = match a.get(n).map(String::as_str) {
+                    Some("front") => true,
+                    Some("back") => false,
+                    _ => return Err(usage.into()),
+                };
+                let text = a.get(n + 1).ok_or(usage)?;
+                let parts: Vec<&str> = text.split('|').collect();
+                let line = |i: usize| parts.get(i).copied().unwrap_or("");
+                bot.use_on(b, 1, None, false).await?;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                bot.update_sign(b, front, [line(0), line(1), line(2), line(3)]).await?;
+                Ok(Outcome::Ok)
+            }
+            "expect_text" => {
+                // expect_text <cmp> <n> "<l1|l2|..>|*" [light:<cond>] [timeout] (plan 18): the
+                // number of live text displays that are not fluid quads whose plain text, split
+                // into trimmed lines without the trailing empty ones, is the given one.
+                let usage = "expect_text <cmp> <n> \"<l1|l2|..>|*\" [light:<cond>] [timeout]";
+                let cmp = Cmp::parse(a.first().ok_or(usage)?)?;
+                let n: usize = a.get(1).ok_or(usage)?.parse().map_err(|_| "bad count")?;
+                let want = a.get(2).ok_or(usage)?.clone();
+                let light = a.iter().skip(3).find_map(|t| t.strip_prefix("light:")).map(LightCond::parse).transpose()?;
+                let t = a.iter().skip(3).find(|v| !v.starts_with("light:")).map_or(Ok(Duration::from_secs(3)), |v| parse_duration(v))?;
+                let count_of = |s: &State| -> usize {
+                    texts(s)
+                        .into_iter()
+                        .filter(|(_, c)| want == "*" || c.joined() == want)
+                        .filter(|(e, _)| light.as_ref().is_none_or(|l| l.holds(e.light())))
+                        .count()
+                };
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        let count = count_of(&s);
+                        (cmp.holds(count, n) && health(&s).is_none()).then_some(count)
+                    })
+                    .await;
+                let s = lock(&self.bot.state);
+                Ok(match (found, health(&s)) {
+                    (Some(c), _) => Outcome::Pass(format!("{c} text display(s) \"{want}\"")),
+                    (None, Some(problem)) => Outcome::Fail(problem),
+                    (None, None) => Outcome::Fail(format!(
+                        "{} text display(s) \"{want}\", wanted {} {n}; texts: {}",
+                        count_of(&s),
+                        cmp.name(),
+                        describe_texts(&s)
+                    )),
+                })
+            }
+            "expect_text_color" => {
+                // expect_text_color <#RRGGBB> <cmp> <n> [text=<l1|l2..>] [timeout] (plan 18): the
+                // number of text displays (not quads) whose root colour is the given one.
+                let usage = "expect_text_color <#RRGGBB> <cmp> <n> [text=<l1|..>] [timeout]";
+                let colour = a.first().ok_or(usage)?.to_ascii_uppercase();
+                let cmp = Cmp::parse(a.get(1).ok_or(usage)?)?;
+                let n: usize = a.get(2).ok_or(usage)?.parse().map_err(|_| "bad count")?;
+                let want = a.iter().skip(3).find_map(|t| t.strip_prefix("text=")).map(str::to_owned);
+                let t = a.iter().skip(3).find(|v| !v.starts_with("text=")).map_or(Ok(Duration::from_secs(3)), |v| parse_duration(v))?;
+                let count_of = |s: &State| -> usize {
+                    texts(s)
+                        .into_iter()
+                        .filter(|(_, c)| want.as_ref().is_none_or(|w| c.joined() == *w))
+                        .filter(|(_, c)| c.color.as_ref().is_some_and(|k| k.to_ascii_uppercase() == colour))
+                        .count()
+                };
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        let count = count_of(&s);
+                        (cmp.holds(count, n) && health(&s).is_none()).then_some(count)
+                    })
+                    .await;
+                let s = lock(&self.bot.state);
+                Ok(match (found, health(&s)) {
+                    (Some(c), _) => Outcome::Pass(format!("{c} text display(s) in {colour}")),
+                    (None, Some(problem)) => Outcome::Fail(problem),
+                    (None, None) => Outcome::Fail(format!(
+                        "{} text display(s) in {colour}, wanted {} {n}; texts: {}",
+                        count_of(&s),
+                        cmp.name(),
+                        describe_texts(&s)
+                    )),
+                })
+            }
+            "expect_display_rotation" => {
+                // expect_display_rotation <qx> <qy> <qz> <qw> [tol] [text=<l1|..>] [timeout]
+                // (plan 18): a live display has this left rotation (q and -q are the same turn);
+                // with text=, a text display with that text.
+                let usage = "expect_display_rotation <qx> <qy> <qz> <qw> [tol] [text=<l1|..>] [timeout]";
+                let mut q = [0f32; 4];
+                for (i, slot) in q.iter_mut().enumerate() {
+                    *slot = a.get(i).ok_or(usage)?.parse().map_err(|_| usage)?;
+                }
+                let rest: Vec<&String> = a.iter().skip(4).collect();
+                let want = rest.iter().find_map(|t| t.strip_prefix("text=")).map(str::to_owned);
+                let plain: Vec<&&String> = rest.iter().filter(|t| !t.starts_with("text=")).collect();
+                let (tol, t) = match plain.as_slice() {
+                    [] => (1e-4, Duration::from_secs(3)),
+                    [x] if !x.ends_with('s') && !x.ends_with('t') => (x.parse().map_err(|_| "bad tol")?, Duration::from_secs(3)),
+                    [x] => (1e-4, parse_duration(x)?),
+                    [x, y, ..] => (x.parse().map_err(|_| "bad tol")?, parse_duration(y)?),
+                };
+                let same = |r: [f32; 4]| {
+                    let d1 = r.iter().zip(q).all(|(a, b)| (a - b).abs() <= tol);
+                    let d2 = r.iter().zip(q).all(|(a, b)| (a + b).abs() <= tol);
+                    d1 || d2
+                };
+                let check = |s: &State| -> Result<String, String> {
+                    let cands: Vec<(i32, [f32; 4], String)> = match &want {
+                        Some(w) => texts(s)
+                            .into_iter()
+                            .filter(|(_, c)| c.joined() == *w)
+                            .map(|(e, c)| (e.id, e.rotation_or_default(), c.joined()))
+                            .collect(),
+                        None => s
+                            .entities
+                            .values()
+                            .filter(|e| !e.removed && (e.ty == entities::block_display_type() || e.ty == entities::text_display_type()))
+                            .map(|e| (e.id, e.rotation_or_default(), String::new()))
+                            .collect(),
+                    };
+                    match cands.iter().find(|c| same(c.1)) {
+                        Some(c) => Ok(format!("#{} rotation {:?}", c.0, c.1)),
+                        None => Err(format!(
+                            "no display with rotation {q:?} (tol {tol}); seen: {:?}",
+                            cands.iter().take(12).map(|c| (c.0, c.1, c.2.clone())).collect::<Vec<_>>()
+                        )),
+                    }
+                };
+                let found = self.poll(t, |c| check(&lock(&c.bot.state)).ok()).await;
+                Ok(match found {
+                    Some(m) => Outcome::Pass(m),
+                    None => Outcome::Fail(check(&lock(&self.bot.state)).err().unwrap_or_default()),
+                })
+            }
+            "expect_text_at" => {
+                // expect_text_at "<l1|..>" @<block> <px> <py> <pz> <sx> <sy> [tol=0.002] [timeout]
+                // (plan 18): a text display with that text is anchored at the block-local point p
+                // of the single block display of <block> (its minimum corner plus p times its
+                // box size) and has the scale (sx, sy) times that size. Both previews draw a
+                // block by its display, so the numbers are the vanilla ones of plan 18 3.6.2.
+                let usage = "expect_text_at \"<l1|..>\" @<block> <px> <py> <pz> <sx> <sy> [tol=0.002] [timeout]";
+                let want = a.first().ok_or(usage)?.clone();
+                let block = a.get(1).and_then(|b| b.strip_prefix('@')).ok_or(usage)?.to_owned();
+                let mut v = [0f64; 5];
+                for (i, slot) in v.iter_mut().enumerate() {
+                    *slot = a.get(2 + i).ok_or(usage)?.parse().map_err(|_| usage)?;
+                }
+                let tol: f64 = a.iter().find_map(|t| t.strip_prefix("tol=")).map_or(Ok(0.002), |t| t.parse().map_err(|_| "bad tol"))?;
+                let t = a.iter().skip(7).find(|x| !x.starts_with("tol=")).map_or(Ok(Duration::from_secs(3)), |x| parse_duration(x))?;
+                let check = |s: &State| -> Result<String, String> {
+                    let refs = displays_of_block(s, entities::block_display_type(), &block);
+                    let [r] = refs.as_slice() else {
+                        return Err(format!("{} displays of {block}, expected one as the reference", refs.len()));
+                    };
+                    let m = r.min_corner();
+                    let bs = r.scale_or_default();
+                    let at = [
+                        m[0] + v[0] * f64::from(bs[0]),
+                        m[1] + v[1] * f64::from(bs[1]),
+                        m[2] + v[2] * f64::from(bs[2]),
+                    ];
+                    let sc = [v[3] * f64::from(bs[0]), v[4] * f64::from(bs[1])];
+                    let mut seen = Vec::new();
+                    for (e, c) in texts(s) {
+                        if c.joined() != want {
+                            continue;
+                        }
+                        let p = e.min_corner();
+                        let es = e.scale_or_default();
+                        let ok = p.iter().zip(at).all(|(g, w)| (g - w).abs() <= tol)
+                            && (f64::from(es[0]) - sc[0]).abs() <= tol
+                            && (f64::from(es[1]) - sc[1]).abs() <= tol;
+                        let desc = format!("#{} at {:.4} {:.4} {:.4} scale {:.4} {:.4}", e.id, p[0], p[1], p[2], es[0], es[1]);
+                        if ok {
+                            return Ok(desc);
+                        }
+                        seen.push(desc);
+                    }
+                    Err(format!(
+                        "no text \"{want}\" at {:.4} {:.4} {:.4} scale {:.4} {:.4} (tol {tol}); seen: {seen:?}",
+                        at[0], at[1], at[2], sc[0], sc[1]
+                    ))
+                };
+                let found = self.poll(t, |c| check(&lock(&c.bot.state)).ok()).await;
+                Ok(match found {
+                    Some(m) => Outcome::Pass(m),
+                    None => Outcome::Fail(check(&lock(&self.bot.state)).err().unwrap_or_default()),
+                })
+            }
             "expect_quad" => {
                 // expect_quad <water|lava|AARRGGBB|*> <cmp> <n> [light:<cond>] [timeout] (plan 18):
                 // the number of live fluid quads (text displays showing " " with a background) of
@@ -1860,6 +2056,29 @@ fn quads(s: &State) -> Vec<&TrackedEntity> {
         .values()
         .filter(|e| e.ty == ty && !e.removed && e.text.as_deref() == Some(&[0x08, 0x00, 0x01, 0x20][..]))
         .collect()
+}
+
+/// Live text displays that are not fluid quads, with their decoded component.
+fn texts(s: &State) -> Vec<(&TrackedEntity, crate::component::Component)> {
+    let ty = entities::text_display_type();
+    let mut v: Vec<(&TrackedEntity, crate::component::Component)> = s
+        .entities
+        .values()
+        .filter(|e| e.ty == ty && !e.removed && e.text.as_deref() != Some(&[0x08, 0x00, 0x01, 0x20][..]))
+        .filter_map(|e| Some((e, crate::component::decode(e.text.as_deref()?).ok()?)))
+        .collect();
+    v.sort_by_key(|(e, _)| e.id);
+    v
+}
+
+/// A short list of the live texts for a failure message.
+fn describe_texts(s: &State) -> String {
+    let all: Vec<String> = texts(s)
+        .iter()
+        .take(16)
+        .map(|(e, c)| format!("#{} \"{}\" {} {:?}", e.id, c.joined(), c.color.as_deref().unwrap_or("-"), e.light()))
+        .collect();
+    format!("[{}]", all.join(", "))
 }
 
 /// The colours `expect_quad` accepts.

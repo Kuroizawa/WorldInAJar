@@ -1,0 +1,99 @@
+# config: preview.exterior.viewer-distance=20
+# Plan 18 phase 7: sign text in both previews (3.6.2). Two bots: this one (A) stays OUTSIDE and
+# watches the miniature; the occupant (WiajBot2) plays preview_signs.bot2 and watches the
+# interior preview of the outside.
+#
+# Each side builds the same set: a standing oak sign turned by 4/16 (text on both sides, the
+# front dyed red), a birch wall sign facing south with glowing lime text, a spruce hanging sign.
+# Asserted against the vanilla numbers (StandingSignRenderer / HangingSignRenderer chains):
+# plain text, colour (#660000 = red x 0.4, #000000, glowing lime #BFFF00), light (glowing text at
+# full light), anchor and scale relative to the sign's own block display, rotation. Then each
+# bot edits a sign of the other's view by hand (the sign update packet: sign-change-event), and
+# the new text shows within 1 s. Last, A walks beyond `preview.content.text-range` (8): the text
+# goes, the sign blocks stay; back in range it returns. The viewer distance is raised to 20 so
+# the text range can cut (at the default 6 every viewer is within it).
+#
+# J = the jar block = anchor + (0, 0, -2).
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+expect_chat "SYNC_B_READY" 30s
+cmd gamemode survival
+anchor
+cmd fill ~-8 ~-1 ~-6 ~16 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-8 ~ ~-6 ~16 ~6 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+cmd clear {bot}
+# The outside set, west of the jar, for the occupant's view of the outside.
+cmd setblock ~-3 ~ ~-2 minecraft:oak_sign[rotation=4]
+cmd setblock ~-3 ~ ~-5 minecraft:stone
+cmd setblock ~-3 ~ ~-4 minecraft:birch_wall_sign[facing=south]
+cmd setblock ~-5 ~2 ~-2 minecraft:stone
+cmd setblock ~-5 ~1 ~-2 minecraft:spruce_hanging_sign[rotation=0,attached=false]
+wait 3t
+cmd data merge block ~-3 ~ ~-2 {front_text:{messages:['Out','Front','',''],color:'red'},back_text:{messages:['Out','Back','','']}}
+cmd data merge block ~-3 ~ ~-4 {front_text:{messages:['Out','Glow','',''],color:'lime',has_glowing_text:1b}}
+cmd data merge block ~-5 ~1 ~-2 {front_text:{messages:['Out','Hang','','']}}
+wait 5t
+console tellraw @a "SYNC_A_PLACED"
+
+# --- the miniature: the occupant's set
+expect_chat "SYNC_B_BUILT" 60s
+expect_text == 1 "In|Front" 30s
+expect_text == 1 "In|Back" 5s
+expect_text == 1 "In|Glow" light:block==15 5s
+expect_text == 1 "In|Glow" light:sky==15 1s
+expect_text == 1 "In|Hang" 5s
+expect_text == 4 "*" 5s
+expect_text == 1 "In|Front" light:set 1s
+expect_text_color "#660000" == 1 text=In|Front
+expect_text_color "#000000" == 1 text=In|Back
+expect_text_color "#BFFF00" == 1 text=In|Glow
+expect_text_color "#000000" == 1 text=In|Hang
+expect_display_rotation 0 -0.70711 0 0.70711 0.0001 text=In|Front
+expect_display_rotation 0 0.70711 0 0.70711 0.0001 text=In|Back
+expect_display_rotation 0 0 0 1 0.0001 text=In|Glow
+expect_display_rotation 0 0 0 1 0.0001 text=In|Hang
+expect_text_at In|Front @oak_sign 0.45333 0.63542 0.48958 0.41667 0.41667 tol=0.0001
+expect_text_at In|Back @oak_sign 0.54667 0.63542 0.51042 0.41667 0.41667 tol=0.0001
+expect_text_at In|Glow @birch_wall_sign 0.48958 0.32292 0.10917 0.41667 0.41667 tol=0.0001
+expect_text_at In|Hang @spruce_hanging_sign 0.48594 0.06453 0.573 0.5625 0.50625 tol=0.0001
+expect_chat "SYNC_B_SEEN" 60s
+
+# --- A edits the outside sign by hand: the occupant sees it within 1 s
+wait 4s
+edit_sign ~-3 ~ ~-2 front "Out|Edited"
+console tellraw @a "SYNC_A_EDITED"
+
+# --- the occupant edits its sign: the miniature shows it within 1 s
+expect_chat "SYNC_B_EDITED" 30s
+expect_text == 1 "In|Edited" 1s
+expect_text == 0 "In|Front" 1s
+expect_text_color "#660000" == 1 text=In|Edited
+
+# --- the text range: 12 blocks east of the jar box (beyond 8) the text goes, the blocks stay
+move ~4.5 ~ ~0.5
+wait 5t
+move ~8.5 ~ ~0.5
+wait 5t
+move ~12.5 ~ ~0.5
+expect_text == 0 "*" 3s
+expect_display_block oak_sign == 1 1s
+expect_display_block birch_wall_sign == 1 1s
+move ~8.5 ~ ~0.5
+wait 5t
+move ~4.5 ~ ~0.5
+expect_text == 4 "*" 3s
+expect_text == 1 "In|Edited" 1s
+console tellraw @a "SYNC_A_DONE"
+wait 1s
+expect_no_log "ERROR"

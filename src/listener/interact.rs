@@ -11,7 +11,7 @@
 
 use pumpkin_plugin_api::common::Hand;
 use pumpkin_plugin_api::events::{
-    EventHandler, EventPriority, PlayerInteractEvent,
+    EventHandler, EventPriority, PlayerInteractEvent, SignChangeEvent,
 };
 use pumpkin_plugin_api::{BlockDirection, Context, ItemStack, Player, Server};
 use tracing::debug;
@@ -37,7 +37,24 @@ pub fn register_events(context: &Context) -> Result<(), String> {
             EventPriority::Highest,
             true,
         );
+    context.register_event_handler::<SignChangeEvent, _>(SignEditHandler, EventPriority::Lowest, false);
     Ok(())
+}
+
+/// Plan 18 §3.6.3: a sign edit changes the block entity only, without a place or break event.
+/// The sign is probed two ticks later (the host has written the text by then): inside a jar the
+/// section is rescanned and the miniature follows, outside an interior scene rereads it.
+struct SignEditHandler;
+
+impl EventHandler<SignChangeEvent> for SignEditHandler {
+    async fn handle(&self, _server: Server, event: pumpkin_plugin_api::events::EventRef<'_, SignChangeEvent>) {
+        let Ok(event) = event.get() else { return };
+        if !event.cancelled {
+            let p = event.block_pos;
+            let world = crate::worlds::key_of(&event.target_world);
+            queue_probe_in(world, [p.x, p.y, p.z]);
+        }
+    }
 }
 
 struct JarInteractHandler;
@@ -112,7 +129,7 @@ impl EventHandler<PlayerInteractEvent> for JarInteractHandler {
             && !wiaj_out.cancelled
             && let Some(clicked) = wiaj_out.clicked_pos
         {
-            queue_probe(&wiaj_out.player, [clicked.x, clicked.y, clicked.z]);
+            queue_probe_in(crate::worlds::key_of(&wiaj_out.player.get_world()), [clicked.x, clicked.y, clicked.z]);
         }
         let _ = wiaj_event.set(wiaj_out);
     }
@@ -122,7 +139,7 @@ impl EventHandler<PlayerInteractEvent> for JarInteractHandler {
 /// changes a block without a place or break event. Two ticks later (the host has written the
 /// block by then) the block is read once and a preview rescan queued when it changed. Only when
 /// a preview could show the block: an occupied jar (the miniature) or an interior scene.
-fn queue_probe(player: &Player, pos: [i32; 3]) {
+fn queue_probe_in(world: String, pos: [i32; 3]) {
     let miniature = state::with_scanner(|s| !s.occupied_jars.is_empty()).unwrap_or(false);
     if !miniature && !hooks::preview::active() {
         return;
@@ -142,7 +159,6 @@ fn queue_probe(player: &Player, pos: [i32; 3]) {
     if !fresh {
         return;
     }
-    let world = crate::worlds::key_of(&player.get_world());
     crate::tick::run_later(PROBE_DELAY_TICKS, crate::tick::Job::ProbeBlock { world, pos });
 }
 

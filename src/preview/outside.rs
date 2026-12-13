@@ -35,6 +35,7 @@ use pumpkin_plugin_api::Server;
 use tracing::{debug, error, info, warn};
 use wiaj_core::assembly::JarAssembly;
 use wiaj_core::ids::JarId;
+use wiaj_core::preview::content::{self, ContentTarget, MAX_CONTENT_READS_PER_TICK};
 use wiaj_core::preview::interior::{InteriorJob, OcclusionCache, READ_UNIT, Stage};
 use wiaj_core::preview::wire::Light;
 use wiaj_core::preview::outside_cache::{
@@ -97,6 +98,19 @@ pub struct CaptureRun {
     ns: u64,
 }
 
+/// The content reads that follow a capture (plan 18 §3.6.1): the area is loaded now, so the
+/// block entities of its content blocks are read too, and a scene drawn from the cache later
+/// (nobody outside, the chunks unloaded) still shows sign text.
+#[derive(Debug)]
+struct ContentRun {
+    key: u64,
+    world: String,
+    origin: [i32; 3],
+    targets: Vec<ContentTarget>,
+    next: usize,
+    records: Vec<(u32, Vec<u8>)>,
+}
+
 /// Counters of the cache (selftest / diagnostics).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -135,6 +149,7 @@ pub struct OutsideCacheState {
     /// The in-memory cache.
     pub cache: OutsideCache,
     jobs: HashMap<JarId, CaptureRun>,
+    contents: HashMap<JarId, ContentRun>,
     wanted: HashMap<JarId, Wanted>,
     dirty: HashMap<JarId, u64>,
     last_attempt: HashMap<JarId, u64>,
@@ -149,7 +164,7 @@ pub struct OutsideCacheState {
 
 impl OutsideCacheState {
     fn is_busy(&self) -> bool {
-        !self.jobs.is_empty() || !self.wanted.is_empty() || !self.dirty.is_empty() || self.cache.has_dirty()
+        !self.jobs.is_empty() || !self.contents.is_empty() || !self.wanted.is_empty() || !self.dirty.is_empty() || self.cache.has_dirty()
     }
 }
 
@@ -293,6 +308,7 @@ pub fn forget(jar: JarId) {
 fn cancel_work() {
     state::with_outside(|o| {
         o.jobs.clear();
+        o.contents.clear();
         o.wanted.clear();
         o.dirty.clear();
     });
@@ -581,6 +597,7 @@ pub fn tick(server: &Server, budget: &mut Budget) {
         start_due(server, &cfg, now);
     }
     step_jobs(server, budget, &cfg, now);
+    step_contents(server, budget);
     flush(false);
 }
 
@@ -815,7 +832,30 @@ fn step_jobs(server: &Server, budget: &mut Budget, cfg: &wiaj_core::config::Conf
 
 fn finish(jar: JarId, cr: CaptureRun, now: u64) {
     let CaptureRun { job, layout, started, ns } = cr;
+    let offsets = Arc::clone(job.offsets());
     let out = job.finish();
+    // The content blocks of the area, nearest first (the offsets are in that order); read even
+    // when the states are unchanged (a sign edit changes no state).
+    let targets: Vec<ContentTarget> = state::with_palette(|pl| {
+        offsets
+            .iter()
+            .zip(out.states.iter())
+            .enumerate()
+            .filter_map(|(i, (d, s))| {
+                let kind = pl.facts.forms.content(*s)?.kind;
+                Some(ContentTarget { index: u32::try_from(i).ok()?, d: *d, kind })
+            })
+            .collect()
+    })
+    .unwrap_or_default();
+    let run = ContentRun {
+        key: layout.key,
+        world: layout.world.clone(),
+        origin: layout.origin,
+        targets,
+        next: 0,
+        records: Vec::new(),
+    };
     if out.unchanged {
         state::with_outside(|o| {
             o.stats.unchanged = o.stats.unchanged.saturating_add(1);
@@ -823,6 +863,7 @@ fn finish(jar: JarId, cr: CaptureRun, now: u64) {
             o.stats.last_capture_ns = ns;
         });
         debug!("outside capture of jar {jar}: unchanged ({} reads, {} us)", out.reads, ns / 1000);
+        state::with_outside(|o| o.contents.insert(jar, run));
         return;
     }
     let outcome = store(jar, layout, out.states, out.light);
@@ -837,9 +878,75 @@ fn finish(jar: JarId, cr: CaptureRun, now: u64) {
         ns / 1000,
         now.saturating_sub(started).saturating_add(1)
     );
+    state::with_outside(|o| o.contents.insert(jar, run));
     if outcome == PutOutcome::Stored {
         // A scene that is drawn from the cache (nobody can sample the area live) picks it up.
         interior::mark_dirty(jar);
+    }
+}
+
+/// Reads the content blocks of finished captures: at most [`MAX_CONTENT_READS_PER_TICK`] block
+/// entities per tick, every chunk checked first (R3: an unloaded chunk ends the run, the cache
+/// keeps its older records). A finished run replaces the jar's content records.
+fn step_contents(server: &Server, budget: &mut Budget) {
+    let ids: Vec<JarId> = state::with_outside(|o| {
+        let mut v: Vec<JarId> = o.contents.keys().copied().collect();
+        v.sort_unstable();
+        v
+    })
+    .unwrap_or_default();
+    let mut left = MAX_CONTENT_READS_PER_TICK;
+    for jar in ids {
+        if left == 0 || !budget.time_left() {
+            break;
+        }
+        let Some(mut run) = state::with_outside(|o| o.contents.remove(&jar)).flatten() else {
+            continue;
+        };
+        let Some(world) = crate::worlds::by_key(server, &run.world) else {
+            count_host(1);
+            continue;
+        };
+        let mut calls = 1u64;
+        let mut loaded: HashMap<(i32, i32), bool> = HashMap::new();
+        let mut gone = false;
+        while left > 0 {
+            let Some(t) = run.targets.get(run.next).copied() else { break };
+            let [x, y, z] = [
+                run.origin[0].saturating_add(t.d[0]),
+                run.origin[1].saturating_add(t.d[1]),
+                run.origin[2].saturating_add(t.d[2]),
+            ];
+            let ok = *loaded.entry((x >> 4, z >> 4)).or_insert_with(|| {
+                calls += 1;
+                world.is_chunk_loaded(x >> 4, z >> 4)
+            });
+            if !ok {
+                gone = true;
+                break;
+            }
+            calls += 1;
+            left -= 1;
+            let parsed = world.get_block_entity_nbt(BlockPos { x, y, z }).and_then(|n| content::parse(t.kind, &n));
+            if let Some(c) = parsed {
+                run.records.push((t.index, content::encode_record(&c)));
+            }
+            run.next += 1;
+        }
+        drop(world);
+        count_host(calls);
+        if gone {
+            debug!("outside content reads of jar {jar} dropped: the area was unloaded");
+            continue;
+        }
+        if run.next < run.targets.len() {
+            state::with_outside(|o| o.contents.insert(jar, run));
+            continue;
+        }
+        run.records.sort_by_key(|(i, _)| *i);
+        let n = run.records.len();
+        note_contents(jar, run.key, Arc::new(run.records));
+        debug!("outside content reads of jar {jar}: {n} record(s) of {} block(s)", run.targets.len());
     }
 }
 

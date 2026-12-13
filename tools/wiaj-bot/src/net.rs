@@ -38,7 +38,7 @@ use pumpkin_protocol::java::server::login::{SLoginAcknowledged, SLoginStart};
 use pumpkin_protocol::java::server::play::{
     SChatCommand, SChunkBatch, SClickSlot, SCloseContainer, SClientCommand, SConfirmTeleport, SKeepAlive,
     SPlayPong, SPlayerAction, SPlayerInput, SPlayerLoaded, SPlayerPositionRotation,
-    SPlayerRotation, SSetHeldItem, SUseItem, SUseItemOn, SlotActionType, Status,
+    SPlayerRotation, SSetHeldItem, SUpdateSign, SUseItem, SUseItemOn, SlotActionType, Status,
 };
 use pumpkin_protocol::packet::MultiVersionJavaPacket;
 use pumpkin_protocol::ser::{NetworkReadExt, NetworkReadSliceExt, NetworkWriteExt};
@@ -578,6 +578,23 @@ impl Bot {
             inside_block: false,
             is_against_world_border: false,
             sequence: VarInt(seq),
+        })
+        .await
+    }
+
+    /// Sends the sign update packet (the text a client's sign editor submits) for one side.
+    pub async fn update_sign(&self, block: BlockPos, front: bool, lines: [&str; 4]) -> Result<(), String> {
+        self.transcript.log(&format!(
+            ">> update_sign {} {} {} {} {:?}",
+            block.0.x, block.0.y, block.0.z, if front { "front" } else { "back" }, lines
+        ));
+        send(&self.writer, &SUpdateSign {
+            location: block,
+            is_front_text: front,
+            line_1: lines[0],
+            line_2: lines[1],
+            line_3: lines[2],
+            line_4: lines[3],
         })
         .await
     }

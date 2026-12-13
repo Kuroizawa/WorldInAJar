@@ -16,8 +16,10 @@ use wiaj_core::assembly::JarAssembly;
 use wiaj_core::face::Face;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::preview::fluid_mesh::{Quad, QuadKey, fluid_light, shaded_argb};
-use wiaj_core::preview::form::FluidKind;
-use wiaj_core::preview::transform::{exterior_quad_transform, portal_transform};
+use wiaj_core::preview::content as be;
+use wiaj_core::preview::content_display::{ContentSwitches, content_displays, within_text_range};
+use wiaj_core::preview::form::{ContentForm, FluidKind};
+use wiaj_core::preview::transform::{exterior_point, exterior_quad_transform, exterior_unit, portal_transform};
 use wiaj_core::preview::viewer::chunk_of;
 use wiaj_core::preview::wire::Light;
 use wiaj_core::preview::{
@@ -29,6 +31,7 @@ use wiaj_core::record::JarRecord;
 use wiaj_core::snapshot::Snapshot;
 
 use crate::interior::{content, palette};
+use crate::preview::contents::{self, ContentEntities, ContentKey};
 use crate::preview::virtual_::{EntityData, EntityKind, SceneId, note_host_calls};
 use crate::state::{self, PlayerSnapshot, PreviewState};
 use crate::tick::{self, Budget};
@@ -88,6 +91,10 @@ pub struct Scene {
     /// `quad -> (entity id, colour, light)` of the drawn fluid quads (plan 18).
     quads: HashMap<QuadKey, (i32, u32, Option<Light>)>,
     portal: Option<i32>,
+    /// Extra displays of block entity contents (plan 18 §3.6).
+    contents: ContentEntities,
+    /// Viewers within `preview.content.text-range` of the jar: they are shown the sign text.
+    text_viewers: HashSet<PlayerId>,
     job: Option<SampleJob>,
     dirty: bool,
     last_start: u64,
@@ -120,6 +127,8 @@ impl Scene {
             blocks: HashMap::new(),
             quads: HashMap::new(),
             portal: None,
+            contents: ContentEntities::default(),
+            text_viewers: HashSet::new(),
             job: None,
             dirty: true,
             last_start: 0,
@@ -140,6 +149,18 @@ impl Scene {
             && a.door() == record.door()
             && (a.door().is_none()
                 || (a.door_x(), a.door_y(), a.door_z()) == (record.door_x(), record.door_y(), record.door_z()))
+    }
+
+    /// Outside box of the jar `[lo, hi]` in world coordinates (the text range is measured to it).
+    fn outside_box(&self) -> ([f64; 3], [f64; 3]) {
+        let o = self.jar.outside_origin();
+        let lo = [f64::from(o[0]), f64::from(o[1]), f64::from(o[2])];
+        let hi = [
+            lo[0] + f64::from(self.jar.width()),
+            lo[1] + f64::from(self.jar.height()),
+            lo[2] + f64::from(self.jar.depth()),
+        ];
+        (lo, hi)
     }
 
     fn needs_work(&self, now: u64, block_update_ticks: u64) -> bool {
@@ -167,7 +188,14 @@ pub fn drop_scene(p: &mut PreviewState, jar: JarId) {
     for v in &scene.viewers {
         p.layer.hide_scene(*v, SceneId::Exterior(jar));
     }
-    for id in scene.blocks.values().copied().chain(scene.quads.values().map(|q| q.0)).chain(scene.portal) {
+    for id in scene
+        .blocks
+        .values()
+        .copied()
+        .chain(scene.quads.values().map(|q| q.0))
+        .chain(scene.portal)
+        .chain(scene.contents.ids())
+    {
         p.layer.retire(id);
     }
 }
@@ -207,6 +235,7 @@ pub fn create_scene(p: &mut PreviewState, record: &JarRecord, portal_state: Opti
             light: portal_light(&policy),
             rotation: crate::preview::virtual_::NO_ROTATION,
             argb: 0,
+            payload: None,
         });
     }
     p.scenes.insert(record.id(), scene);
@@ -267,6 +296,7 @@ pub fn apply_samples(p: &mut PreviewState, jar: JarId, new: Vec<Sample>) {
             light: s.light,
             rotation: crate::preview::virtual_::NO_ROTATION,
             argb: 0,
+            payload: None,
         }) else {
             warn!("preview: ran out of virtual entity ids");
             break;
@@ -367,6 +397,7 @@ pub fn apply_quads(p: &mut PreviewState, jar: JarId, quads: &[Quad], colors: [u3
             light,
             rotation,
             argb,
+            payload: None,
         }) else {
             warn!("preview: ran out of virtual entity ids");
             break;
@@ -398,7 +429,8 @@ pub fn enter_viewer(p: &mut PreviewState, jar: JarId, viewer: PlayerId, pos: [f6
         scene.inset.insert(viewer);
     }
     let mut list: Vec<(f64, i32)> = Vec::with_capacity(scene.blocks.len().saturating_add(scene.quads.len()));
-    for id in scene.blocks.values().copied().chain(scene.quads.values().map(|q| q.0)) {
+    let others = scene.contents.other_ids();
+    for id in scene.blocks.values().copied().chain(scene.quads.values().map(|q| q.0)).chain(others) {
         let d = layer.data(id).map_or(f64::MAX, |data| {
             let c = data.center();
             (c[0] - pos[0]).powi(2) + (c[1] - pos[1]).powi(2) + (c[2] - pos[2]).powi(2)
@@ -421,6 +453,7 @@ pub fn detach_viewer(p: &mut PreviewState, player: PlayerId) {
         scene.viewers.remove(&player);
         scene.inset.remove(&player);
         scene.viewer_pos.remove(&player);
+        scene.text_viewers.remove(&player);
     }
 }
 
@@ -527,6 +560,7 @@ pub struct PassStats {
 #[allow(clippy::too_many_lines)]
 pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64, radius: f64) -> PassStats {
     let mut host_calls: u64 = 0;
+    let text_range = state::config().preview.content.text_range;
     // 1. Candidates: players inside the viewer box/sphere of a placed jar (index lookup by the
     //    player's chunk, never players x jars).
     let cands: Vec<(PlayerId, JarId, [f64; 3])> = state::with_repo(|repo| {
@@ -654,6 +688,7 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64, radius
                     scene.viewers.remove(&v);
                     scene.inset.remove(&v);
                     scene.viewer_pos.remove(&v);
+                    scene.text_viewers.remove(&v);
                 }
                 if same_world {
                     p.layer.hide_scene(v, SceneId::Exterior(*jid));
@@ -670,7 +705,8 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64, radius
             enter_viewer(p, jid, pid, pos);
         }
 
-        // Portal face: re-send the translation only when the viewer's side flipped.
+        // Portal face: re-send the translation only when the viewer's side flipped. Sign text:
+        // shown or hidden when the viewer crossed the text range (plan 18 §3.7).
         for &(pid, jid, pos) in &cands {
             let PreviewState { layer, scenes, .. } = p;
             let Some(scene) = scenes.get_mut(&jid) else {
@@ -680,6 +716,18 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64, radius
                 continue;
             }
             scene.viewer_pos.insert(pid, pos);
+            let (lo, hi) = scene.outside_box();
+            let near = within_text_range(pos, lo, hi, text_range);
+            if near != scene.text_viewers.contains(&pid) {
+                let sid = SceneId::Exterior(jid);
+                if near {
+                    scene.text_viewers.insert(pid);
+                    scene.contents.show_texts(layer, sid, &scene.world, pid);
+                } else {
+                    scene.text_viewers.remove(&pid);
+                    scene.contents.hide_texts(layer, sid, pid);
+                }
+            }
             let Some(portal) = scene.portal else {
                 continue;
             };
@@ -808,12 +856,16 @@ pub fn tick_sample(_server: &Server, budget: &mut Budget) {
         if done {
             let missing = job.missing_facts();
             let (samples, quads) = job.finish_all();
+            let switches = cfg.preview.content.switches();
+            let origin = state::with_preview(|p| p.scenes.get(&jid).map(|s| exterior_origin(&s.jar))).flatten();
+            let content_list = origin.map(|o| content_list(cell, scale, o, &samples, &switches)).unwrap_or_default();
             let capped = maximum > 0 && samples.len().saturating_add(quads.len()) >= maximum;
             let colors = [cfg.preview.fluids.water_color, cfg.preview.fluids.lava_color];
             let warn_now = state::with_preview(|p| {
                 let warn_now = capped && p.scenes.get(&jid).is_some_and(|s| !s.cap_warned);
                 apply_samples(p, jid, samples);
                 apply_quads(p, jid, &quads, colors);
+                apply_contents(p, jid, content_list);
                 if let Some(scene) = p.scenes.get_mut(&jid) {
                     if warn_now {
                         scene.cap_warned = true;
@@ -841,4 +893,58 @@ pub fn tick_sample(_server: &Server, budget: &mut Budget) {
             break;
         }
     }
+}
+
+/// The content displays of a finished sample list (plan 18 §3.6.2): every drawn block with a
+/// content form whose block entity data in the snapshot parses, mapped like its block display.
+fn content_list(cell: i32, scale: i32, origin: [f64; 3], samples: &[Sample], sw: &ContentSwitches) -> Vec<(ContentKey, EntityData)> {
+    let forms: Vec<(usize, ContentForm)> = state::with_palette(|pl| {
+        samples
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.shape == 0)
+            .filter_map(|(i, s)| pl.facts.forms.content(s.state).map(|f| (i, f.clone())))
+            .collect()
+    })
+    .unwrap_or_default();
+    if forms.is_empty() {
+        return Vec::new();
+    }
+    let parsed: Vec<(usize, ContentForm, be::Content)> = content::with_snapshot(cell, |snap| {
+        let Some(snap) = snap else { return Vec::new() };
+        forms
+            .into_iter()
+            .filter_map(|(i, form)| {
+                let sample = samples.get(i)?;
+                let nbt = snap.block_entities.get(&sample.local)?;
+                let parsed = be::parse(form.kind, nbt)?;
+                Some((i, form, parsed))
+            })
+            .collect()
+    });
+    let unit = exterior_unit(scale);
+    let mut out: Vec<(ContentKey, EntityData)> = Vec::new();
+    for (i, form, parsed) in parsed {
+        let Some(sample) = samples.get(i) else { continue };
+        let local = sample.local;
+        for d in content_displays(&form, &parsed, sample.light, sw) {
+            let map = |p: [f64; 3]| exterior_point(local, p, scale);
+            out.push(((local, d.part), contents::entity(origin, &d, &map, unit)));
+        }
+    }
+    out
+}
+
+/// Brings `jar`'s content displays in line with `list` (text only to the viewers in range).
+fn apply_contents(p: &mut PreviewState, jar: JarId, list: Vec<(ContentKey, EntityData)>) {
+    let PreviewState { layer, scenes, .. } = p;
+    let Some(scene) = scenes.get_mut(&jar) else {
+        return;
+    };
+    if list.is_empty() && scene.contents.is_empty() {
+        return;
+    }
+    let viewers: Vec<PlayerId> = scene.viewers.iter().copied().collect();
+    let text_viewers: Vec<PlayerId> = scene.text_viewers.iter().copied().collect();
+    scene.contents.apply(layer, SceneId::Exterior(jar), &scene.world, list, &viewers, &text_viewers);
 }

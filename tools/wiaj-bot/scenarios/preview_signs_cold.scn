@@ -1,0 +1,50 @@
+# Plan 18 phase 7: sign text with one player only. Outside, nobody keeps the chunks loaded once
+# the bot is inside: the interior preview is drawn from the outside cache, whose capture (while
+# the bot stood outside) read the sign's text as well (3.6.1). A birch sign with text outside
+# (seen from inside the jar), an oak sign with text inside (seen in the miniature).
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-6 ~-1 ~-6 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-6 ~ ~-6 ~5 ~6 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+cmd setblock ~-3 ~ ~-2 minecraft:birch_sign[rotation=4]
+wait 3t
+cmd data merge block ~-3 ~ ~-2 {front_text:{messages:['Out','Front','',''],color:'red'},back_text:{messages:['Out','Back','','']}}
+wait 5t
+
+# --- in: the outside sign and its text, from the cache
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 20t
+anchor
+cmd setblock ~-2 ~ ~-3 minecraft:oak_sign[rotation=4]
+wait 3t
+cmd data merge block ~-2 ~ ~-3 {front_text:{messages:['In','Front','','']}}
+expect_display_block birch_sign == 1 30s
+expect_text == 1 "Out|Front" 10s
+expect_text == 1 "Out|Back" 1s
+expect_text_color "#660000" == 1 text=Out|Front
+expect_display_rotation 0 -0.70711 0 0.70711 0.0001 text=Out|Front
+
+# --- out: the miniature draws the oak sign and its text (from the snapshot)
+cmd jar exit
+expect_world_change
+wait 10t
+move $outside
+expect_display_block oak_sign == 1 30s
+expect_text == 1 "In|Front" 10s
+expect_text == 1 "*" 1s
+expect_no_log "ERROR"

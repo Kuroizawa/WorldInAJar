@@ -34,6 +34,7 @@ pub fn check_wire_golden() -> Result<(), String> {
         light: None,
         rotation: crate::preview::virtual_::NO_ROTATION,
         argb: 0,
+        payload: None,
     };
     let id = 2_000_000_007;
     let [spawn, meta] = virtual_::spawn_packets(id, &data, 0);
@@ -89,6 +90,7 @@ pub fn check_wire_golden() -> Result<(), String> {
         light: None,
         rotation: crate::preview::virtual_::NO_ROTATION,
         argb: 0,
+        payload: None,
     };
     let ClientboundPacket::CSetEntityMetadata(back) = virtual_::meta_packet(id, &portal, 0) else {
         return Err("meta packet is not CSetEntityMetadata".into());

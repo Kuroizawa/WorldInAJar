@@ -613,6 +613,56 @@ pub fn quad_change_metadata(argb: u32, light: Option<Light>) -> Vec<u8> {
     w.int(index::BACKGROUND, argb_int(argb)).finish()
 }
 
+/// A text display showing a content's text (plan 18 §3.6.2: sign text).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TextSpec<'a> {
+    /// Translation relative to the entity position.
+    pub translation: [f32; 3],
+    /// Left rotation `x, y, z, w`.
+    pub rotation: [f32; 4],
+    /// Scale.
+    pub scale: [f32; 3],
+    /// Brightness override.
+    pub brightness: Option<Light>,
+    /// The text component (network NBT).
+    pub component: &'a [u8],
+    /// Line width in pixels (no wrapping below it).
+    pub line_width: i32,
+}
+
+/// Initial metadata of a content text display: no gravity, translation, scale, left rotation
+/// (when not identity), the brightness override, view range, the text, the line width and a
+/// transparent background. Style flags stay 0 (no shadow, not see-through, centred), the text
+/// opacity keeps its default (opaque).
+#[must_use]
+pub fn text_metadata(spec: &TextSpec<'_>) -> Vec<u8> {
+    let mut w = MetaWriter::new()
+        .boolean(index::NO_GRAVITY, true)
+        .vector3(index::TRANSLATION, spec.translation)
+        .vector3(index::SCALE, spec.scale);
+    if spec.rotation != [0.0, 0.0, 0.0, 1.0] {
+        w = w.quaternion(index::LEFT_ROTATION, spec.rotation);
+    }
+    if let Some(light) = spec.brightness {
+        w = w.int(index::BRIGHTNESS, light.packed());
+    }
+    w.float(index::VIEW_RANGE, VIEW_RANGE)
+        .component(index::TEXT, spec.component)
+        .int(index::LINE_WIDTH, spec.line_width)
+        .int(index::BACKGROUND, 0)
+        .finish()
+}
+
+/// Metadata of an in-place change of a content text display's text and light.
+#[must_use]
+pub fn text_change_metadata(component: &[u8], light: Option<Light>) -> Vec<u8> {
+    let mut w = MetaWriter::new();
+    if let Some(l) = light {
+        w = w.int(index::BRIGHTNESS, l.packed());
+    }
+    w.component(index::TEXT, component).finish()
+}
+
 /// Metadata of an in-place translation change (the portal face flipping sides).
 #[must_use]
 pub fn translation_metadata(translation: [f32; 3]) -> Vec<u8> {
@@ -628,6 +678,37 @@ mod tests {
     ///
     /// `05 08 01` no gravity; `0B 27 3E800000 3F000000 3F400000` translation;
     /// `0C 27 3F000000 x3` scale; `11 03 43000000` view range 128.0; `17 0E 01` block state 1; `FF`.
+    /// Hand-computed bytes of a sign text display: translation (0.5, 0, 0), identity rotation,
+    /// scale 0.5, light (15, 15), text `" "`, line width 100000.
+    ///
+    /// `05 08 01`; `0B 27 3F000000 0 0`; `0C 27 3F000000 x3`; brightness `(15 << 4) | (15 << 20)`
+    /// = 0x00F000F0 as VarInt `10 01 F0 81 C0 07`; `11 03 43000000`; `17 05 08 0001 20`;
+    /// `18 01 A0 8D 06` (100000); `19 01 00`; `FF`.
+    #[test]
+    fn golden_text_metadata() {
+        let spec = TextSpec {
+            translation: [0.5, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [0.5, 0.5, 0.5],
+            brightness: Some(Light::new(15, 15)),
+            component: &QUAD_TEXT,
+            line_width: 100_000,
+        };
+        let want: Vec<u8> = vec![
+            0x05, 0x08, 0x01, //
+            0x0B, 0x27, 0x3F, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, //
+            0x0C, 0x27, 0x3F, 0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, //
+            0x10, 0x01, 0xF0, 0x81, 0xC0, 0x07, //
+            0x11, 0x03, 0x43, 0x00, 0x00, 0x00, //
+            0x17, 0x05, 0x08, 0x00, 0x01, 0x20, //
+            0x18, 0x01, 0xA0, 0x8D, 0x06, //
+            0x19, 0x01, 0x00, //
+            0xFF,
+        ];
+        assert_eq!(text_metadata(&spec), want);
+        assert_eq!(text_change_metadata(&QUAD_TEXT, None), vec![0x17, 0x05, 0x08, 0x00, 0x01, 0x20, 0xFF]);
+    }
+
     #[test]
     fn golden_block_display_metadata() {
         let spec = BlockDisplaySpec {

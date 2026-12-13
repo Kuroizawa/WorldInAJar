@@ -988,6 +988,8 @@ pub struct ContentReads {
     next: usize,
     changed: bool,
     cycles: u64,
+    /// A read of the current cycle was skipped (its chunk was not loaded).
+    skipped: bool,
 }
 
 impl ContentReads {
@@ -999,11 +1001,26 @@ impl ContentReads {
         self.changed |= self.records.len() != before;
         self.targets = targets;
         self.next = 0;
+        self.skipped = false;
     }
 
     /// Starts another cycle over the same targets.
     pub fn restart(&mut self) {
         self.next = 0;
+        self.skipped = false;
+    }
+
+    /// A target of the current cycle could not be read (R3: its chunk is not loaded); its record
+    /// stays as it was.
+    pub fn skip(&mut self) {
+        self.skipped = true;
+    }
+
+    /// Whether the cycle is over and read every target: only such a cycle replaces the records
+    /// of the outside cache (a cycle over unloaded chunks would hand it only what it had).
+    #[must_use]
+    pub fn complete(&self) -> bool {
+        !self.pending() && !self.skipped
     }
 
     /// The targets.
@@ -1100,6 +1117,21 @@ impl ContentReads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cycle_with_a_skipped_read_is_not_complete() {
+        let t = |i: u32| ContentTarget { index: i, d: [i32::try_from(i).unwrap_or(0), 0, 0], kind: ContentKind::Pot };
+        let mut r = ContentReads::default();
+        r.set_targets(vec![t(0), t(1)]);
+        assert!(!r.complete());
+        let _ = r.next_batch(1);
+        r.skip();
+        let _ = r.next_batch(1);
+        assert!(!r.pending() && !r.complete(), "skipped");
+        r.restart();
+        let _ = r.next_batch(2);
+        assert!(r.complete());
+    }
 
     fn s(v: &str) -> Tag {
         Tag::String(v.to_owned())

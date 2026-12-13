@@ -74,6 +74,26 @@ pub fn exterior_block_transform(sample: &Sample, scale: i32) -> ([f32; 3], [f32;
     (translation, [x1 - x0, sy, z1 - z0])
 }
 
+/// Size of one interior block in the miniature (`unit'` of [`grid_line`]).
+#[must_use]
+pub fn exterior_unit(scale: i32) -> f64 {
+    f64::from(1.0_f32 - 2.0 * EXTERIOR_EPSILON) / f64::from(scale.max(1))
+}
+
+/// Translation (relative to [`exterior_origin`]) of the point `p` of the interior block at
+/// `local` (block-local, `0..1` spans the block): the mapping of the block's own display, for the
+/// content displays of plan 18 §3.6.2.
+#[must_use]
+pub fn exterior_point(local: [i32; 3], p: [f64; 3], scale: i32) -> [f32; 3] {
+    let e = f64::from(EXTERIOR_EPSILON);
+    let u = exterior_unit(scale);
+    let at = |i: usize, base: f64| {
+        let l = f64::from(local.get(i).copied().unwrap_or(0));
+        (base + e + (l + p.get(i).copied().unwrap_or(0.0)) * u) as f32
+    };
+    [at(0, -0.5), at(1, 0.0), at(2, -0.5)]
+}
+
 /// `sin(pi/4)`.
 const S45: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
@@ -179,6 +199,20 @@ pub fn on_portal_side(viewer_xz: [f64; 2], portal_xz: [i32; 2], face: Face) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_points_follow_the_block_grid() {
+        let scale = 32;
+        let s = Sample::new([3, 4, 5], 1);
+        let (t, sc) = exterior_block_transform(&s, scale);
+        let lo = exterior_point([3, 4, 5], [0.0; 3], scale);
+        let hi = exterior_point([3, 4, 5], [1.0; 3], scale);
+        for i in 0..3 {
+            assert!((lo[i] - t[i]).abs() < 1e-6, "{lo:?} {t:?}");
+            assert!((hi[i] - (t[i] + sc[i])).abs() < 1e-6, "{hi:?}");
+        }
+        assert!((exterior_unit(scale) - f64::from(sc[0])).abs() < 1e-7);
+    }
 
     /// Rotates `v` by the unit quaternion `q = (x, y, z, w)`.
     fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
