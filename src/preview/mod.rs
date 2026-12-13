@@ -76,6 +76,12 @@ pub fn interior_probe_changed(world: &str, pos: [i32; 3], state_id: u16) -> bool
     interior::probe_changed(world, pos, state_id)
 }
 
+/// Whether a scene holds another content for the outside block `pos` (plan 18 §3.6.4).
+#[must_use]
+pub fn interior_probe_content_changed(world: &str, pos: [i32; 3], now: Option<&wiaj_core::preview::content::Content>) -> bool {
+    interior::probe_content_changed(world, pos, now)
+}
+
 /// `PreviewService.transportBlock`: an outside block changed.
 pub fn transport_block(world: &str, pos: [i32; 3]) {
     interior::transport_block(world, pos);

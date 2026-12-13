@@ -21,6 +21,7 @@
 //! * [`form`]      - how a state is drawn: pairs, fluids, block-entity contents (plan 18);
 //! * [`fluid_mesh`] - fluids as merged translucent quads (plan 18).
 
+pub mod content;
 pub mod diff;
 pub mod fluid_mesh;
 pub mod form;

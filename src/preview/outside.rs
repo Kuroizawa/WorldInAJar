@@ -38,7 +38,8 @@ use wiaj_core::ids::JarId;
 use wiaj_core::preview::interior::{InteriorJob, OcclusionCache, READ_UNIT, Stage};
 use wiaj_core::preview::wire::Light;
 use wiaj_core::preview::outside_cache::{
-    Layout, Loaded, Lookup, OutsideCache, PutOutcome, canonical_order, decode, encode, sample_box_contains,
+    ContentRecords, Layout, Loaded, Lookup, OutsideCache, PutOutcome, canonical_order, decode, encode_with_contents,
+    sample_box_contains,
 };
 use wiaj_core::record::JarRecord;
 use wiaj_core::scan_budget::SCANNER_SHARE;
@@ -339,6 +340,19 @@ fn store(jar: JarId, layout: Layout, states: Arc<Vec<u16>>, light: Option<Arc<Ve
     .unwrap_or(PutOutcome::Unchanged)
 }
 
+/// The content records read for the area of `jar` (plan 18 §3.6.1), by entry index; kept with
+/// the states of the layout `key` and saved with them (`WJO3`).
+pub fn note_contents(jar: JarId, key: u64, records: ContentRecords) {
+    let now = state::current_tick();
+    state::with_outside(|o| o.cache.put_contents(jar, key, records, now));
+}
+
+/// The content records the cache holds for `jar` under the layout `key` (after [`lookup`]).
+#[must_use]
+pub fn contents_for(jar: JarId, key: u64) -> Option<ContentRecords> {
+    state::with_outside(|o| o.cache.contents_of(jar, key)).flatten()
+}
+
 fn cache_budget() -> usize {
     usize::try_from(state::config().performance.outside_cache_mb.clamp(4, 512))
         .unwrap_or(32)
@@ -379,7 +393,7 @@ pub fn lookup(jar: JarId, layout: &Layout, offsets: &[[i32; 3]]) -> Option<Cache
     let decoded = decode(&bytes, layout, &perm, &palette::string_to_state);
     let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     match decoded {
-        Ok(Loaded::Fresh { states, light, unknown }) => {
+        Ok(Loaded::Fresh { states, light, contents, unknown }) => {
             if !unknown.is_empty() {
                 warn!(
                     "Outside cache {rel} contained {} unknown block state(s) decoded as air: {unknown:?}",
@@ -390,7 +404,7 @@ pub fn lookup(jar: JarId, layout: &Layout, offsets: &[[i32; 3]]) -> Option<Cache
             let light = light.map(Arc::new);
             let budget = cache_budget();
             state::with_outside(|o| {
-                o.cache.insert_loaded(jar, layout.clone(), Arc::clone(&arc), light.clone());
+                o.cache.insert_loaded(jar, layout.clone(), Arc::clone(&arc), light.clone(), contents.map(Arc::new));
                 o.cache.evict_to(budget);
                 o.stats.loads = o.stats.loads.saturating_add(1);
                 o.stats.last_decode_ns = ns;
@@ -475,7 +489,7 @@ pub fn flush(force: bool) {
         }
     })
     .unwrap_or_default();
-    for (jar, layout, states, light) in due {
+    for (jar, layout, states, light, contents) in due {
         let offsets = state::with_preview(|p| {
             p.interior
                 .offsets
@@ -484,7 +498,14 @@ pub fn flush(force: bool) {
         .unwrap_or_else(|| Arc::from(Vec::new()));
         let started = Instant::now();
         let perm = canonical_order(&offsets, layout.entries);
-        let bytes = match encode(&layout, &perm, &states, light.as_deref().map(Vec::as_slice), &palette::state_to_string) {
+        let bytes = match encode_with_contents(
+            &layout,
+            &perm,
+            &states,
+            light.as_deref().map(Vec::as_slice),
+            contents.as_deref().map(Vec::as_slice),
+            &palette::state_to_string,
+        ) {
             Ok(b) => b,
             Err(err) => {
                 error!("Cannot encode the outside cache of jar {jar}: {err}");
@@ -503,7 +524,7 @@ pub fn flush(force: bool) {
             Ok(()) => {
                 let budget = cache_budget();
                 state::with_outside(|o| {
-                    o.cache.mark_saved(jar, &states);
+                    o.cache.mark_saved(jar, &states, contents.as_ref());
                     o.cache.evict_to(budget);
                     o.stats.writes = o.stats.writes.saturating_add(1);
                     o.stats.last_file_bytes = bytes.len() as u64;

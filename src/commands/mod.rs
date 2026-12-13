@@ -100,6 +100,7 @@ pub async fn register_all(context: &Context) -> Result<(), String> {
                 CommandNode::literal("materialize_states")
                     .execute(selftest::LiveCheckHandler { content: true, light: false, states: true }),
             )
+            .then(CommandNode::literal("content_roundtrip").execute(selftest::ContentRoundtripHandler))
             .then(
                 CommandNode::literal("light_probe")
                     .execute(selftest::LiveCheckHandler { content: false, light: true, states: false }),

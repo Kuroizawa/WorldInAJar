@@ -80,7 +80,7 @@ fn roundtrip(jar: JarId) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .ok_or("the file vanished")?;
     let text = String::from_utf8_lossy(&bytes);
-    if !bytes.starts_with(b"WJO2") || !text.contains("minecraft:gold_block") || !text.contains("minecraft:oak_stairs[") {
+    if !bytes.starts_with(b"WJO3") || !text.contains("minecraft:gold_block") || !text.contains("minecraft:oak_stairs[") {
         return Err("the file does not hold block state strings".into());
     }
     info!(
@@ -116,7 +116,7 @@ fn roundtrip(jar: JarId) -> Result<(), String> {
     // 5. a corrupt file is quarantined and ignored.
     outside::store_for_test(jar, layout.clone(), states.clone());
     outside::drop_memory_for_test(jar);
-    storage::write_atomic_bytes(&outside::file_name(jar), b"WJO2\x00garbage").map_err(|e| e.to_string())?;
+    storage::write_atomic_bytes(&outside::file_name(jar), b"WJO3\x00garbage").map_err(|e| e.to_string())?;
     outside::expect_corrupt_for_test(true);
     let used = outside::lookup(jar, &layout, &offsets).is_some();
     outside::expect_corrupt_for_test(false);

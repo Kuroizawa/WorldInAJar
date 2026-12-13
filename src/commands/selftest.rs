@@ -92,6 +92,29 @@ impl CommandHandler for OutsideDropHandler {
     }
 }
 
+/// `/jar selftest content_roundtrip` (plan 18 phase 6): block entity contents through the host.
+pub struct ContentRoundtripHandler;
+
+impl CommandHandler for ContentRoundtripHandler {
+    async fn handle(
+        &self,
+        sender: CommandSender,
+        _server: Server,
+        _args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
+            text::send_sender(&sender, msg::NO_PERMISSION);
+            return Ok(1);
+        }
+        let Some(player) = sender.as_player() else {
+            text::send_sender(&sender, msg::PLAYERS_ONLY);
+            return Ok(1);
+        };
+        crate::selftest_content::run_content_roundtrip(&player).await;
+        Ok(1)
+    }
+}
+
 /// `/jar selftest shell|content`: live-world checks of the cell the admin stands in (bot scenarios).
 pub struct LiveCheckHandler {
     pub content: bool,

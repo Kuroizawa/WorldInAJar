@@ -268,16 +268,35 @@ pub fn probe_block(server: &Server, world_key: &str, pos: [i32; 3]) {
         return;
     }
     let now = world.get_block_state_id(BlockPos { x, y, z });
+    // Plan 18 §3.6.4: a dyed sign, glow ink, an item put on a campfire change the block entity
+    // only. For a content kind the content is compared as well (one more read).
+    let kind = palette::content_kind_of(now);
     match target {
         Some(t) => {
             let seen = state::with_snapshots(|c| c.entries.get(&t.cell).map(|e| e.snapshot.get(t.local)))
                 .flatten();
-            if seen != Some(now) {
+            let changed = seen != Some(now)
+                || kind.is_some() && {
+                    let nbt = world.get_block_entity_nbt(BlockPos { x, y, z });
+                    state::with_snapshots(|c| {
+                        let old = c.entries.get(&t.cell).and_then(|e| e.snapshot.block_entities.get(&t.local));
+                        wiaj_core::preview::content::content_changed(old.map(Vec::as_slice), nbt.as_deref())
+                    })
+                    .unwrap_or(false)
+                };
+            if changed {
                 mark_block_hot(BlockPos { x, y, z });
             }
         }
         None => {
-            if crate::preview::interior_probe_changed(world_key, pos, now) {
+            let changed = crate::preview::interior_probe_changed(world_key, pos, now)
+                || kind.is_some_and(|kind| {
+                    let content = world
+                        .get_block_entity_nbt(BlockPos { x, y, z })
+                        .and_then(|nbt| wiaj_core::preview::content::parse(kind, &nbt));
+                    crate::preview::interior_probe_content_changed(world_key, pos, content.as_ref())
+                });
+            if changed {
                 crate::hooks::preview::transport_block(world_key, pos);
             }
         }
@@ -904,6 +923,7 @@ fn finish_section(
 
     // Read block entity NBT up to remaining per-tick cap; defer overflow to `cursor.pending_be`.
     let mut overflow_be = Vec::new();
+    let mut content_changed = false;
     for local_pos in be_positions {
         if *be_reads_left == 0 {
             overflow_be.push(local_pos);
@@ -915,15 +935,13 @@ fn finish_section(
             y: geo.min[1].saturating_add(local_pos[1]),
             z: geo.min[2].saturating_add(local_pos[2]),
         };
-        if let Some(nbt) = world.get_block_entity_nbt(wp) {
-            let _ = content::with_snapshot_mut(cell, geo.scale, |snap| {
-                snap.set_block_entity(local_pos, nbt);
-            });
-        } else {
-            let _ = content::with_snapshot_mut(cell, geo.scale, |snap| {
-                snap.remove_block_entity(local_pos);
-            });
-        }
+        content_changed |= store_block_entity(cell, geo.scale, local_pos, world.get_block_entity_nbt(wp));
+    }
+    // Plan 18 3.6.1: new sign text, a banner pattern or a campfire item is a change of the
+    // miniature even when no block state changed.
+    if content_changed && !changed {
+        state::with_scanner(|s| s.cursors.entry(jar_id).or_default().pass_changed = true);
+        preview_hooks::section_changed(jar_id, sec_key);
     }
 
     if !overflow_be.is_empty() {
@@ -974,10 +992,35 @@ fn drain_pending_be_nbt(
             y: wy,
             z: wz,
         };
-        if let Some(nbt) = world.get_block_entity_nbt(wp) {
-            let _ = content::with_snapshot_mut(cell, geo.scale, |snap| {
-                snap.set_block_entity(local_pos, nbt);
-            });
+        if let Some(nbt) = world.get_block_entity_nbt(wp)
+            && store_block_entity(cell, geo.scale, local_pos, Some(nbt))
+            && let Some(key) = hot_sections::section_of(local_pos)
+        {
+            state::with_scanner(|s| s.cursors.entry(jar_id).or_default().pass_changed = true);
+            preview_hooks::section_changed(jar_id, key);
         }
     }
+}
+
+/// Stores the block entity NBT read at snapshot-local `local` (`None`: no block entity there).
+/// Returns whether what a preview draws of it changed ([`wiaj_core::preview::content`]): a
+/// cooking timer or a chest's items change the bytes, not the content.
+fn store_block_entity(cell: i32, scale: i32, local: [i32; 3], nbt: Option<Vec<u8>>) -> bool {
+    content::with_snapshot_mut(cell, scale, |snap| {
+        let old = snap.block_entities.get(&local).map(Vec::as_slice);
+        if old == nbt.as_deref() {
+            return false;
+        }
+        let changed = wiaj_core::preview::content::content_changed(old, nbt.as_deref());
+        match nbt {
+            Some(nbt) => {
+                snap.set_block_entity(local, nbt);
+            }
+            None => {
+                snap.remove_block_entity(local);
+            }
+        }
+        changed
+    })
+    .unwrap_or(false)
 }

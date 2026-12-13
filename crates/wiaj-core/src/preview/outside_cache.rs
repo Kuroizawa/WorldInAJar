@@ -7,16 +7,17 @@
 //!
 //! * [`Layout`]: what a cache is valid for (outside world, origin, radius, scale, assembly,
 //!   entry count); a cache with another layout is **stale** and ignored;
-//! * [`encode`] / [`decode`]: the `WJO2` file format (`WJO1`, without light, still loads). States are stored as block state
+//! * [`encode`] / [`decode`]: the `WJO3` file format (`WJO2` without contents and `WJO1` without
+//!   light either still load). States are stored as block state
 //!   **strings** (never numeric ids); the entries are written in a canonical spatial order
 //!   (`y`, `x`, `z`) and run-length encoded, because the sampling order (by distance) compresses
 //!   badly;
 //! * [`OutsideCache`]: the in-memory LRU with dirty tracking and a byte budget.
 //!
-//! # File format `WJO2`
+//! # File format `WJO3`
 //!
 //! ```text
-//! "WJO2"   ("WJO1": the same without the light section)
+//! "WJO3"   ("WJO2": the same without the content section, "WJO1": without light either)
 //! varint radius, varint scale, varint width, varint height, varint depth
 //! zigzag origin x, y, z
 //! varint world-name length, world-name bytes (UTF-8)
@@ -28,6 +29,9 @@
 //!   varint run count, then per run: varint run length, varint palette index
 //!   WJO2 only: u8 has-light (0 / 1); with light: varint run count, then per run: varint run
 //!   length, u8 light byte (block | sky << 4, plan 17), in the same canonical order
+//!   WJO3 only: u8 has-contents (0 / 1); with contents: varint count, then per record: varint
+//!   entry index (sampling order), varint length, the content record
+//!   ([`content::encode_record`](super::content::encode_record), plan 18; never raw NBT)
 //! ```
 //! Decoding never panics: truncated or garbage input returns `Err`.
 
@@ -43,8 +47,19 @@ use crate::snapshot_codec::{Reader, write_varint, write_zigzag_i32};
 
 /// File magic of format v1 (no light; still read).
 pub const MAGIC_V1: [u8; 4] = *b"WJO1";
-/// File magic of format v2 (states and light), the one written.
-pub const MAGIC: [u8; 4] = *b"WJO2";
+/// File magic of format v2 (states and light, no contents; still read).
+pub const MAGIC_V2: [u8; 4] = *b"WJO2";
+/// File magic of format v3 (states, light and content records), the one written.
+pub const MAGIC: [u8; 4] = *b"WJO3";
+/// Most content records stored per cache.
+pub const MAX_CONTENT_RECORDS: usize = 4096;
+/// Longest content record stored.
+const MAX_CONTENT_RECORD: usize = 64 * 1024;
+
+/// Content records by entry index (sampling order), sorted by index (plan 18 §3.6.1).
+pub type ContentList = Vec<(u32, Vec<u8>)>;
+/// Shared [`ContentList`].
+pub type ContentRecords = Arc<ContentList>;
 /// Longest outside world name accepted.
 const MAX_WORLD_NAME: usize = 256;
 /// Longest block state string accepted.
@@ -146,6 +161,22 @@ pub fn encode(
     light: Option<&[u8]>,
     to_string: &dyn Fn(u16) -> Option<String>,
 ) -> Result<Vec<u8>, CoreError> {
+    encode_with_contents(layout, perm, states, light, None, to_string)
+}
+
+/// [`encode`] with the content records of the area (indices at or beyond the entries are
+/// skipped).
+///
+/// # Errors
+/// `states`, `light` or `perm` do not have `layout.entries` entries.
+pub fn encode_with_contents(
+    layout: &Layout,
+    perm: &[u32],
+    states: &[u16],
+    light: Option<&[u8]>,
+    contents: Option<&[(u32, Vec<u8>)]>,
+    to_string: &dyn Fn(u16) -> Option<String>,
+) -> Result<Vec<u8>, CoreError> {
     if states.len() != layout.entries
         || perm.len() != layout.entries
         || light.is_some_and(|l| l.len() != layout.entries)
@@ -217,6 +248,23 @@ pub fn encode(
             }
         }
     }
+    match contents {
+        None => payload.push(0),
+        Some(records) => {
+            payload.push(1);
+            let kept: Vec<&(u32, Vec<u8>)> = records
+                .iter()
+                .filter(|(i, r)| usize::try_from(*i).is_ok_and(|i| i < layout.entries) && !r.is_empty() && r.len() <= MAX_CONTENT_RECORD)
+                .take(MAX_CONTENT_RECORDS)
+                .collect();
+            write_varint(&mut payload, u32::try_from(kept.len()).unwrap_or(0));
+            for (i, r) in kept {
+                write_varint(&mut payload, *i);
+                write_varint(&mut payload, u32::try_from(r.len()).unwrap_or(0));
+                payload.extend_from_slice(r);
+            }
+        }
+    }
 
     let mut out: Vec<u8> = Vec::with_capacity(payload.len().saturating_add(96));
     out.extend_from_slice(&MAGIC);
@@ -247,6 +295,8 @@ pub enum Loaded {
         states: Vec<u16>,
         /// One light byte per entry, when the file has them (`WJO2` with light).
         light: Option<Vec<u8>>,
+        /// Content records by entry index (`WJO3` with contents).
+        contents: Option<ContentList>,
         /// Unknown block state strings, deduplicated.
         unknown: Vec<String>,
     },
@@ -280,9 +330,10 @@ pub fn decode(
 ) -> Result<Loaded, CoreError> {
     let mut r = Reader::new(input);
     let magic = r.read_bytes(4)?;
-    let v2 = magic == MAGIC;
+    let v3 = magic == MAGIC;
+    let v2 = v3 || magic == MAGIC_V2;
     if !v2 && magic != MAGIC_V1 {
-        return Err(parse_err("bad magic (expected WJO2 or WJO1)"));
+        return Err(parse_err("bad magic (expected WJO3, WJO2 or WJO1)"));
     }
     let radius = header_field(&mut r, "radius")?;
     let scale = header_field(&mut r, "scale")?;
@@ -371,10 +422,36 @@ pub fn decode(
         return Err(parse_err("runs do not cover the entries exactly"));
     }
     let light = if v2 { decode_light(&mut p, expect.entries, perm)? } else { None };
+    let contents = if v3 { decode_contents(&mut p, expect.entries)? } else { None };
     if p.remaining() != 0 {
         return Err(parse_err("trailing bytes after the payload"));
     }
-    Ok(Loaded::Fresh { states, light, unknown })
+    Ok(Loaded::Fresh { states, light, contents, unknown })
+}
+
+/// The content section of a `WJO3` payload.
+fn decode_contents(p: &mut Reader<'_>, entries: usize) -> Result<Option<ContentList>, CoreError> {
+    match p.read_bytes(1)?.first().copied().unwrap_or(0) {
+        0 => return Ok(None),
+        1 => {}
+        _ => return Err(parse_err("bad content flag")),
+    }
+    let count = p.read_varint()? as usize;
+    if count > MAX_CONTENT_RECORDS || count > p.remaining() {
+        return Err(parse_err("content count out of range"));
+    }
+    let mut out: Vec<(u32, Vec<u8>)> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let index = p.read_varint()?;
+        let len = p.read_varint()? as usize;
+        if usize::try_from(index).map_or(true, |i| i >= entries) || len == 0 || len > MAX_CONTENT_RECORD {
+            return Err(parse_err("content record out of range"));
+        }
+        out.push((index, p.read_bytes(len)?.to_vec()));
+    }
+    out.sort_by_key(|(i, _)| *i);
+    out.dedup_by_key(|(i, _)| *i);
+    Ok(Some(out))
 }
 
 /// The light section of a `WJO2` payload.
@@ -447,13 +524,15 @@ pub struct Entry {
     pub states: Arc<Vec<u16>>,
     /// Their light bytes, when read (plan 17).
     pub light: Option<Arc<Vec<u8>>>,
+    /// Content records of the area, when read (plan 18).
+    pub contents: Option<ContentRecords>,
     /// Tick the entry became dirty (not saved yet), `None` when the file is current.
     pub dirty_since: Option<u64>,
     last_access: u64,
 }
 
-/// A dirty entry due for a save: jar, layout, states and light.
-pub type Due = (JarId, Layout, Arc<Vec<u16>>, Option<Arc<Vec<u8>>>);
+/// A dirty entry due for a save: jar, layout, states, light and content records.
+pub type Due = (JarId, Layout, Arc<Vec<u16>>, Option<Arc<Vec<u8>>>, Option<ContentRecords>);
 
 /// Answer of [`OutsideCache::get`].
 #[derive(Clone, Debug)]
@@ -540,15 +619,48 @@ impl OutsideCache {
             .get(&jar)
             .and_then(|e| e.dirty_since)
             .unwrap_or(now);
-        self.insert(jar, layout, states, light, Some(since));
+        // The content records of the same area stay (they are re-read on their own cycle).
+        let contents = self.entries.get(&jar).filter(|e| e.layout == layout).and_then(|e| e.contents.clone());
+        self.insert(jar, layout, states, light, contents, Some(since));
         self.dirty.insert(jar);
         PutOutcome::Stored
     }
 
-    /// Stores states (and light) loaded from the file (clean).
-    pub fn insert_loaded(&mut self, jar: JarId, layout: Layout, states: Arc<Vec<u16>>, light: Option<Arc<Vec<u8>>>) {
-        self.insert(jar, layout, states, light, None);
+    /// Stores states (light, content records) loaded from the file (clean).
+    pub fn insert_loaded(
+        &mut self,
+        jar: JarId,
+        layout: Layout,
+        states: Arc<Vec<u16>>,
+        light: Option<Arc<Vec<u8>>>,
+        contents: Option<ContentRecords>,
+    ) {
+        self.insert(jar, layout, states, light, contents, None);
         self.dirty.remove(&jar);
+    }
+
+    /// Stores the content records read for the area of `jar` (plan 18), when the entry is of the
+    /// layout `key`. Returns whether they changed (the entry is dirty then).
+    pub fn put_contents(&mut self, jar: JarId, key: u64, contents: ContentRecords, now: u64) -> bool {
+        let Some(e) = self.entries.get_mut(&jar) else {
+            return false;
+        };
+        if e.layout.key != key || e.contents.as_deref().map(Vec::as_slice) == Some(contents.as_slice()) {
+            return false;
+        }
+        let old = entry_bytes(e);
+        e.contents = Some(contents);
+        e.dirty_since = e.dirty_since.or(Some(now));
+        let new = entry_bytes(e);
+        self.bytes = self.bytes.saturating_sub(old).saturating_add(new);
+        self.dirty.insert(jar);
+        true
+    }
+
+    /// The content records held for `jar` under the layout `key` (no touch).
+    #[must_use]
+    pub fn contents_of(&self, jar: JarId, key: u64) -> Option<ContentRecords> {
+        self.entries.get(&jar).filter(|e| e.layout.key == key).and_then(|e| e.contents.clone())
     }
 
     fn insert(
@@ -557,23 +669,23 @@ impl OutsideCache {
         layout: Layout,
         states: Arc<Vec<u16>>,
         light: Option<Arc<Vec<u8>>>,
+        contents: Option<ContentRecords>,
         dirty_since: Option<u64>,
     ) {
         self.absent.remove(&jar);
         if let Some(old) = self.entries.remove(&jar) {
-            self.bytes = self.bytes.saturating_sub(old.layout.memory_bytes());
+            self.bytes = self.bytes.saturating_sub(entry_bytes(&old));
         }
-        self.bytes = self.bytes.saturating_add(layout.memory_bytes());
-        self.entries.insert(
-            jar,
-            Entry {
-                layout,
-                states,
-                light,
-                dirty_since,
-                last_access: self.clock,
-            },
-        );
+        let entry = Entry {
+            layout,
+            states,
+            light,
+            contents,
+            dirty_since,
+            last_access: self.clock,
+        };
+        self.bytes = self.bytes.saturating_add(entry_bytes(&entry));
+        self.entries.insert(jar, entry);
     }
 
     /// Whether the disk is known to hold no file for `jar`.
@@ -604,7 +716,7 @@ impl OutsideCache {
         self.absent.remove(&jar);
         match self.entries.remove(&jar) {
             Some(old) => {
-                self.bytes = self.bytes.saturating_sub(old.layout.memory_bytes());
+                self.bytes = self.bytes.saturating_sub(entry_bytes(&old));
                 true
             }
             None => false,
@@ -637,16 +749,21 @@ impl OutsideCache {
         v.into_iter()
             .filter_map(|(_, id)| {
                 let e = self.entries.get(&id)?;
-                Some((id, e.layout.clone(), Arc::clone(&e.states), e.light.clone()))
+                Some((id, e.layout.clone(), Arc::clone(&e.states), e.light.clone(), e.contents.clone()))
             })
             .collect()
     }
 
-    /// The file for `states` was written: clears the dirty mark when the entry still holds those
-    /// very states (a newer capture keeps it dirty).
-    pub fn mark_saved(&mut self, jar: JarId, states: &Arc<Vec<u16>>) {
+    /// The file for `states` (and `contents`) was written: clears the dirty mark when the entry
+    /// still holds those very states and records (a newer capture keeps it dirty).
+    pub fn mark_saved(&mut self, jar: JarId, states: &Arc<Vec<u16>>, contents: Option<&ContentRecords>) {
         if let Some(e) = self.entries.get_mut(&jar)
             && Arc::ptr_eq(&e.states, states)
+            && match (e.contents.as_ref(), contents) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
         {
             e.dirty_since = None;
             self.dirty.remove(&jar);
@@ -672,7 +789,7 @@ impl OutsideCache {
                 break;
             }
             if let Some(old) = self.entries.remove(&id) {
-                self.bytes = self.bytes.saturating_sub(old.layout.memory_bytes());
+                self.bytes = self.bytes.saturating_sub(entry_bytes(&old));
                 dropped += 1;
             }
         }
@@ -704,6 +821,15 @@ impl OutsideCache {
         self.dirty.clear();
         self.bytes = 0;
     }
+}
+
+/// Bytes charged for `e`: its layout's share plus its content records.
+fn entry_bytes(e: &Entry) -> usize {
+    let contents = e
+        .contents
+        .as_ref()
+        .map_or(0, |c| c.iter().fold(0usize, |n, (_, r)| n.saturating_add(r.len()).saturating_add(32)));
+    e.layout.memory_bytes().saturating_add(contents)
 }
 
 #[cfg(test)]
@@ -835,7 +961,7 @@ mod tests {
         let light = out.light.clone().unwrap();
         let perm = canonical_order(&p.offsets, layout.entries);
         let bytes = encode(&layout, &perm, &out.states, Some(&light), &name).unwrap();
-        assert!(bytes.starts_with(b"WJO2"));
+        assert!(bytes.starts_with(b"WJO3"));
         match decode(&bytes, &layout, &perm, &resolve).unwrap() {
             Loaded::Fresh { states, light: back, .. } => {
                 assert_eq!(&states, out.states.as_ref());
@@ -853,6 +979,91 @@ mod tests {
         assert_eq!(c.put(jar, layout.clone(), Arc::clone(&out.states), Some(Arc::new(other)), 3), PutOutcome::Stored);
     }
 
+    /// Rebuilds `v3` (written without contents) as a file of `magic` whose payload lacks the
+    /// last `strip` bytes.
+    fn older_file(v3: &[u8], magic: &[u8; 4], strip: usize) -> Vec<u8> {
+        let split = (12..v3.len())
+            .find(|&k| fnv1a(&v3[k..]) == u64::from_le_bytes(v3[k - 8..k].try_into().unwrap()))
+            .unwrap();
+        let payload = &v3[split..v3.len() - strip];
+        let mut out = magic.to_vec();
+        out.extend_from_slice(&v3[4..split - 8]);
+        out.extend_from_slice(&fnv1a(payload).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn content_records_round_trip_and_a_wjo2_file_loads_without_them() {
+        let origin = [100, 64, -40];
+        let p = params(JarAssembly::single(), 12, origin, true);
+        let layout = layout_of(&p);
+        let mut job = InteriorJob::capture(p.clone(), None);
+        read_all(&mut job, &terrain(origin));
+        let states = job.states().to_vec();
+        let perm = canonical_order(&p.offsets, layout.entries);
+        let rec = crate::preview::content::encode_record(&crate::preview::content::Content::Pot {
+            sherds: [None, None, None, Some("minecraft:skull_pottery_sherd".to_owned())],
+        });
+        let last = u32::try_from(layout.entries - 1).unwrap();
+        let contents = vec![(3u32, rec.clone()), (last, vec![9, 9]), (last + 5, vec![1])];
+        let bytes = encode_with_contents(&layout, &perm, &states, None, Some(&contents), &name).unwrap();
+        match decode(&bytes, &layout, &perm, &resolve).unwrap() {
+            Loaded::Fresh { states: back, contents: Some(c), .. } => {
+                assert_eq!(back, states);
+                // The record beyond the entries was not written.
+                assert_eq!(c, vec![(3, rec), (last, vec![9, 9])]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Truncations of the content section are errors, never a panic.
+        for cut in 1..12 {
+            assert!(decode(bytes.get(..bytes.len() - cut).unwrap(), &layout, &perm, &resolve).is_err(), "cut {cut}");
+        }
+        // A WJO2 file: the payload without the content flag.
+        let v3 = encode(&layout, &perm, &states, None, &name).unwrap();
+        let v2 = older_file(&v3, b"WJO2", 1);
+        match decode(&v2, &layout, &perm, &resolve).unwrap() {
+            Loaded::Fresh { states: back, light, contents, .. } => {
+                assert_eq!(back, states);
+                assert!(light.is_none() && contents.is_none());
+            }
+            Loaded::Stale => panic!("stale"),
+        }
+        // A WJO2 file with a content section is malformed (trailing bytes).
+        assert!(decode(&older_file(&bytes, b"WJO2", 0), &layout, &perm, &resolve).is_err());
+    }
+
+    #[test]
+    fn contents_dirty_the_entry_and_survive_a_state_update() {
+        let mut c = OutsideCache::default();
+        let jar = jid(3);
+        let layout = lay(10);
+        let states = Arc::new(vec![0u16; 10]);
+        assert_eq!(c.put(jar, layout.clone(), Arc::clone(&states), None, 1), PutOutcome::Stored);
+        c.mark_saved(jar, &states, None);
+        assert!(!c.has_dirty());
+        let recs: ContentRecords = Arc::new(vec![(2, vec![4, 1])]);
+        // Another layout key: ignored.
+        assert!(!c.put_contents(jar, layout.key ^ 1, Arc::clone(&recs), 5));
+        assert!(c.put_contents(jar, layout.key, Arc::clone(&recs), 5));
+        assert!(!c.put_contents(jar, layout.key, Arc::new(vec![(2, vec![4, 1])]), 6), "equal records");
+        let due = c.due(0, 0, true, 4);
+        let (_, _, due_states, _, due_contents) = due.first().cloned().unwrap();
+        assert_eq!(due_contents.as_deref(), Some(recs.as_ref()));
+        // New records after the save started keep the entry dirty.
+        let newer: ContentRecords = Arc::new(vec![(2, vec![4, 2])]);
+        assert!(c.put_contents(jar, layout.key, Arc::clone(&newer), 7));
+        c.mark_saved(jar, &due_states, due_contents.as_ref());
+        assert!(c.has_dirty());
+        c.mark_saved(jar, &due_states, Some(&newer));
+        assert!(!c.has_dirty());
+        // New states of the same layout keep the records.
+        let changed = Arc::new(vec![1u16; 10]);
+        assert_eq!(c.put(jar, layout.clone(), changed, None, 8), PutOutcome::Stored);
+        assert_eq!(c.contents_of(jar, layout.key).as_deref(), Some(newer.as_ref()));
+    }
+
     #[test]
     fn an_old_wjo1_file_still_loads_without_light() {
         let origin = [100, 64, -40];
@@ -863,11 +1074,12 @@ mod tests {
         let states = job.states().to_vec();
         let perm = canonical_order(&p.offsets, layout.entries);
         let v2 = encode(&layout, &perm, &states, None, &name).unwrap();
-        // Rebuild the v1 file: same header, the payload without the light flag, its own hash.
+        // Rebuild the v1 file: same header, the payload without the light and content flags, its
+        // own hash.
         let split = (12..v2.len())
             .find(|&k| fnv1a(&v2[k..]) == u64::from_le_bytes(v2[k - 8..k].try_into().unwrap()))
             .unwrap();
-        let payload = &v2[split..v2.len() - 1];
+        let payload = &v2[split..v2.len() - 2];
         let mut v1 = b"WJO1".to_vec();
         v1.extend_from_slice(&v2[4..split - 8]);
         v1.extend_from_slice(&fnv1a(payload).to_le_bytes());
@@ -922,7 +1134,7 @@ mod tests {
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("minecraft:test_block_41[facing=east,half=bottom]"));
         assert!(text.contains("minecraft:air"));
-        assert!(bytes.starts_with(b"WJO2"));
+        assert!(bytes.starts_with(b"WJO3"));
     }
 
     #[test]
@@ -1196,11 +1408,11 @@ mod tests {
         assert_eq!(due.len(), 1);
         // A newer capture lands while the file of `first` is being written.
         c.put(a, lay(10), Arc::new(vec![3u16; 10]), None, 1);
-        c.mark_saved(a, &first);
+        c.mark_saved(a, &first, None);
         assert!(c.has_dirty(), "the newer states are still unsaved");
         let due = c.due(1, 100, true, 4);
         let newest = due.first().map(|d| Arc::clone(&d.2)).unwrap();
-        c.mark_saved(a, &newest);
+        c.mark_saved(a, &newest, None);
         assert!(!c.has_dirty());
     }
 
@@ -1209,7 +1421,7 @@ mod tests {
         let mut c = OutsideCache::default();
         let per = lay(1000).memory_bytes();
         for n in 1..=5u128 {
-            c.insert_loaded(jid(n), lay(1000), Arc::new(vec![0; 1000]), None);
+            c.insert_loaded(jid(n), lay(1000), Arc::new(vec![0; 1000]), None, None);
         }
         assert_eq!(c.memory_bytes(), per * 5);
         // Touch 1 and 2; 3 is the oldest now.

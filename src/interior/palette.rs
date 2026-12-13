@@ -330,6 +330,13 @@ fn derive_form(state_id: u16, liquid: Liquid) -> (Form, u32) {
     )
 }
 
+/// The content kind of `state_id` (plan 18 §3.6.1), recording its facts first when unknown.
+#[must_use]
+pub fn content_kind_of(state_id: u16) -> Option<wiaj_core::preview::form::ContentKind> {
+    ensure_preview_facts(&[state_id]);
+    state::with_palette(|p| p.facts.forms.content(state_id).map(|c| c.kind)).flatten()
+}
+
 /// Returns the recorded `(occluding, renderable_exterior)` facts of `state_id` (selftest).
 #[must_use]
 pub fn preview_facts_of(state_id: u16) -> Option<(bool, bool)> {

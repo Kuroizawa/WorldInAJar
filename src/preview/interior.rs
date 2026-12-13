@@ -30,8 +30,10 @@ use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::interior_geo::CellGeo;
 use wiaj_core::config::LightingMode;
 use wiaj_core::preview::LightPolicy;
+use wiaj_core::preview::content::{self, Content, ContentReads, ContentTarget, MAX_CONTENT_READS_PER_TICK};
 use wiaj_core::preview::interior::{
-    InteriorJob, JobParams, OcclusionCache, OffsetCache, OutsideLight, PURE_UNIT, READ_UNIT, Stage, interior_center,
+    InteriorJob, JobParams, OcclusionCache, OffsetCache, OutsideLight, OutsideSample, PURE_UNIT, READ_UNIT, Stage,
+    interior_center,
     occlusion_key,
 };
 use wiaj_core::preview::scene::{
@@ -135,6 +137,8 @@ pub struct InScene {
     light_due: u64,
     /// The running job is such a forced re-read (it does not schedule another one).
     job_forced: bool,
+    /// Contents of the drawn block entities and their read cycle (plan 18 §3.6.1).
+    pub contents: ContentReads,
 }
 
 impl InScene {
@@ -225,6 +229,8 @@ pub struct InteriorPreview {
     pub last_scan: ScanReport,
     /// Scans finished since start (including unchanged ones).
     pub scans: u64,
+    /// Block entity reads of the content cycle since start (plan 18).
+    pub content_reads: u64,
 }
 
 impl InteriorPreview {
@@ -355,6 +361,7 @@ pub fn create_scene(
         light,
         light_due: 0,
         job_forced: false,
+        contents: ContentReads::default(),
     };
     // The surfaces exist at once; the outside blocks follow when the first job is done.
     for item in &surfaces {
@@ -563,6 +570,33 @@ pub fn probe_changed(world: &str, pos: [i32; 3], state_id: u16) -> bool {
             // The read entries are the offsets in list order (then the floor cells), so the
             // offset index is the index into the stored states.
             index.get(d).and_then(|i| prev.get(i)).is_none_or(|&old| old != state_id)
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// Whether a scene that draws the outside block `pos` holds another content record for it than
+/// `now` (the interaction probe of plan 18 §3.6.4: a sign dyed, an item put on a campfire).
+pub fn probe_content_changed(world: &str, pos: [i32; 3], now: Option<&Content>) -> bool {
+    let radius = state::config().preview.interior.outside_radius;
+    state::with_preview(|p| {
+        let InteriorPreview { scenes, offsets, .. } = &mut p.interior;
+        scenes.values().any(|s| {
+            if !s.contains_block(world, pos, radius) {
+                return false;
+            }
+            let a = &s.assembly;
+            let d = [
+                pos[0].saturating_sub(s.origin[0]),
+                pos[1].saturating_sub(s.origin[1]),
+                pos[2].saturating_sub(s.origin[2]),
+            ];
+            let Some(index) = offsets.index(radius, a.width(), a.height(), a.depth()).get(d).and_then(|i| u32::try_from(i).ok())
+            else {
+                return false;
+            };
+            // Only blocks the scene draws are compared (a content of a culled block is not read).
+            s.contents.targets().iter().any(|t| t.index == index) && s.contents.get(index).map(|c| c.as_ref()) != now
         })
     })
     .unwrap_or(false)
@@ -1089,6 +1123,7 @@ impl Run {
 /// applies finished results as diffs.
 #[allow(clippy::too_many_lines)]
 pub fn tick_sample(server: &Server, budget: &mut Budget) {
+    tick_contents(server, budget);
     let now = state::current_tick();
     let cfg = state::config();
     let block_update = u64::try_from(cfg.preview.block_update_ticks.max(1)).unwrap_or(1);
@@ -1348,6 +1383,14 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                 cache_hit: out.cache_hit,
                 unchanged: out.unchanged,
             };
+            // Plan 18 §3.6.1: the drawn blocks that can hold a content, nearest first.
+            let radius = cfg.preview.interior.outside_radius;
+            let targets = (!out.unchanged).then(|| content_targets(&ctx.assembly, radius, &out.blocks));
+            let cached_contents = if from_cache {
+                outside::contents_for(jid, occlusion_key(&ctx.world, ctx.origin, radius, ctx.scale, &ctx.assembly))
+            } else {
+                None
+            };
             let items = if out.unchanged {
                 None
             } else {
@@ -1398,6 +1441,13 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                     }
                     s.job_forced = false;
                     s.prev_states = Some(states);
+                    match targets {
+                        Some(t) => s.contents.set_targets(t),
+                        None => s.contents.restart(),
+                    }
+                    if let Some(recs) = cached_contents.as_deref() {
+                        s.contents.load_cache(recs);
+                    }
                     s.job = None;
                     s.job_from_cache = false;
                     if warn_now {
@@ -1449,6 +1499,95 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
     state::with_preview(|p| {
         p.interior.starved_ticks = if denied { p.interior.starved_ticks.saturating_add(1) } else { 0 };
     });
+}
+
+/// The content targets among the drawn blocks `blocks` (plan 18 §3.6.1).
+fn content_targets(assembly: &JarAssembly, radius: i32, blocks: &[OutsideSample]) -> Vec<ContentTarget> {
+    let Some(index) =
+        state::with_preview(|p| p.interior.offsets.index(radius, assembly.width(), assembly.height(), assembly.depth()))
+    else {
+        return Vec::new();
+    };
+    state::with_palette(|pl| {
+        content::targets(
+            blocks.iter().map(|b| (b.d, b.state)),
+            |d| index.get(d),
+            |state| pl.facts.forms.content(state).map(|c| c.kind),
+        )
+    })
+    .unwrap_or_default()
+}
+
+/// The content read cycle (plan 18 §3.6.1): at most [`MAX_CONTENT_READS_PER_TICK`] block entity
+/// reads per tick across the scenes that are watched, nearest block first, chunk-loaded check
+/// first (R3: a block in an unloaded chunk keeps its record, from the outside cache when the
+/// scene was drawn from it). A finished cycle hands its records to the outside cache.
+pub fn tick_contents(server: &Server, budget: &mut Budget) {
+    let radius = state::config().preview.interior.outside_radius;
+    let batches: Vec<(JarId, String, [i32; 3], Vec<ContentTarget>)> = state::with_preview(|p| {
+        let mut ids: Vec<JarId> = p
+            .interior
+            .scenes
+            .iter()
+            .filter(|(_, s)| !s.sealed && (!s.viewers.is_empty() || s.expecting) && s.contents.pending())
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        let mut left = MAX_CONTENT_READS_PER_TICK;
+        let mut out = Vec::new();
+        for id in ids {
+            if left == 0 {
+                break;
+            }
+            let Some(s) = p.interior.scenes.get_mut(&id) else { continue };
+            let batch = s.contents.next_batch(left);
+            left = left.saturating_sub(batch.len());
+            out.push((id, s.world.clone(), s.origin, batch));
+        }
+        out
+    })
+    .unwrap_or_default();
+    for (jid, world_key, origin, batch) in batches {
+        if !budget.time_left() {
+            // Not read this cycle; the next cycle comes with the next sampling result.
+            break;
+        }
+        let Some(world) = crate::worlds::by_key(server, &world_key) else { continue };
+        note_host_calls(1);
+        let mut loaded: HashMap<(i32, i32), bool> = HashMap::new();
+        let mut read: Vec<(u32, Option<Content>)> = Vec::with_capacity(batch.len());
+        for t in batch {
+            let [x, y, z] = [
+                origin[0].saturating_add(t.d[0]),
+                origin[1].saturating_add(t.d[1]),
+                origin[2].saturating_add(t.d[2]),
+            ];
+            let chunk_loaded = *loaded.entry((x >> 4, z >> 4)).or_insert_with(|| {
+                note_host_calls(1);
+                world.is_chunk_loaded(x >> 4, z >> 4)
+            });
+            if !chunk_loaded {
+                continue;
+            }
+            note_host_calls(1);
+            let nbt = world.get_block_entity_nbt(BlockPos { x, y, z });
+            read.push((t.index, nbt.and_then(|n| content::parse(t.kind, &n))));
+        }
+        let done = state::with_preview(|p| {
+            p.interior.content_reads = p.interior.content_reads.saturating_add(read.len() as u64);
+            let s = p.interior.scenes.get_mut(&jid)?;
+            for (index, c) in read {
+                s.contents.store(index, c);
+            }
+            (!s.contents.pending()).then(|| {
+                (occlusion_key(&s.world, s.origin, radius, s.scale, &s.assembly), s.contents.to_cache())
+            })
+        })
+        .flatten();
+        if let Some((key, records)) = done {
+            outside::note_contents(jid, key, Arc::new(records));
+        }
+    }
 }
 
 /// Position of the first viewer of `jar` (sort anchor for new displays); the cell centre when

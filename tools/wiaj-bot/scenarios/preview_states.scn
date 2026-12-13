@@ -150,3 +150,9 @@ expect_chat "Size: 2x1x1"
 mark
 cmd jar selftest materialize_states
 expect_log "SELFTEST OK materialize_states" 10s
+
+# Plan 18 phase 6: a sign, a banner with a pattern and a head with a profile written through the
+# host's block entity NBT call come back as the content records the previews draw from.
+mark
+cmd jar selftest content_roundtrip
+expect_log "SELFTEST OK content_roundtrip" 10s
