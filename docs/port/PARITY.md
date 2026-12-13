@@ -81,6 +81,7 @@ dimension. Since 1.3.0 (plan 16 V4, V5) pistons, explosions and block breaks car
 | Java feature | Status | Notes |
 |---|---|---|
 | Place jar item → glass footprint, portal faces player | 1:1 — `jar_lifecycle`, `jar_nether` | |
+| (no Java equivalent) Jar turns on placement so the side that faced its breaker faces the placer | DEVIATION (1.4.0, plan 19) — `jar_rotation`, `jar_rotation_shape`, `jar_rotation_off`, `jar_rotation_occupied`, selftests `rotation_legacy`, `rotation_outside_cache` | Java never rotates a jar (`JarRecord.movedTo` ignores the face, spec01 note 15). The port stores `rotation` (quarter turns) and `front` (interior frame) per jar and maps everything between the outside and the interior through one frame (`wiaj_core::rotation::JarFrame`): footprint, portal, miniature, outside view, mirrors, transfers, combine/detach. `jar.rotate-on-place = false` gives the Java behavior. The interior never moves; the sky inside is not turned. `jars.json` is version 2 once a jar is turned. |
 | Break glass → whole jar picked up; sneak-break → detach part | 1:1 — `jar_lifecycle`, `jar_combine`, `jar_nether` | the jar item drops at the block like in Java (D7 drop) |
 | Interior boundary unbreakable | 1:1 — manual (TESTING Plan 05 §4.4) | |
 | Right-click portal face → enter; right-click interior wall → exit | 1:1 — `jar_lifecycle`, `jar_portal` | D8 ray trace |

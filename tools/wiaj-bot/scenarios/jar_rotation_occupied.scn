@@ -1,0 +1,48 @@
+# Plan 19 row 14: an occupant stays put while the jar is broken and placed again turned; its view
+# of the outside is rebuilt in the new orientation, with nothing left of the old one. Two bots:
+# this is the OUTSIDE player (WiajBot); the occupant (WiajBot2) plays jar_rotation_occupied.bot2.
+#   A places a jar from the south (q = 0) and a gold block 3 blocks east of it; B enters and sees
+#   the gold block in its outside view, unturned
+#   A breaks the jar from the east with B inside (front = east) and places it from the south:
+#   q = 1; B is still where it was and sees exactly one gold block, drawn with R^-1
+# config: transfer.players=true
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+expect_chat "SYNC_B_READY" 30s
+cmd gamemode survival
+anchor
+cmd fill ~-6 ~-1 ~-6 ~6 ~-1 ~6 minecraft:stone
+wait 5t
+cmd fill ~-6 ~ ~-6 ~6 ~4 ~6 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+cmd setblock ~3 ~ ~-2 minecraft:gold_block
+move ~0.5 ~ ~0.5
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+console tellraw @a "SYNC_A_PLACED"
+expect_chat "SYNC_B_INSIDE" 40s
+
+# --- break it from the east with the occupant inside, place it again from the south
+move ~1.5 ~ ~-1.5
+wait 5t
+mark
+break ~0 ~ ~-2 east 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+hotbar_find "World in a Jar"
+move ~0.5 ~ ~0.5
+wait 5t
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+mark
+cmd jar list
+expect_chat "portal=0,0,0,WEST rotation=1 front=EAST"
+console tellraw @a "SYNC_A_TURNED"
+expect_chat "SYNC_B_DONE" 60s
+expect_no_log "ERROR"

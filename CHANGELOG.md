@@ -3,7 +3,9 @@
 ## 1.4.0
 
 Requires the same server as 1.3.0 (Pumpkin 0.3.0, Minecraft 26.4). Replace the wasm; existing
-`config.toml` files load unchanged and get the new keys with their defaults.
+`config.toml` files load unchanged and get the new keys with their defaults. Once a jar has been
+turned (see *Jars turn to face you*), `jars.json` is written as version 2, which 1.3.0 refuses to
+load: keep a copy if you may go back.
 
 ### Fixed
 
@@ -39,6 +41,19 @@ Requires the same server as 1.3.0 (Pumpkin 0.3.0, Minecraft 26.4). Replace the w
 
 ### Added
 
+- **Jars turn to face you.** A jar remembers which of its sides faced the player who broke it;
+  placing it again turns it by quarter turns so that this side faces the placing player (a new
+  jar still gets its portal on the side facing you). Everything that relates the outside to the
+  interior turns with it: the glass footprint of a combined jar (a 3x1x1 jar can become 1x1x3,
+  and "not enough space" is judged by the turned shape), the portal, the miniature, the outside
+  seen from inside, the mirrors, and players, items, mobs and hoppers going through the portal
+  (their direction of travel and facing turn too). The interior itself never moves. Attaching a
+  jar to a turned jar gives it the same turn; a detached part keeps it and remembers the side
+  that faced the detaching player. `/jar list` shows the portal side as seen outside, the turn
+  (`rotation=0..3`) and the remembered side (`front=`, interior frame). `jar.rotate-on-place`
+  (`true`, live) switches the turning off (the Java behavior). The sky inside a turned jar is not
+  turned. Scenarios `jar_rotation`, `jar_rotation_shape`, `jar_rotation_off`,
+  `jar_rotation_occupied`.
 - **The outside sun and weather inside a jar.** A player inside a jar sees the time of day and the
   weather of the world the jar stands in (per player; the interior world keeps its own clock and
   stays clear). Everything is restored on every way out of a jar. `[interior.environment]

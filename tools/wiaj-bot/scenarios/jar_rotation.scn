@@ -1,0 +1,257 @@
+# Plan 19: a jar remembers the side that faced the player who broke it, and placing it turns that
+# side to the placer. One bot, one single-block jar two blocks north of the anchor (J = ~0 ~ ~-2).
+# The rotation and the remembered front are read from /jar list ("portal=<cell>,<outside face>
+# rotation=<q> front=<interior face>"; a carried jar prints its interior portal).
+#   row 1  a new jar: q = 0, portal toward the placer
+#   row 2  four break/place combinations (east->south, north->east, west->north, south->west)
+#   row 8  enter by right-clicking the turned portal face R(door); exit in front of it; the old
+#          portal face does nothing
+#   row 10 a stack thrown at the turned portal arrives inside; thrown back out it lands in front
+#          of the turned door
+#   row 9  remove the portal side of a turned jar and install it on another face
+#   §2.8   the miniature of a turned jar carries the quarter-turn quaternion
+# Expected values (F = N,E,S,W clockwise; front = R^-1(breaker side), q = between(front, placer side)):
+#   new from S: q0 portal S front S | break E: front E | place S: q1 portal W
+#   break N: front W | place E: q2 portal N | break W: front E | place N: q3 portal E
+#   break S: front W | place W: q0 portal S
+# config: transfer.players=true
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]                  # drops of the destroyed vegetation (seeds ...) must not be auto-collected into the hotbar
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos south
+cmd jar create
+expect_held "World in a Jar"
+
+# --- row 1: a new jar placed from the south: unturned, portal south, front = portal side
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+mark
+cmd jar list
+expect_chat "portal=0,0,0,SOUTH rotation=0 front=SOUTH"
+
+# --- put a gold block inside (it shows in the miniature), standing in front of the portal
+wait 10t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+cmd setblock ~-4 ~ ~ minecraft:gold_block
+wait 10t
+cmd jar exit
+expect_world_change
+expect_near $south 2.5
+expect_display_block gold_block == 1 8s
+expect_display_rotation 0 0 0 1
+
+# --- row 2, combination 1: break from the east, place from the south -> q = 1, portal west
+move ~1.5 ~ ~-1.5
+wait 5t
+mark
+break ~0 ~ ~-2 east 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+hotbar_find "World in a Jar"
+mark
+cmd jar list
+expect_chat "portal=0,0,0,SOUTH rotation=0 front=EAST"
+move ~0.5 ~ ~0.5
+wait 5t
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+mark
+cmd jar list
+expect_chat "portal=0,0,0,WEST rotation=1 front=EAST"
+# the miniature turned by a quarter: R_y(-90) = (0, -sin 45, 0, cos 45)
+expect_display_block gold_block == 1 8s
+expect_display_rotation 0 -0.70710677 0 0.70710677 0.0005
+
+# --- row 8: the old portal face (south) does nothing; the west face enters
+mark
+use_on ~0 ~ ~-2 south
+expect_no_world_change 1s
+move ~-0.5 ~ ~-1.5
+save_pos west
+wait 5t
+use_on ~0 ~ ~-2 west
+expect_world_change
+expect_far $south 64
+save_pos click_in
+wait 15t
+# the inner door wall is still the interior south wall (the interior never turns)
+use_on $click_in:0,1,1.5 north
+expect_world_change
+expect_near $west 2.5
+wait 10t
+
+# --- row 2, combination 2: break from the north, place from the east -> q = 2, portal north
+move ~0.5 ~ ~-2.5
+wait 5t
+mark
+break ~0 ~ ~-2 north 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+hotbar_find "World in a Jar"
+mark
+cmd jar list
+expect_chat "portal=0,0,0,SOUTH rotation=1 front=WEST"
+move ~1.5 ~ ~-1.5
+wait 5t
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+mark
+cmd jar list
+expect_chat "portal=0,0,0,NORTH rotation=2 front=WEST"
+expect_display_rotation 0 1 0 0 0.0005 8s
+
+# --- row 2, combination 3: break from the west, place from the north -> q = 3, portal east
+move ~-0.5 ~ ~-1.5
+wait 5t
+mark
+break ~0 ~ ~-2 west 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+hotbar_find "World in a Jar"
+mark
+cmd jar list
+expect_chat "portal=0,0,0,SOUTH rotation=2 front=EAST"
+move ~0.5 ~ ~-2.5
+wait 5t
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+mark
+cmd jar list
+expect_chat "portal=0,0,0,EAST rotation=3 front=EAST"
+expect_display_rotation 0 0.70710677 0 0.70710677 0.0005 8s
+
+# --- row 10: a stack thrown at the east (turned) portal face arrives inside ...
+cmd give {bot} minecraft:cobblestone 20
+wait 10t
+hotbar_find "cobblestone"
+expect_held "cobblestone"
+# 0.9 blocks east of the portal plane (x = anchor + 1), looking west and steeply down at it
+move ~1.9 ~ ~-1.5
+wait 10t
+look 90 70
+wait 3t
+mark
+drop stack
+expect_log "entered jar"
+expect_held_empty
+wait 10t
+mark
+move ~1.5 ~ ~-1.5
+save_pos east
+wait 5t
+use_on ~0 ~ ~-2 east
+expect_world_change
+wait 15t
+console tp @e[type=item] {bot}
+wait 20t
+expect_inv "cobblestone x20"
+# ... and thrown out against the inner door wall (interior south) it lands east of the jar,
+# in front of the turned door
+hotbar_find "cobblestone x20"
+expect_held "cobblestone x20"
+look 0 25
+wait 3t
+mark
+drop stack
+expect_log "left jar"
+wait 10t
+mark
+cmd jar exit
+expect_world_change
+expect_near $east 2.5
+expect_item_entity ~2 ~0.5 ~-1.5 2
+console tp @e[type=item] {bot}
+wait 20t
+expect_inv "cobblestone x20"
+
+# --- row 2, combination 4: break from the south, place from the west -> q = 0, portal south
+move ~0.5 ~ ~0.5
+wait 5t
+mark
+break ~0 ~ ~-2 south 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+hotbar_find "World in a Jar"
+mark
+cmd jar list
+expect_chat "portal=0,0,0,SOUTH rotation=3 front=WEST"
+move ~-0.5 ~ ~-1.5
+wait 5t
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+mark
+cmd jar list
+expect_chat "portal=0,0,0,SOUTH rotation=0 front=WEST"
+expect_display_rotation 0 0 0 1 0.0005 8s
+
+# --- row 9: turn it once more (break east, place south: q = 1, portal west), then move the
+# portal side from the west face to the north face
+move ~1.5 ~ ~-1.5
+wait 5t
+mark
+break ~0 ~ ~-2 east 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+hotbar_find "World in a Jar"
+move ~0.5 ~ ~0.5
+wait 5t
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+mark
+cmd jar list
+expect_chat "portal=0,0,0,WEST rotation=1"
+hotbar 8
+expect_held_empty
+move ~-0.5 ~ ~-1.5
+wait 5t
+mark
+sneak on
+wait 2t
+use_on ~0 ~ ~-2 west
+expect_chat "Portal side removed."
+sneak off
+expect_item_entity ~0.5 ~0.5 ~-1.5 3
+pickup 6 5s
+hotbar_find "Portal Side"
+expect_held "Portal Side"
+move ~0.5 ~ ~-2.5
+wait 5t
+use_on ~0 ~ ~-2 north
+expect_chat "Portal side installed."
+mark
+cmd jar list
+# outside on the clicked north face; stored in the interior frame as R^-1(north) = west
+expect_chat "portal=0,0,0,NORTH rotation=1"
+hotbar 8
+mark
+use_on ~0 ~ ~-2 west
+expect_no_world_change 1s
+use_on ~0 ~ ~-2 north
+expect_world_change
+expect_far $south 64
+wait 10t
+cmd jar exit
+expect_world_change
+wait 10t
+move ~1.5 ~ ~-1.5
+wait 5t
+mark
+break ~0 ~ ~-2 east 12
+pickup 6 5s
+mark
+cmd jar list
+expect_chat "portal=0,0,0,WEST rotation=1"
+expect_connected
+expect_no_log "SELFTEST FAIL"

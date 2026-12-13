@@ -216,3 +216,52 @@ Pumpkin 0.3.0): cover their maths by unit tests and state this in the report.
 ## 6. What only a real client can show (report as not verified)
 Shading of rotated block displays, whether rotated chests/signs/heads/banners look right,
 fluid quad sorting after rotation, and any flicker at the glass.
+
+## 7. Call sites: frame chosen and why (implementation record)
+
+`JarRecord` has no unprefixed geometry accessor any more: `interior_assembly()` /
+`outside_assembly()` (cached), `interior_parts()`, `interior_door_face()` / `outside_door_face()`,
+`interior_door_x/y/z()`, `interior_door_cell()` / `outside_door_cell()`, `outside_door_block()`,
+`interior_size_*`; `width/height/depth`, `door()`, `parts()`, `assembly()` and `door_block()` are
+gone. `record.x/y/z` (= `outside_origin()`) is the minimum corner of the outside footprint;
+`outside_center()` uses the outside assembly. `DoorInfo::interior(rec)` / `DoorInfo::outside(rec)`
+replace `DoorInfo::from_record`.
+
+| Call site | Frame | Why |
+|---|---|---|
+| `wiaj-core/rotation.rs` | both | `Rotation`, `JarFrame`: the only place that converts; q = 0 fast path = the 1.3.0 formulas |
+| `wiaj-core/record.rs` `is_at`, `outside_center`, `outside_door_block`, `moved_to(.., rotation)` | outside | where the jar stands; `moved_to` keeps `front`, stores the new rotation |
+| `wiaj-core/repo.rs` footprint index, `placed_near_any_world`, `portal_chunk_range`, persistence | outside (indexes) / interior (stored fields) | indexes answer "which jar is at this block"; stored geometry is interior, `rotation` + `front` beside it |
+| `wiaj-core/interior_geo.rs` `CellGeo`, `entry_location`, `DoorInfo::interior` | interior | the cell, the room and the inner door never turn |
+| `wiaj-core/interior_geo.rs` `exit_location`, `real_world_anchor_placed`, `DoorInfo::outside` | outside | the exit stands in front of the turned door; the anchor is the outside top centre. The exit **yaw** stays the Java constant 0 (not turned: Java's value, not derived from the door) |
+| `wiaj-core/planner.rs` `attachment_candidates`, `combined_portal` | outside | §2.7: planning with outside assemblies; the source is turned by the target's rotation (`turned_source_assembly`) |
+| `wiaj-core/planner.rs` `interior_attachment` | outside → interior | converts the plan with R⁻¹; refuses if an offset is not a pure translation (it always is for quarter turns, tested) |
+| `wiaj-core/planner.rs` `detach`, `outside_block_of_cell`, `interior_cell_at`, `outside_min_of_cells` | interior (plan) / outside (blocks) | detach plans the parts inside; blocks and origins of the parts come from the turned cells |
+| `wiaj-core/pending_ops.rs` | interior | compose cells are interior cells; journal version 2 when a record is turned |
+| `wiaj-core/list_format.rs` | outside (placed) / interior (carried) | `/jar list` shows what a player sees; a carried jar has no outside |
+| `wiaj-core/interaction.rs` `placement_rotation`, `broken_front` | outside facing → interior front | §2.2, §2.3 |
+| `wiaj-core/preview/transform.rs` `MiniatureTurn` | interior → outside | the miniature is sampled from the interior snapshot and turned about the footprint centre |
+| `wiaj-core/preview/interior.rs` `OutsideTurn`, `wiaj-core/preview/scene.rs` `items`, `surface_light` | outside → interior | the outside is sampled in the outside frame and drawn inside through R⁻¹; surface keys are interior cells (their light is looked up at the turned cell), floor keys outside cells |
+| `wiaj-core/preview/wire.rs` | – | `LEFT_ROTATION` written only when not identity: q = 0 bytes unchanged |
+| `wiaj-core/preview/outside_cache.rs` (key via `occlusion_key`) | outside | stores outside-frame samples keyed by the outside assembly: a re-placement with the same turned shape keeps a still-correct cache, another shape changes the key (selftest `rotation_outside_cache`) |
+| `wiaj-core/voice_routes.rs`, `src/voice.rs` | outside (anchors only) | routes use the holder anchor (`real_world_anchor_placed`, outside assembly) and gains, no orientation: nothing to turn. Covered by the existing unit tests; voice cannot be bot-tested (§2.9) |
+| `wiaj-core/dh_wire.rs`, `src/dh.rs` | – | only a per-world LOD policy, no jar geometry: rotation-independent |
+| `src/listener/place.rs` | outside (footprint, origin, message) / interior (item assembly, record) | §2.3; rotation decided before the footprint (`placement_rotation_for`), stored only on success |
+| `src/listener/break_.rs` | outside (glass, detach check by clicked block) / interior (item) | `front = R⁻¹(facing)` only for a breaking player |
+| `src/listener/protect.rs`, `IntegrityJar`, `src/recall.rs`, `src/back.rs`, `src/commands/admin.rs` | outside | glass footprint / sizes as they stand; recall keeps `front`, `rotation` (§2.4) |
+| `src/listener/interact.rs` portal click, install, remove | outside (validation, click) → interior (stored) | §2.5 |
+| `src/listener/attach.rs` | outside (click, planning) → interior (record, compose) | §2.7 via `interior_attachment` |
+| `src/listener/detach.rs` | outside (click, glass) / interior (plan, item) | detached part keeps `rotation`, `front = R⁻¹(facing)` |
+| `src/interior/service.rs` enter / exit / clogged | interior entry, outside exit; entry yaw turned with R⁻¹ | §2.5 |
+| `src/interior/arrival.rs` | one frame each | the safe-arrival search runs in the frame of the destination (outside cache = outside frame); no conversion needed |
+| `src/transfer/items.rs`, `mobs.rs`, `players.rs` | interior window inside, `exterior_door_of` outside; velocity and yaw R⁻¹ in, R out | §2.6 |
+| `src/transfer/containers.rs` | interior | the hopper touches the inner door |
+| `src/preview/exterior.rs`, `contents.rs` | interior samples → `MiniatureTurn`; portal surface and viewer box outside | §2.8 |
+| `src/preview/interior.rs`, `outside.rs` | outside sampling / interior emission (`OutsideTurn`) | §2.8; `matches` compares the rotation, so an occupant's scene is rebuilt after a turn |
+| `src/preview/mirrors.rs` `map_pose` | `JarFrame` both ways, yaw turned | §2.8; at q = 0 bit-identical to `occupant_marker_pos` / `outside_marker_pos` (selftest `rotation_legacy`) |
+| `src/preview/virtual_.rs` `center`, `src/preview/interior.rs` `box_center` | display frame | half extents turned with the display's left rotation (distance sorting only) |
+| `src/listener/mirror_look.rs` | – | only marks players for the mirror tick; no geometry |
+| `src/spectator.rs` entry and restore | interior; the outside yaw turned with R⁻¹ | the watcher looks the same way it looked outside |
+| `src/carrier.rs`, `src/topology.rs`, `src/combine.rs` | outside (anchors) / interior (cells) | anchors are where the jar stands; relocation works on interior cells |
+| `src/selftest*.rs` | as the code they test | `transfer_geometry` loops over all four q |
+| Respawn points, session return locations | one frame each | each lives in one world; nothing crosses the boundary |

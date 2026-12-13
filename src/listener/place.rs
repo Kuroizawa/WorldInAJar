@@ -160,16 +160,7 @@ async fn handle_glass(server: &Server, mut event: BlockPlaceEvent) -> BlockPlace
     // (outside frame); a carried jar is turned so that its remembered front faces it. Decided
     // here, stored only when the placement succeeds.
     let facing = Face::from_yaw(event.player.get_yaw()).opposite();
-    let rotation = match existing_jar.as_ref() {
-        Some(jar) if !jar.placed() => wiaj_core::interaction::placement_rotation(
-            jar.rotation(),
-            jar.front(),
-            facing,
-            state::config().jar.rotate_on_place,
-        ),
-        // A new record (blank item, unknown id, creative copy): unturned, portal toward the placer.
-        _ => Rotation::IDENTITY,
-    };
+    let rotation = placement_rotation_for(existing_jar.as_ref(), facing);
     let Ok(outside_assembly) = rotation.apply_assembly(&assembly) else {
         event.cancelled = true;
         text::send_player(&event.player, msg::INVALID_ASSEMBLY);
@@ -354,6 +345,23 @@ fn can_place_footprint(
         }
     }
     true
+}
+
+/// Plan 19 §2.3: the rotation a placement gives the jar the item names (`existing`), for a
+/// player facing side `facing` (outside frame): a carried known jar turns its front to the
+/// placer (`jar.rotate-on-place`); a new record (blank item, unknown id, creative copy of a
+/// placed jar) is unturned and gets its portal toward the placer.
+#[must_use]
+pub fn placement_rotation_for(existing: Option<&JarRecord>, facing: Face) -> Rotation {
+    match existing {
+        Some(jar) if !jar.placed() => wiaj_core::interaction::placement_rotation(
+            jar.rotation(),
+            jar.front(),
+            facing,
+            state::config().jar.rotate_on_place,
+        ),
+        _ => Rotation::IDENTITY,
+    }
 }
 
 /// `placeFootprint(jar, GLASS)` (spec03 §A.3 step 13).

@@ -1932,3 +1932,30 @@ from outside, then build the same next to the jar and look from inside.
    corners, in both previews. A lectern with a book: the book lies on the slope and reads as a
    book (the orientation is derived from the vanilla renderer, not seen yet: if it is wrong, set
    `preview.content.lecterns = false` and report it).
+
+## 1.4.0 — plan 19: jar rotation (manual, real client)
+
+The bot proves the numbers (`scripts/bot-test.sh jar_rotation jar_rotation_shape jar_rotation_off
+jar_rotation_occupied`: list values, glass, portals, transfers, the quarter-turn quaternions on the
+wire) and the unit tests prove the geometry for all four turns. What needs eyes:
+
+1. **Turn a furnished jar.** Inside a jar build something with a clear front: stairs, a chest, a
+   wall sign, a player head, a standing banner, a bed, a door, a fence corner, some water. Break
+   the jar standing east of it, place it standing south of it. From outside: the miniature is the
+   room turned a quarter (what faced east now faces you), the stairs, chest, sign, head, banner,
+   bed and door look right (not mirrored, not lying on their side), the sign text sits on the
+   board, the water surface is level and visible from every side, and there is no flicker and
+   no gap at the glass or between the cubes. Repeat for the other three sides.
+2. **Look out of a turned jar.** Next to the jar build a marker (a gold block east of it, a tower
+   north of it). Enter: the outside view is turned with the jar (the gold block appears in the
+   direction the turned jar's interior side faces), the portal wall still looks out through the
+   portal, water and signs outside are turned too. The sun and moon are **not** turned (stated
+   limit). Mirrors of players walking outside move in the turned directions.
+3. **Through the portal.** Walk, throw an item, lead a mob through the turned portal in both
+   directions: everything comes out in front of the door and moves away from it (the direction of
+   travel is turned), the player faces away from the door.
+4. **A combined, turned jar.** A 3x1x1 jar placed turned (1x1x3): the glass, the miniature and the
+   outside view line up with each other; attach and detach a part.
+5. **Occupant during the turn.** A second player inside while the jar is broken and placed again
+   turned: the occupant does not move, the outside view changes orientation once, no old blocks
+   stay behind.

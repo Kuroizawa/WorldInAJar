@@ -38,8 +38,11 @@ so never keep only one of the two. Do not edit `jars.json` while the server runs
 ## Upgrading from 1.3.0
 
 Replace `world_in_a_jar-1.3.0.wasm` with `world_in_a_jar-1.4.0.wasm` and restart. Nothing else:
-the data files are unchanged, and an existing `config.toml` loads as it is (the new keys below
-take their defaults; add them to the file to change them). The outside cache files are rewritten
+an existing `config.toml` loads as it is (the new keys below take their defaults; add them to the
+file to change them). `jars.json` gains two optional fields per jar (`rotation`, `front`); as soon
+as one jar is turned the file is written as version 2, which 1.3.0 refuses to load (it keeps the
+file aside as corrupt instead of silently dropping the rotation), so keep a copy of `jars.json` if
+you may go back. The outside cache files are rewritten
 in a new format (`WJO3`, with the contents of signs and the like) as they are refreshed; older
 ones still load.
 
@@ -77,7 +80,9 @@ configuration changes.
 1. **Craft** a jar: seven glass blocks (`G G / G G / GGG`). The crafting result first shows a
    stand-in item (a knowledge book) and turns into the real *World in a Jar* within a few ticks.
    Operators and everybody with `WorldInAJar:create` can also use `/jar create`.
-2. **Place** it like a block. Its portal is the side that faces you.
+2. **Place** it like a block. A new jar's portal is the side that faces you. A jar remembers the
+   side that faced you when you broke it, and placing it again turns the jar so that this side
+   faces you (`jar.rotate-on-place`); everything inside stays as it was.
 3. **Right-click the portal side** to enter; **right-click the matching wall inside** (or use
    `/jar exit`) to leave. Walking through the portal is off by default; it works once the server
    owner sets `transfer.players = true` in the config.
@@ -111,6 +116,10 @@ Items and mobs that pass through a portal arrive on the other side, and so do pl
 - **Mirrors.** Players and mobs near a jar appear in it as small figures (and as giants in the
   outside view): they crouch, swim, glide, sleep, burn, swing and hold what the real one does.
   No names float over them unless `preview.markers.names` is on.
+- **Turned jars.** A jar placed turned shows its miniature turned the same way, and from inside
+  you see the outside turned with it (the portal wall inside always looks out through the portal).
+  The sky is the client's own and is not turned: inside a turned jar the sun still rises in the
+  east of the interior world.
 - **Arrival.** Wherever the plugin puts you (entering, leaving, coming back after a relog, a
   respawn, the end of watching), it checks that you fit; when the spot was built over you arrive
   at the nearest free spot instead. A jar that is completely built full cannot be entered through
@@ -215,6 +224,7 @@ afterwards, *restart* needs a server restart.
 | `entity-preview` | `"manequeen"` | – | Accepted and ignored: there is one preview backend (`"mannequin"` and `"protocol"` are accepted with a warning). |
 | `jar.scale` | `8` | new | Edge length of a new jar's interior in blocks (the item clamps 8–256; the Paper plugin's default was 32). Existing jars keep theirs. Previewed *entities* are limited by the game's scale attribute to 1/16–16. |
 | `jar.max-combined-size` | `9` | live | Largest width/height/depth, in glass blocks, of a combined jar. |
+| `jar.rotate-on-place` | `true` | live | Placing a jar turns it (quarter turns) so that the side that faced the player who broke it faces the placing player. Off: jars are never turned; the side is still remembered. |
 | `jar.last-holder-minutes` | `5` | live | Minutes a player must continuously hold a jar to become its recall holder (`/jar back`). |
 | `isolation.teleports` | `true` | live | Block teleports that cross the jar boundary (commands, pearls, other plugins); outside→inside is redirected to the real jar, inside→outside is cancelled. |
 | `isolation.respawns` | `true` | live | Deaths inside a jar respawn inside it; a bed inside sets a per-jar respawn point. |
@@ -347,6 +357,9 @@ What a player or admin will notice (details and the reasons are in
   translucent surfaces (the Java plugin's fluid displays showed nothing), and sign text, banner
   patterns, head skins, pot sherds, campfire items and lectern books are shown (the Java plugin
   drew none).
+- **Turning jars** is new: the Java plugin always kept the portal on the stored side. The port
+  turns a placed jar so that the side that faced the player who broke it faces the placer
+  (`jar.rotate-on-place = false` restores the Java behavior).
 - **Interior weather and mob spawning**: Pumpkin shares game rules, spawn point and weather rules
   between worlds, so the interior world itself stays clear; occupants see the time and weather of
   the world their jar stands in, per player. `interior.mob-spawning = false` applies to chunks
@@ -377,6 +390,8 @@ What a player or admin will notice (details and the reasons are in
   pots, the lectern book, the sky and rain inside a jar, the poses and the arm swing of mirrors,
   the skins of mannequins, the camera lock of spectating, and every Distant Horizons interaction.
   See `docs/TESTING.md` for the manual checklists.
+- Jars turn in quarter turns around the vertical axis only; the sky inside a jar is not turned
+  with it.
 - The arrival check outside a jar reads the outside world only where it is loaded, else the jar's
   outside cache; a spot with neither is used as it is.
 - The lore of jar items lying in a chest is refreshed when the item enters an inventory (Pumpkin

@@ -1,0 +1,27 @@
+# The OCCUPANT (WiajBot2) of jar_rotation_occupied.scn. See there.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+console tellraw @a "SYNC_B_READY"
+anchor
+expect_chat "SYNC_A_PLACED" 60s
+move ~0.5 ~ ~0.5
+wait 10t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+save_pos inside
+# the outside view: the gold block east of the jar, unturned
+expect_display_block gold_block == 1 15s
+expect_display_rotation 0 0 0 1 0.0005
+console tellraw @a "SYNC_B_INSIDE"
+expect_chat "SYNC_A_TURNED" 60s
+# still inside, not moved
+expect_no_world_change 1s
+expect_near $inside 0.5
+# rebuilt turned by R^-1 (q = 1 -> R_y(+90) = (0, sin 45, 0, cos 45)); exactly one gold block
+expect_display_rotation 0 0.70710677 0 0.70710677 0.0005 15s
+expect_display_block gold_block == 1 5s
+console tellraw @a "SYNC_B_DONE"
+expect_connected 1s

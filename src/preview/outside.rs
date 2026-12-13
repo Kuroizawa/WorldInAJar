@@ -476,7 +476,17 @@ pub fn cached_area(server: &Server, rec: &JarRecord) -> Option<CachedArea> {
     let min_y = world.get_min_y();
     drop(world);
     count_host(2);
-    let params = interior::make_params(&cfg, rec.world(), rec.outside_origin(), rec.scale(), rec.outside_assembly(), min_y);
+    let (layout, offsets) = layout_of_record(&cfg, rec, min_y);
+    let (states, _) = lookup(rec.id(), &layout, &offsets)?;
+    (states.len() >= offsets.len()).then_some((offsets, states))
+}
+
+/// The cache layout (and sample offsets) of placed jar `rec` as it stands: outside frame, keyed
+/// by world, origin, radius, scale and the cells of the **outside** assembly (plan 19: a
+/// re-placement with another rotation keeps the key exactly when the turned shape is the same,
+/// and then the outside-frame samples are still right).
+pub fn layout_of_record(cfg: &wiaj_core::config::Config, rec: &JarRecord, min_y: i32) -> (Layout, Arc<[[i32; 3]]>) {
+    let params = interior::make_params(cfg, rec.world(), rec.outside_origin(), rec.scale(), rec.outside_assembly(), min_y);
     let offsets = Arc::clone(&params.offsets);
     let radius = params.radius;
     let scale = params.scale;
@@ -491,9 +501,7 @@ pub fn cached_area(server: &Server, rec: &JarRecord) -> Option<CachedArea> {
         key,
         entries: job.offsets().len().saturating_add(job.floor_len()),
     };
-    drop(job);
-    let (states, _) = lookup(rec.id(), &layout, &offsets)?;
-    (states.len() >= offsets.len()).then_some((offsets, states))
+    (layout, offsets)
 }
 
 // ---------------------------------------------------------------------------------------------

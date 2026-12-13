@@ -1,0 +1,67 @@
+# Plan 19 row 19: with jar.rotate-on-place = false a jar is never turned; the side that faced the
+# breaking player is still recorded. Same layout as jar_rotation (jar J = ~0 ~ ~-2).
+# config: jar.rotate-on-place=false
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]                  # drops of the destroyed vegetation (seeds ...) must not be auto-collected into the hotbar
+wait 7t
+move ~0.5 ~ ~0.5
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+mark
+cmd jar list
+expect_chat "portal=0,0,0,SOUTH rotation=0 front=SOUTH"
+
+# --- break from the east, place from the south: front recorded, no turn
+move ~1.5 ~ ~-1.5
+wait 5t
+mark
+break ~0 ~ ~-2 east 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+hotbar_find "World in a Jar"
+mark
+cmd jar list
+expect_chat "portal=0,0,0,SOUTH rotation=0 front=EAST"
+move ~0.5 ~ ~0.5
+wait 5t
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+mark
+cmd jar list
+expect_chat "portal=0,0,0,SOUTH rotation=0 front=EAST"
+
+# --- break from the north, place from the east: still unturned
+move ~0.5 ~ ~-2.5
+wait 5t
+mark
+break ~0 ~ ~-2 north 12
+expect_item_entity ~0.5 ~0.5 ~-1.5 4
+pickup 6 5s
+hotbar_find "World in a Jar"
+mark
+cmd jar list
+expect_chat "portal=0,0,0,SOUTH rotation=0 front=NORTH"
+move ~1.5 ~ ~-1.5
+wait 5t
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+mark
+cmd jar list
+expect_chat "portal=0,0,0,SOUTH rotation=0 front=NORTH"
+# the portal is still the south face
+move ~0.5 ~ ~0.5
+wait 5t
+use_on ~0 ~ ~-2 south
+expect_world_change
+expect_connected

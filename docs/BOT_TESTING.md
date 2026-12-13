@@ -327,6 +327,21 @@ display, so the same assertion works in the miniature (`1/S`) and the outside vi
 | `preview_items`, `preview_items_off` | a head with a profile, a standing and a wall banner with patterns, a pot with sherds (each in place of its block display), a campfire with two items, a lectern with a book: item, component and transform in both previews; then every kind switched off |
 | `preview_content_cap` | `preview.content.max-entities = 5` with 20 signs: 5 texts (the 5 nearest to the jar in the outside view) and all 20 sign blocks in both previews |
 
+### Plan 19 scenarios (1.4.0): jar rotation
+
+The bot reads a jar's turn from `/jar list`: a placed jar prints its portal as seen outside
+(`portal=<cell>,<face>`, turned), then `rotation=<0..3> front=<face>` (`front` in the interior
+frame); a carried jar prints its interior portal. Each `expect_chat` consumes the line it matched,
+so every check of a list line is one contiguous substring (or a new `mark` + `cmd jar list`).
+`cmd setblock ~ …` is relative to the bot, not to the scenario anchor.
+
+| Scenario | Covers (plan 19 §3 rows) |
+|---|---|
+| `jar_rotation` | row 1 (a new jar: `rotation=0`, portal toward the placer), row 2 (four break/place combinations east→south, north→east, west→north, south→west, each `rotation`/`front`/outside portal as computed), row 8 (the turned portal face enters, the old one does nothing, the inner door wall exits in front of the turned door), row 10 (a stack thrown at the turned portal arrives inside, thrown back out lands in front of the turned door), row 9 (portal side removed from the turned face and installed on another), the miniature's gold block carries the quarter-turn quaternion of each `q` |
+| `jar_rotation_shape` | rows 6 and 20 (a 3x1x1 jar given as a blank item, broken from the east, refused from the south with `1x1x3` where only the turned shape is blocked, record unchanged; then placed as 1x1x3 with glass on the turned footprint), row 11 (a blank jar attached to the turned jar: `size=2x1x3`, still `rotation=1`, entered through the turned portal, the first interior's gold block still drawn once and turned), row 12 (sneak-break of the attached part: the remaining jar unchanged, the detached one `rotation=1 front=NORTH` for a detaching player on the east side) |
+| `jar_rotation_off` | row 19, `# config: jar.rotate-on-place=false`: two break/place combinations, the rotation stays 0, the front is still recorded, the portal stays south |
+| `jar_rotation_occupied` (+`.bot2`) | row 14: the occupant sees a gold block outside unturned; the jar is broken with the occupant inside and placed again turned (`rotation=1`); the occupant has not moved and sees exactly one gold block, drawn with the inverse quarter turn |
+
 ### Selftest commands for scenarios (cell materialization)
 
 | Command | Log line |

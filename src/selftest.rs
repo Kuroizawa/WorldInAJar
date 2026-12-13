@@ -437,6 +437,8 @@ pub async fn run(server: &Server) {
     // Outside cache checks.
     record_check(&mut ok, &mut fail, "outside_cache_roundtrip", selftest_outside::check_roundtrip());
     record_check(&mut ok, &mut fail, "outside_cache_idle", selftest_outside::check_idle(server));
+    record_check(&mut ok, &mut fail, "rotation_legacy", crate::selftest_rotation::check_legacy());
+    record_check(&mut ok, &mut fail, "rotation_outside_cache", crate::selftest_rotation::check_outside_cache());
     // Plan 11 checks.
     record_check(&mut ok, &mut fail, "spectators_roundtrip", selftest_spectator::check_roundtrip());
     record_check(&mut ok, &mut fail, "spectator_hooks", selftest_spectator::check_hooks(server).await);

@@ -1,0 +1,157 @@
+# Plan 19 with a non-square jar (one bot):
+#   row 6  a 3x1x1 jar broken from the east and placed from the south turns into 1x1x3: the glass
+#          stands exactly on the turned footprint
+#   row 20 where the turned footprint does not fit (but the unturned one would), the placement is
+#          refused with the turned size and the record is unchanged
+#   row 11 a blank jar attached to the turned jar: one 2x1x3 jar, still turned, enterable through
+#          its turned portal, the miniature keeps the gold block of the first interior
+#   row 12 sneak-breaking the attached part: both jars intact, the detached one keeps the rotation
+#          and remembers the side that faced the detaching player
+# Expected values: new 3x1x1 from S: q0, portal (1,0,0) S | break E: front E | place S: q1,
+#   size 1x1x3, portal (0,0,1) W | detach standing east (facing side E): front R^-1(E) = N
+# config: transfer.players=true
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-6 ~-1 ~-7 ~6 ~-1 ~4 minecraft:stone
+wait 5t
+cmd fill ~-6 ~ ~-7 ~6 ~4 ~4 minecraft:air
+wait 3t
+console kill @e[type=item]                  # drops of the destroyed vegetation (seeds ...) must not be auto-collected into the hotbar
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos south
+cmd give {bot} "minecraft:glass[custom_name=\"Bar\",custom_data={worldinajar:{jar:1b,jar_parts:[I;0,0,0,3,1,1],jar_parts_version:2,jar_scale:16}}]" 1
+wait 10t
+hotbar_find "Bar"
+
+# --- a new 3x1x1 jar from the south: x .. x+2 at z-2, unturned
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+mark
+cmd jar list
+expect_chat "size=3x1x1 parts=1 portal=1,0,0,SOUTH rotation=0 front=SOUTH"
+soft expect_block ~1 ~ ~-2 glass
+soft expect_block ~2 ~ ~-2 glass
+
+# --- a gold block inside, in the west third of the room
+wait 10t
+move ~1.5 ~ ~0.5
+wait 5t
+use_on ~1 ~ ~-2 south
+expect_world_change
+wait 15t
+cmd setblock ~-12 ~ ~-4 minecraft:gold_block
+wait 10t
+cmd jar exit
+expect_world_change
+expect_display_block gold_block == 1 8s
+
+# --- break it from the east: front = east
+move ~3.5 ~ ~-1.5
+wait 5t
+mark
+break ~2 ~ ~-2 east 12
+expect_item_entity ~1.5 ~0.5 ~-1.5 4
+pickup 6 5s
+hotbar_find "Bar"
+mark
+cmd jar list
+expect_chat "portal=1,0,0,SOUTH rotation=0 front=EAST"
+soft expect_block ~1 ~ ~-2 air
+
+# --- row 20: from the south the jar turns into 1x1x3 (z-4 .. z-2); a block at z-2 is in the way
+# (the unturned 3x1x1 at z-4 would fit): refused with the turned size, record unchanged
+# (a chat command's ~ is relative to the bot: stand on the anchor's south spot first)
+move ~0.5 ~ ~0.5
+wait 5t
+cmd setblock ~ ~ ~-2 minecraft:stone
+wait 5t
+mark
+use_on ~0 ~-1 ~-4 up
+expect_chat "not enough empty space for this 1x1x3 jar assembly"
+mark
+cmd jar list
+expect_chat "state=item"
+mark
+cmd jar list
+expect_chat "size=3x1x1 parts=1 portal=1,0,0,SOUTH rotation=0 front=EAST"
+expect_held "Bar"
+
+# --- row 6: without the obstacle it is placed turned, glass exactly on z-4 .. z-2
+cmd setblock ~ ~ ~-2 minecraft:air
+wait 5t
+hotbar_find "Bar"
+use_on ~0 ~-1 ~-4 up
+expect_chat "Jar placed."
+mark
+cmd jar list
+expect_chat "size=1x1x3 parts=1 portal=0,0,1,WEST rotation=1 front=EAST"
+soft expect_block ~0 ~ ~-3 glass
+soft expect_block ~0 ~ ~-2 glass
+# the miniature turned with it: the gold block, drawn with the quarter turn
+expect_display_block gold_block == 1 8s
+expect_display_rotation 0 -0.70710677 0 0.70710677 0.0005
+
+# --- row 11: attach a blank jar to the east face of the middle block (z-3)
+cmd jar create
+expect_held "World in a Jar"
+move ~1.5 ~ ~-1.5
+wait 5t
+sneak on
+wait 2t
+use_on ~0 ~ ~-3 east
+expect_chat "Jar attached. Its interior is being prepared in the background."
+sneak off
+soft expect_block ~1 ~ ~-3 glass
+wait 2s
+mark
+cmd jar list
+expect_chat "size=2x1x3 parts=2 portal=0,0,1,WEST rotation=1 front=EAST"
+# enter through the turned portal (west face of the middle block)
+hotbar 8
+move ~-0.5 ~ ~-2.5
+save_pos west
+wait 5t
+use_on ~0 ~ ~-3 west
+expect_world_change
+expect_far $south 64
+wait 10t
+cmd jar admin info
+expect_chat "Size: 2x1x3"
+cmd jar exit
+expect_world_change
+expect_near $west 2.5
+# the first interior is unchanged: still exactly one gold block in the miniature, still turned
+expect_display_block gold_block == 1 8s
+expect_display_rotation 0 -0.70710677 0 0.70710677 0.0005
+
+# --- row 12: sneak-break the attached part standing east of it (facing side east)
+move ~2.5 ~ ~-2.5
+wait 5t
+sneak on
+wait 2t
+mark
+break ~1 ~ ~-3 east 12
+expect_chat "Jar part detached. Its interior is being prepared in the background."
+sneak off
+expect_item_entity ~1.5 ~0.5 ~-2.5 4
+pickup 6 5s
+expect_inv "Footprint: 1x1x1"
+soft expect_block ~1 ~ ~-3 air
+soft expect_block ~0 ~ ~-3 glass
+wait 2s
+mark
+cmd jar list
+# the remaining jar: the turned bar as before
+expect_chat "size=1x1x3 parts=1 portal=0,0,1,WEST rotation=1 front=EAST"
+mark
+cmd jar list
+# the detached part: same rotation, front = R^-1(east) = north
+expect_chat "size=1x1x1 parts=1 portal=none rotation=1 front=NORTH"
+expect_display_block gold_block == 1 8s
+expect_connected
+expect_no_log "SELFTEST FAIL"

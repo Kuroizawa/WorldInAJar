@@ -33,6 +33,7 @@ mod selftest_hardening;
 mod selftest_mirrors;
 mod selftest_outside;
 mod selftest_preview;
+mod selftest_rotation;
 mod selftest_content;
 mod selftest_forms;
 mod selftest_back;
