@@ -10,6 +10,12 @@
 //!   and would erase the scene); otherwise the last scene stays.
 //! * A carried jar (not placed) gets the **sealed** scene: black walls and the portal slab.
 //! * Changes are applied as a diff through the virtual layer of plan 09 (`SceneId::Interior`).
+//! * **Light** (plan 17): every display carries a brightness override. With
+//!   `preview.lighting.mode = "real"` the job reads the real light around the drawn faces (the
+//!   light stage, two host calls per position, under the same budget), the outside cache keeps it
+//!   for the cold path, and a change of the area is followed by one forced re-read
+//!   [`LIGHT_SETTLE_TICKS`] later (the host's light engine drains its queue once per tick, so a
+//!   read right after a change can see the old light).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -22,11 +28,15 @@ use tracing::{debug, warn};
 use wiaj_core::assembly::JarAssembly;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::interior_geo::CellGeo;
+use wiaj_core::config::LightingMode;
+use wiaj_core::preview::LightPolicy;
 use wiaj_core::preview::interior::{
-    InteriorJob, JobParams, OcclusionCache, OffsetCache, PURE_UNIT, READ_UNIT, Stage, interior_center, occlusion_key,
+    InteriorJob, JobParams, OcclusionCache, OffsetCache, OutsideLight, PURE_UNIT, READ_UNIT, Stage, interior_center,
+    occlusion_key,
 };
 use wiaj_core::preview::scene::{
     DoorSpec, InteriorItem, InteriorKey, InteriorScene as SampledScene, SurfaceStates, build_surfaces, diff_items,
+    surface_light,
 };
 use wiaj_core::record::JarRecord;
 use wiaj_core::scan_budget::{self, SCANNER_SHARE, UnitRequest};
@@ -49,6 +59,15 @@ const WORLD_HEIGHT: i32 = 384;
 const SHARE: f64 = SCANNER_SHARE * 2.0;
 /// Pure-stage units that always run per tick, so a job finishes even with no budget left.
 const MIN_PURE_UNITS: usize = 2;
+/// Ticks after a change of the sampled area (or a block event within light range of it) before
+/// the light is read again with a forced scan: the host drains its light queue once per tick and
+/// may lag a few ticks behind the blocks.
+pub const LIGHT_SETTLE_TICKS: u64 = 20;
+/// How far a block change can change light (a light level of 15 falls off to 0 in 15 blocks): a
+/// block event this far outside the sampling box schedules a light re-read.
+const LIGHT_REACH: i32 = 15;
+/// Longest the synchronous light read at entry may take (after the block read of the same entry).
+const ENTRY_LIGHT_LIMIT: std::time::Duration = std::time::Duration::from_millis(2);
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -110,6 +129,12 @@ pub struct InScene {
     job_from_cache: bool,
     /// The "no outside cache at all" note was logged for this scene.
     cold_noted: bool,
+    /// Lighting of this scene (config and whether the outside world has sky light).
+    light: LightPolicy,
+    /// Tick from which a forced light re-read is due (`0`: none).
+    light_due: u64,
+    /// The running job is such a forced re-read (it does not schedule another one).
+    job_forced: bool,
 }
 
 impl InScene {
@@ -118,7 +143,20 @@ impl InScene {
             && (!self.viewers.is_empty() || self.expecting)
             && (self.job.is_some()
                 || (self.dirty && now >= self.last_start.saturating_add(block_update))
-                || now >= self.next_refresh)
+                || now >= self.next_refresh
+                || self.light_due_at(now))
+    }
+
+    /// Whether a forced light re-read is due at `now`.
+    const fn light_due_at(&self, now: u64) -> bool {
+        self.light_due != 0 && now >= self.light_due
+    }
+
+    /// Schedules a forced light re-read (keeps an earlier one: at most one per settle period).
+    fn schedule_light(&mut self, now: u64) {
+        if self.light_due == 0 && self.light.mode == wiaj_core::preview::LightMode::Real {
+            self.light_due = now.saturating_add(LIGHT_SETTLE_TICKS).max(1);
+        }
     }
 
     /// Whether `record` describes the geometry this scene was built for.
@@ -217,7 +255,7 @@ fn entity_of(s: &InScene, item: &InteriorItem) -> EntityData {
         translation: item.translation,
         inset_translation: item.translation,
         scale: item.scale,
-        light: None,
+        light: item.light,
     }
 }
 
@@ -258,12 +296,20 @@ pub fn drop_all(p: &mut PreviewState) {
     }
 }
 
+/// The lighting of a scene of a jar standing in a world with (`sky`) or without sky light.
+#[must_use]
+pub fn scene_light(sky: bool) -> LightPolicy {
+    LightPolicy::from_config(&state::config().preview.lighting, sky)
+}
+
+/// Creates the scene of `rec` (surfaces at once, lit by `light` without any light read yet).
 pub fn create_scene(
     p: &mut PreviewState,
     rec: &JarRecord,
     cell_min: [i32; 3],
     states: &SurfaceStates,
     now: u64,
+    light: LightPolicy,
 ) {
     let sealed = crate::topology::scene_sealed(rec);
     let size = [rec.interior_size_x(), rec.interior_size_y(), rec.interior_size_z()];
@@ -271,7 +317,14 @@ pub fn create_scene(
         face,
         cell: [rec.door_x(), rec.door_y(), rec.door_z()],
     });
-    let surfaces = build_surfaces(rec.assembly(), rec.scale(), size, door, states, sealed);
+    let none = OutsideLight::default();
+    let surfaces: Vec<InteriorItem> = build_surfaces(rec.assembly(), rec.scale(), size, door, states, sealed)
+        .into_iter()
+        .map(|item| InteriorItem {
+            light: surface_light(item.key, &none, &light),
+            ..item
+        })
+        .collect();
     let mut scene = InScene {
         jar: rec.clone(),
         world: rec.world().to_owned(),
@@ -297,6 +350,9 @@ pub fn create_scene(
         expecting: true,
         job_from_cache: false,
         cold_noted: false,
+        light,
+        light_due: 0,
+        job_forced: false,
     };
     // The surfaces exist at once; the outside blocks follow when the first job is done.
     for item in &surfaces {
@@ -375,6 +431,7 @@ pub fn apply_items(p: &mut PreviewState, jar: JarId, new: Vec<InteriorItem>, int
         };
         if let Some(data) = layer.data_mut(id) {
             data.state = item.state;
+            data.light = item.light;
         }
         for v in &viewers {
             layer.meta(*v, SceneId::Interior(jar), id, 0);
@@ -453,12 +510,19 @@ pub fn remove(jar: JarId) {
 
 /// `transportBlock(world, pos)` (spec04 §8.1): a block of the outside world changed; every scene
 /// whose sampling box contains it is resampled (coalesced to one scan per `block-update-ticks`).
+///
+/// A change within light reach of the box (inside it or up to [`LIGHT_REACH`] blocks around it)
+/// also schedules a forced light re-read once the host's light engine settled.
 pub fn transport_block(world: &str, pos: [i32; 3]) {
     let radius = state::config().preview.interior.outside_radius;
+    let now = state::current_tick();
     state::with_preview(|p| {
         for s in p.interior.scenes.values_mut() {
             if s.contains_block(world, pos, radius) {
                 s.dirty = true;
+            }
+            if s.contains_block(world, pos, radius.saturating_add(LIGHT_REACH)) {
+                s.schedule_light(now);
             }
         }
     });
@@ -645,7 +709,7 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64) {
 
     // 4. Scenes that must be (re)built for everybody entering or inside a jar.
     let wanted: Vec<JarId> = session_jars();
-    let mut built: Vec<(JarRecord, [i32; 3])> = Vec::new();
+    let mut built: Vec<(JarRecord, [i32; 3], LightPolicy)> = Vec::new();
     let layout = world::active_layout();
     if !wanted.is_empty() {
         let mut records: Vec<JarRecord> = Vec::new();
@@ -668,7 +732,8 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64) {
         .unwrap_or_default();
         for rec in need {
             let geo = CellGeo::from_record_with_layout(&rec, layout.stride, layout.gap, layout.base_y);
-            built.push((rec, geo.min));
+            let light = scene_light(crate::preview::exterior::world_has_sky(server, rec.world()));
+            built.push((rec, geo.min, light));
         }
     }
     let states = if built.is_empty() { None } else { surface_states() };
@@ -677,9 +742,9 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64) {
     let enter_world = interior_name.clone();
     state::with_preview(|p| {
         if let Some(states) = &states {
-            for (rec, cell_min) in &built {
+            for (rec, cell_min, light) in &built {
                 drop_scene(p, rec.id());
-                create_scene(p, rec, *cell_min, states, now);
+                create_scene(p, rec, *cell_min, states, now, *light);
             }
         }
         // Leaving viewers.
@@ -758,6 +823,7 @@ pub(super) fn make_params(
         occlusion: occ.enabled.then_some((occ.eye_spacing, occ.max_eye_points)),
         offsets,
         key,
+        light: cfg.preview.lighting.mode == LightingMode::Real,
     }
 }
 
@@ -794,12 +860,16 @@ pub fn prepare_entry(server: &Server, rec: &JarRecord) {
         return;
     };
     let id = rec.id();
-    state::with_preview(|p| {
-        if p.interior.scenes.get(&id).is_none_or(|s| !s.matches(rec)) {
-            drop_scene(p, id);
-            create_scene(p, rec, geo.min, &states, now);
-        }
-    });
+    let rebuild = state::with_preview(|p| p.interior.scenes.get(&id).is_none_or(|s| !s.matches(rec))).unwrap_or(false);
+    if rebuild {
+        let light = scene_light(crate::preview::exterior::world_has_sky(server, rec.world()));
+        state::with_preview(|p| {
+            if p.interior.scenes.get(&id).is_none_or(|s| !s.matches(rec)) {
+                drop_scene(p, id);
+                create_scene(p, rec, geo.min, &states, now, light);
+            }
+        });
+    }
     // A scene that is already being sampled keeps its job.
     if state::with_preview(|p| p.interior.scenes.get(&id).is_none_or(|s| s.job.is_some())).unwrap_or(true) {
         return;
@@ -808,7 +878,17 @@ pub fn prepare_entry(server: &Server, rec: &JarRecord) {
         return;
     };
     let min_y = outside.get_min_y();
-    let prev = state::with_preview(|p| p.interior.scenes.get(&id).and_then(|s| s.prev_states.clone())).flatten();
+    // A due light re-read makes this a full scan (no early exit on equal states).
+    let (prev, forced) = state::with_preview(|p| {
+        p.interior.scenes.get_mut(&id).map_or((None, false), |s| {
+            let forced = s.light_due_at(now);
+            if forced {
+                s.light_due = 0;
+            }
+            (if forced { None } else { s.prev_states.clone() }, forced)
+        })
+    })
+    .unwrap_or((None, false));
     let mut job = make_job(&cfg, rec.world(), rec.outside_origin(), rec.scale(), rec.assembly(), min_y, prev);
     let mut calls = 2u64;
     for (cx, cz) in job.chunks() {
@@ -830,21 +910,42 @@ pub fn prepare_entry(server: &Server, rec: &JarRecord) {
         });
         reads = reads.saturating_add(made as u64);
     }
-    drop(outside);
+    let layout = outside::layout_of_job(rec.world(), rec.outside_origin(), cfg.preview.interior.outside_radius, rec.scale(), rec.assembly(), &job);
     if job.stage() != Stage::Read {
         // The area was read completely, live: the outside cache keeps this copy (the player is
         // about to leave these chunks).
-        let layout = outside::layout_of_job(rec.world(), rec.outside_origin(), cfg.preview.interior.outside_radius, rec.scale(), rec.assembly(), &job);
-        outside::note_read(id, layout, job.states());
+        outside::note_read(id, layout.clone(), job.states(), None);
     }
+    // The light of the same area, also while it is still loaded (plan 17).
+    let mut light_calls = 0u64;
+    if job.stage() == Stage::Facts {
+        let missing = state::with_palette(|pl| job.missing_facts(&pl.facts)).unwrap_or_default();
+        if !missing.is_empty() {
+            calls = calls.saturating_add(u64::from(palette::ensure_preview_facts(&missing)));
+        }
+        // Facts -> grid -> light stage (one pure unit).
+        let mut cache = state::with_preview(|p| std::mem::take(&mut p.interior.occlusion)).unwrap_or_default();
+        state::with_palette(|pl| job.compute(&pl.facts, &mut cache, 1));
+        state::with_preview(|p| p.interior.occlusion = cache);
+        let light_started = Instant::now();
+        while job.stage() == Stage::Light && light_started.elapsed() < ENTRY_LIGHT_LIMIT {
+            let made = job.read_light(READ_UNIT / 2, &mut |pos| outside::read_light(&outside, pos));
+            light_calls = light_calls.saturating_add(made as u64 * 2);
+        }
+        if let Some(light) = job.light_bytes() {
+            outside::note_read(id, layout, job.states(), Some(light));
+        }
+    }
+    drop(outside);
     let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     state::with_scanner(|s| s.read_cost.observe(u32::try_from(reads).unwrap_or(u32::MAX), ns));
     state::with_tick(|t| t.exempt_ns = t.exempt_ns.saturating_add(ns));
-    note_host_calls(calls.saturating_add(reads));
+    note_host_calls(calls.saturating_add(reads).saturating_add(light_calls));
     let refresh = u64::try_from(cfg.preview.block_refresh_ticks.max(1)).unwrap_or(100);
     state::with_preview(|p| {
         p.interior.reads_total = p.interior.reads_total.saturating_add(reads);
         if let Some(s) = p.interior.scenes.get_mut(&id) {
+            s.job_forced = forced;
             s.job = Some(job);
             s.job_started = now;
             s.dirty = false;
@@ -853,7 +954,11 @@ pub fn prepare_entry(server: &Server, rec: &JarRecord) {
             s.expecting = true;
         }
     });
-    debug!("interior scene of jar {id}: {reads} outside blocks read in {} us at entry (tick {now})", ns / 1000);
+    debug!(
+        "interior scene of jar {id}: {reads} outside blocks and {} light positions read in {} us at entry (tick {now})",
+        light_calls / 2,
+        ns / 1000
+    );
 }
 
 /// What one scene needs the sampling phase to do.
@@ -874,6 +979,8 @@ struct Ctx {
     viewer_pos: [f64; 3],
     /// The job taken from the scene was fed from the outside cache.
     from_cache: bool,
+    /// Lighting of the scene.
+    light: LightPolicy,
 }
 
 /// The read allowance of one tick (budget share, configured cap, starvation guard).
@@ -985,6 +1092,7 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                 prev: scene.prev_states.clone(),
                 viewer_pos: [0.0; 3],
                 from_cache: scene.job_from_cache,
+                light: scene.light,
             };
             if let Some(job) = scene.job.take() {
                 return Some((Work::Resume(Box::new(job)), ctx));
@@ -992,6 +1100,13 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
             scene.dirty = false;
             scene.last_start = now;
             scene.next_refresh = now.saturating_add(refresh);
+            // A due light re-read is a full scan: no early exit on equal states.
+            scene.job_forced = scene.light_due_at(now);
+            let mut ctx = ctx;
+            if scene.job_forced {
+                scene.light_due = 0;
+                ctx.prev = None;
+            }
             Some((Work::Start, ctx))
         })
         .flatten();
@@ -1040,14 +1155,14 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                 // area (it cannot read region files), if one exists.
                 let layout = outside::layout_of_job(&ctx.world, ctx.origin, cfg.preview.interior.outside_radius, ctx.scale, &ctx.assembly, &job);
                 let cached = outside::lookup(jid, &layout, job.offsets());
-                let fed = cached.and_then(|states| {
+                let fed = cached.and_then(|(states, light)| {
                     if job.cursor() != 0 {
                         // A half-read job (the chunks went away meanwhile) starts over from the cache.
                         let min_y = outside.get_min_y();
                         note_host_calls(1);
                         job = make_job(&cfg, &ctx.world, ctx.origin, ctx.scale, &ctx.assembly, min_y, ctx.prev.clone());
                     }
-                    job.load_states(&states).then_some(())
+                    job.load_states(&states, light.as_deref().map(Vec::as_slice)).then_some(())
                 });
                 if fed.is_none() {
                     // No copy (never captured, or another layout): keep the last scene, try again
@@ -1123,7 +1238,7 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
         if reading_live && job.stage() != Stage::Read {
             // Every state was read live: the outside cache keeps the newest copy.
             let layout = outside::layout_of_job(&ctx.world, ctx.origin, cfg.preview.interior.outside_radius, ctx.scale, &ctx.assembly, &job);
-            outside::note_read(jid, layout, job.states());
+            outside::note_read(jid, layout, job.states(), None);
         }
 
         // Pure stages in slices.
@@ -1134,20 +1249,46 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                 note_host_calls(u64::from(calls));
             }
         }
-        let mut finished = job.stage() == Stage::Done;
-        if !finished && job.stage() != Stage::Read {
-            // The occlusion cache moves out of the preview state for the duration of the slice
-            // (locks are never nested).
-            let mut cache = state::with_preview(|p| std::mem::take(&mut p.interior.occlusion)).unwrap_or_default();
-            while !finished {
-                if pure_floor == 0 && !budget.check_time() {
-                    break;
+        let mut finished = run_pure(&mut job, &mut pure_floor, budget);
+
+        // The light stage (plan 17): host reads of the light plan while the area is loaded.
+        if job.stage() == Stage::Light {
+            let world = if from_cache { None } else { crate::worlds::by_key(server, &ctx.world) };
+            note_host_calls(1);
+            let loaded = world.as_ref().is_some_and(|w| {
+                job.chunks().into_iter().all(|(cx, cz)| {
+                    *chunk_cache.entry((ctx.world.clone(), cx, cz)).or_insert_with(|| {
+                        note_host_calls(1);
+                        w.is_chunk_loaded(cx, cz)
+                    })
+                })
+            });
+            match world {
+                Some(w) if loaded => {
+                    while job.stage() == Stage::Light {
+                        if !run.may_start_unit(budget) {
+                            break;
+                        }
+                        let t0 = Instant::now();
+                        let made = job.read_light(READ_UNIT / 2, &mut |pos| outside::read_light(&w, pos));
+                        let calls = u32::try_from(made.saturating_mul(2)).unwrap_or(u32::MAX);
+                        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        state::with_scanner(|s| s.read_cost.observe(calls, ns));
+                        run.used(calls);
+                        note_host_calls(u64::from(calls));
+                    }
+                    if let Some(light) = job.light_bytes() {
+                        // The light is complete: the outside cache keeps it with the states.
+                        let layout = outside::layout_of_job(&ctx.world, ctx.origin, cfg.preview.interior.outside_radius, ctx.scale, &ctx.assembly, &job);
+                        outside::note_read(jid, layout, job.states(), Some(light));
+                    }
                 }
-                pure_floor = pure_floor.saturating_sub(1);
-                finished = state::with_palette(|pl| job.compute(&pl.facts, &mut cache, 1)).unwrap_or(true);
-                let _ = PURE_UNIT;
+                _ => {
+                    // Drawn from the cache, or the area went away: no (more) light reads.
+                    job.skip_light();
+                }
             }
-            state::with_preview(|p| p.interior.occlusion = cache);
+            finished = run_pure(&mut job, &mut pure_floor, budget);
         }
 
         if finished {
@@ -1166,8 +1307,10 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                 let sampled = SampledScene {
                     blocks: out.blocks,
                     floor: out.floor,
+                    light: out.outside_light,
                 };
-                state::with_palette(|pl| Some(sampled.items(ctx.scale, ctx.size, &ctx.surfaces, &pl.facts))).flatten()
+                state::with_palette(|pl| Some(sampled.items(ctx.scale, ctx.size, &ctx.surfaces, &pl.facts, &ctx.light)))
+                    .flatten()
             };
             let truncated = out.truncated;
             let states = out.states;
@@ -1198,6 +1341,12 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                 p.interior.scans = p.interior.scans.saturating_add(1);
                 let warn_now = truncated && p.interior.scenes.get(&jid).is_some_and(|s| !s.cap_warned);
                 if let Some(s) = p.interior.scenes.get_mut(&jid) {
+                    // A change of the area found by a normal scan: read the light again once the
+                    // host's light engine settled (a forced re-read does not schedule another).
+                    if !report.unchanged && s.prev_states.is_some() && !s.job_forced {
+                        s.schedule_light(now);
+                    }
+                    s.job_forced = false;
                     s.prev_states = Some(states);
                     s.job = None;
                     s.job_from_cache = false;
@@ -1256,4 +1405,26 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
 /// unknown.
 fn viewer_anchor(jar: JarId) -> [f64; 3] {
     state::with_preview(|p| p.interior.scenes.get(&jar).map(center_of)).flatten().unwrap_or([0.0; 3])
+}
+
+/// Runs the pure stages of `job` in slices while the tick has time (at least `pure_floor` units
+/// regardless); stops at the light stage. Returns whether the job is done.
+fn run_pure(job: &mut InteriorJob, pure_floor: &mut usize, budget: &mut Budget) -> bool {
+    if matches!(job.stage(), Stage::Read | Stage::Light | Stage::Done) {
+        return job.stage() == Stage::Done;
+    }
+    // The occlusion cache moves out of the preview state for the duration of the slice (locks
+    // are never nested).
+    let mut cache = state::with_preview(|p| std::mem::take(&mut p.interior.occlusion)).unwrap_or_default();
+    let mut finished = false;
+    while !finished && job.stage() != Stage::Light {
+        if *pure_floor == 0 && !budget.check_time() {
+            break;
+        }
+        *pure_floor = pure_floor.saturating_sub(1);
+        finished = state::with_palette(|pl| job.compute(&pl.facts, &mut cache, 1)).unwrap_or(true);
+        let _ = PURE_UNIT;
+    }
+    state::with_preview(|p| p.interior.occlusion = cache);
+    finished
 }

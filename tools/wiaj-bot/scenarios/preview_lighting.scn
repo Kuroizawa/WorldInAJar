@@ -4,9 +4,12 @@
 # inside the jar (sky through the open room, block light from a torch inside), independent of
 # what stands around the jar block outside.
 #
-# Phase 1 (proof of the cause): every display of the interior view (the outside world seen from
-# inside a jar) is lit by the client from the light at one point, the cell centre; a block placed
-# on that point turns the whole view black. The displays carry no brightness override.
+# Phase 3 (the outside seen from inside): every display carries the real light of the outside
+# around its visible faces (a torch outside next to the jar lights the gold block beside it and
+# the jar's own walls); a block on the cell centre (the old light point of every display, which
+# turned the whole view black before) changes nothing.
+#
+# Phase 1 proved the cause against the unchanged plugin: no display carried an override.
 #
 # jar scale 32, door facing south. J = the jar block = anchor + (0, 0, -2). Inside, the bot
 # arrives 1.5 blocks in front of the door wall, in the door column: the cell centre is about
@@ -24,6 +27,9 @@ wait 10t
 move ~0.5 ~ ~0.5
 save_pos outside
 cmd setblock ~-2 ~ ~-2 minecraft:gold_block
+wait 3t
+# a torch outside between the gold block and the jar block (J - 1 on x)
+cmd setblock ~-1 ~ ~-2 minecraft:torch
 wait 3t
 cmd jar create
 expect_held "World in a Jar"
@@ -47,14 +53,20 @@ expect_log "light_probe floor="
 expect_log "light_probe above_shell="
 expect_log "light_probe below_shell="
 
+# --- the outside view is lit by the real outside: the gold block's face towards the torch
+# (luminance 14) gets 14, the jar block next to the torch has 13 (walls, floor and ceiling)
+expect_display_light * unset == 0 5s
+expect_display_light gold_block block==14 == 1 5s
+expect_display_light gold_block sky==15 == 1
+expect_display_light glass block==13 == 5
+
 # --- the reported case: a block on the light point of every display (the cell centre)
 cmd fill ~-1 ~15 ~-16 ~1 ~17 ~-13 minecraft:stone
 wait 2s
-# today: no display carries a brightness override, so all of them take the light of the now
-# solid centre block (0 = black on a real client)
-expect_display_light * set == 0
-expect_display_light gold_block unset == 1
-expect_display_light glass unset == 5
+# every display still carries its override: nothing went dark
+expect_display_light * unset == 0
+expect_display_light gold_block block==14 == 1
+expect_display_light glass block==13 == 5
 
 # --- phase 2: build inside, next to a torch and far from it
 cmd setblock ~-4 ~ ~-4 minecraft:emerald_block
@@ -98,4 +110,14 @@ expect_world_change
 move $outside:0,0,0
 expect_display_block emerald_block == 1 5s
 expect_display_light emerald_block block==4 == 1 5s
+expect_display_light * unset == 0
+
+# --- phase 3: the torch outside goes; back inside, the kept scene is corrected in place
+cmd setblock ~-1 ~ ~-2 minecraft:air
+wait 5t
+use_on ~0 ~ ~-2 south
+expect_world_change
+expect_display_block gold_block == 1 5s
+expect_display_light gold_block block==4 == 1 5s
+expect_display_light glass block==4 == 5 5s
 expect_display_light * unset == 0

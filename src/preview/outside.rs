@@ -11,8 +11,10 @@
 //!   ([`transport_block`], coalesced), and at most once per `preview.block-refresh-ticks` while it
 //!   has an exterior viewer. A capture is the interior sampling job in capture-only mode
 //!   (`InteriorJob::capture`): the same reads, the same resumable units under the shared tick
-//!   budget, the early exit when nothing changed (no write). **All chunks of the area must be
-//!   loaded**: reads of unloaded chunks return air, so a partially loaded area is skipped.
+//!   budget, the early exit when nothing changed (no write). With `preview.lighting.mode =
+//!   "real"` the capture also reads the light of the light plan (plan 17), so a scene drawn from
+//!   the cache is lit like a live one. **All chunks of the area must be loaded**: reads of
+//!   unloaded chunks return air (and light 0), so a partially loaded area is skipped.
 //! * Scenes that sample live ([`super::interior`]) hand their finished read to [`note_read`], so
 //!   an occupant's entry (the synchronous read) and every rescan refresh the cache for free.
 //! * **Use**: when the interior scene finds the area unloaded it asks [`lookup`] (memory, else the
@@ -33,7 +35,8 @@ use pumpkin_plugin_api::Server;
 use tracing::{debug, error, info, warn};
 use wiaj_core::assembly::JarAssembly;
 use wiaj_core::ids::JarId;
-use wiaj_core::preview::interior::{InteriorJob, READ_UNIT, Stage};
+use wiaj_core::preview::interior::{InteriorJob, OcclusionCache, READ_UNIT, Stage};
+use wiaj_core::preview::wire::Light;
 use wiaj_core::preview::outside_cache::{
     Layout, Loaded, Lookup, OutsideCache, PutOutcome, canonical_order, decode, encode, sample_box_contains,
 };
@@ -315,19 +318,21 @@ pub fn note_scene_from_cache(unchanged: bool) {
 // Store and lookup
 // ---------------------------------------------------------------------------------------------
 
-/// A live read of the whole area finished: `states` (sampling order) are the newest copy.
-pub fn note_read(jar: JarId, layout: Layout, states: &[u16]) {
-    if layout.entries != states.len() {
+/// A live read of the whole area finished: `states` (sampling order) are the newest copy, and
+/// `light` their light once the light stage read it (`None`: states only; equal states keep the
+/// light already cached, other states drop it).
+pub fn note_read(jar: JarId, layout: Layout, states: &[u16], light: Option<&[u8]>) {
+    if layout.entries != states.len() || light.is_some_and(|l| l.len() != states.len()) {
         return;
     }
-    store(jar, layout, Arc::new(states.to_vec()));
+    store(jar, layout, Arc::new(states.to_vec()), light.map(|l| Arc::new(l.to_vec())));
 }
 
-fn store(jar: JarId, layout: Layout, states: Arc<Vec<u16>>) -> PutOutcome {
+fn store(jar: JarId, layout: Layout, states: Arc<Vec<u16>>, light: Option<Arc<Vec<u8>>>) -> PutOutcome {
     let now = state::current_tick();
     let budget = cache_budget();
     state::with_outside(|o| {
-        let out = o.cache.put(jar, layout, states, now);
+        let out = o.cache.put(jar, layout, states, light, now);
         o.cache.evict_to(budget);
         out
     })
@@ -340,11 +345,14 @@ fn cache_budget() -> usize {
         .saturating_mul(1024 * 1024)
 }
 
-/// The cached states for `layout`: from memory, else from the file (loaded lazily, once per jar
-/// until it is captured again). `None` when no cache exists for this layout.
-pub fn lookup(jar: JarId, layout: &Layout, offsets: &[[i32; 3]]) -> Option<Arc<Vec<u16>>> {
+/// What the cache holds for a jar: the states and, when they were read, their light.
+pub type Cached = (Arc<Vec<u16>>, Option<Arc<Vec<u8>>>);
+
+/// The cached states (and light) for `layout`: from memory, else from the file (loaded lazily,
+/// once per jar until it is captured again). `None` when no cache exists for this layout.
+pub fn lookup(jar: JarId, layout: &Layout, offsets: &[[i32; 3]]) -> Option<Cached> {
     match state::with_outside(|o| o.cache.get(jar, layout))? {
-        Lookup::Hit(states) => return Some(states),
+        Lookup::Hit(states, light) => return Some((states, light)),
         Lookup::Absent => return None,
         Lookup::Stale => {
             // Another placement: its file is stale too.
@@ -371,7 +379,7 @@ pub fn lookup(jar: JarId, layout: &Layout, offsets: &[[i32; 3]]) -> Option<Arc<V
     let decoded = decode(&bytes, layout, &perm, &palette::string_to_state);
     let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     match decoded {
-        Ok(Loaded::Fresh { states, unknown }) => {
+        Ok(Loaded::Fresh { states, light, unknown }) => {
             if !unknown.is_empty() {
                 warn!(
                     "Outside cache {rel} contained {} unknown block state(s) decoded as air: {unknown:?}",
@@ -379,15 +387,16 @@ pub fn lookup(jar: JarId, layout: &Layout, offsets: &[[i32; 3]]) -> Option<Arc<V
                 );
             }
             let arc = Arc::new(states);
+            let light = light.map(Arc::new);
             let budget = cache_budget();
             state::with_outside(|o| {
-                o.cache.insert_loaded(jar, layout.clone(), Arc::clone(&arc));
+                o.cache.insert_loaded(jar, layout.clone(), Arc::clone(&arc), light.clone());
                 o.cache.evict_to(budget);
                 o.stats.loads = o.stats.loads.saturating_add(1);
                 o.stats.last_decode_ns = ns;
             });
             debug!("outside cache of jar {jar} loaded from {rel} ({} bytes, {} us)", bytes.len(), ns / 1000);
-            Some(arc)
+            Some((arc, light))
         }
         Ok(Loaded::Stale) => {
             debug!("outside cache {rel} belongs to another placement; ignored and deleted");
@@ -431,7 +440,7 @@ pub fn flush(force: bool) {
         }
     })
     .unwrap_or_default();
-    for (jar, layout, states) in due {
+    for (jar, layout, states, light) in due {
         let offsets = state::with_preview(|p| {
             p.interior
                 .offsets
@@ -440,7 +449,7 @@ pub fn flush(force: bool) {
         .unwrap_or_else(|| Arc::from(Vec::new()));
         let started = Instant::now();
         let perm = canonical_order(&offsets, layout.entries);
-        let bytes = match encode(&layout, &perm, &states, &palette::state_to_string) {
+        let bytes = match encode(&layout, &perm, &states, light.as_deref().map(Vec::as_slice), &palette::state_to_string) {
             Ok(b) => b,
             Err(err) => {
                 error!("Cannot encode the outside cache of jar {jar}: {err}");
@@ -614,6 +623,7 @@ fn begin(server: &Server, cfg: &wiaj_core::config::Config, jar: JarId, now: u64)
     let scale = params.scale;
     let key = params.key;
     let offsets = Arc::clone(&params.offsets);
+    let want_light = params.light;
     let mut job = InteriorJob::capture(params, None);
     let layout = Layout {
         world: rec.world().to_owned(),
@@ -638,8 +648,9 @@ fn begin(server: &Server, cfg: &wiaj_core::config::Config, jar: JarId, now: u64)
     }
     drop(world);
     count_host(calls);
-    // What the cache holds now (memory, else the file): an equal read ends without a write.
-    job.set_prev(lookup(jar, &layout, &offsets));
+    // What the cache holds now (memory, else the file): an equal read ends without a write —
+    // unless the cache has no light yet and light is wanted (an old file, a skipped light stage).
+    job.set_prev(lookup(jar, &layout, &offsets).and_then(|(states, light)| (light.is_some() || !want_light).then_some(states)));
     state::with_outside(|o| {
         o.stats.started = o.stats.started.saturating_add(1);
         o.jobs.insert(
@@ -695,6 +706,7 @@ fn step_jobs(server: &Server, budget: &mut Budget, cfg: &wiaj_core::config::Conf
             continue;
         }
         let mut reads = 0u64;
+        let mut light_reads = 0u64;
         while cr.job.stage() == Stage::Read && run.may_start_unit(budget) {
             let t0 = Instant::now();
             let made = cr.job.read(READ_UNIT, &mut |pos| {
@@ -711,9 +723,29 @@ fn step_jobs(server: &Server, budget: &mut Budget, cfg: &wiaj_core::config::Conf
             run.used(made32);
             reads = reads.saturating_add(made as u64);
         }
+        if cr.job.stage() == Stage::Facts {
+            // The light plan needs the facts of the states read (host lookups, once per state).
+            let missing = state::with_palette(|pl| cr.job.missing_facts(&pl.facts)).unwrap_or_default();
+            if !missing.is_empty() {
+                count_host(u64::from(palette::ensure_preview_facts(&missing)));
+            }
+            // Facts -> grid -> light plan (one pure unit; no occlusion is traced by a capture).
+            let mut none = OcclusionCache::default();
+            state::with_palette(|pl| cr.job.compute(&pl.facts, &mut none, 1));
+        }
+        while cr.job.stage() == Stage::Light && run.may_start_unit(budget) {
+            let t0 = Instant::now();
+            let made = cr.job.read_light(READ_UNIT / 2, &mut |pos| read_light(&world, pos));
+            let calls = u32::try_from(made.saturating_mul(2)).unwrap_or(u32::MAX);
+            let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            state::with_scanner(|s| s.read_cost.observe(calls, ns));
+            cr.ns = cr.ns.saturating_add(ns);
+            run.used(calls);
+            light_reads = light_reads.saturating_add(u64::from(calls));
+        }
         drop(world);
-        count_host(reads);
-        if cr.job.stage() == Stage::Read {
+        count_host(reads.saturating_add(light_reads));
+        if matches!(cr.job.stage(), Stage::Read | Stage::Facts | Stage::Light) {
             state::with_outside(|o| {
                 o.jobs.insert(jar, cr);
             });
@@ -737,7 +769,7 @@ fn finish(jar: JarId, cr: CaptureRun, now: u64) {
         debug!("outside capture of jar {jar}: unchanged ({} reads, {} us)", out.reads, ns / 1000);
         return;
     }
-    let outcome = store(jar, layout, out.states);
+    let outcome = store(jar, layout, out.states, out.light);
     state::with_outside(|o| {
         o.stats.captured = o.stats.captured.saturating_add(1);
         o.stats.last_reads = out.reads as u64;
@@ -761,7 +793,7 @@ fn finish(jar: JarId, cr: CaptureRun, now: u64) {
 
 /// Stores `states` for `jar` as a live read would and writes the file at once.
 pub fn store_for_test(jar: JarId, layout: Layout, states: Vec<u16>) -> PutOutcome {
-    let out = store(jar, layout, Arc::new(states));
+    let out = store(jar, layout, Arc::new(states), None);
     flush(true);
     out
 }
@@ -816,4 +848,15 @@ pub fn log_summary() {
         st.last_decode_ns / 1000,
         st.host_calls
     );
+}
+
+/// Block and sky light of a world position (two host calls; an unloaded chunk reads 0 / 0, the
+/// callers only read loaded areas).
+pub fn read_light(world: &pumpkin_plugin_api::World, pos: [i32; 3]) -> Light {
+    let bp = BlockPos {
+        x: pos[0],
+        y: pos[1],
+        z: pos[2],
+    };
+    Light::new(world.get_block_light(bp), world.get_sky_light(bp))
 }

@@ -192,8 +192,9 @@ pub fn check_interior_incremental() -> Result<(), String> {
             InteriorScene {
                 blocks: b,
                 floor: Vec::new(),
+                light: wiaj_core::preview::interior::OutsideLight::default(),
             }
-            .items(32, size, &surfaces, &pl.facts)
+            .items(32, size, &surfaces, &pl.facts, &wiaj_core::preview::LightPolicy::default())
         })
         .unwrap_or_default()
     };
@@ -217,7 +218,7 @@ pub fn check_interior_incremental() -> Result<(), String> {
     let result = (|| {
         let first = items_of(blocks(100, stone));
         state::with_preview(|p| {
-            interior::create_scene(p, &rec, [1000, 40, 1000], &states, 0);
+            interior::create_scene(p, &rec, [1000, 40, 1000], &states, 0, wiaj_core::preview::LightPolicy::default());
             interior::enter_viewer(p, jar, viewer, [1016.0, 41.0, 1016.0], "world_in_a_jar", 0);
             interior::apply_items(p, jar, first.clone(), "world_in_a_jar", [1016.0, 41.0, 1016.0]);
         });
@@ -323,6 +324,7 @@ pub fn check_scan_cost(server: &Server) -> Result<(), String> {
         max_blocks: 4096,
         occlusion: Some((15, 128)),
         offsets: Arc::clone(&offsets),
+        light: false,
     };
     let mut job = InteriorJob::new(params, None);
     let started = Instant::now();

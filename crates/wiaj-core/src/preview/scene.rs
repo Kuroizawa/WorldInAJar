@@ -11,9 +11,11 @@ use std::collections::{HashMap, HashSet};
 use crate::assembly::JarAssembly;
 use crate::face::Face;
 use crate::preview::interior::{
-    FloorSample, OutsideSample, SEALED_BACKING_OUTWARD, Side, face_transform, floor_transform, inner_faces,
-    interior_block_transform,
+    FloorSample, OutsideLight, OutsideSample, SEALED_BACKING_OUTWARD, Side, face_transform, floor_transform,
+    inner_faces, interior_block_transform,
 };
+use crate::preview::sample::LightPolicy;
+use crate::preview::wire::Light;
 use crate::snapshot::StateFacts;
 
 /// Identity of one interior display.
@@ -46,6 +48,8 @@ pub struct InteriorItem {
     pub translation: [f32; 3],
     /// Scale.
     pub scale: [f32; 3],
+    /// Brightness override (plan 17), `None` = the client's own light at the entity.
+    pub light: Option<Light>,
 }
 
 /// Block states the surfaces are made of (resolved by the plugin once).
@@ -123,6 +127,7 @@ pub fn build_surfaces(
                 state,
                 translation,
                 scale: sc,
+                light: None,
             });
         };
         if sealed {
@@ -146,6 +151,19 @@ pub struct InteriorScene {
     pub blocks: Vec<OutsideSample>,
     /// Support blocks under bottom-exposed cells.
     pub floor: Vec<FloorSample>,
+    /// The light of the outside (empty when it was not read).
+    pub light: OutsideLight,
+}
+
+/// The brightness of a surface (wall, floor glass, ceiling, portal) of the jar: the light of the
+/// jar block of its cell in the real world, through `policy`.
+#[must_use]
+pub fn surface_light(key: InteriorKey, light: &OutsideLight, policy: &LightPolicy) -> Option<Light> {
+    let cell = match key {
+        InteriorKey::Surface { cell, .. } | InteriorKey::Floor(cell) => Some(cell),
+        InteriorKey::Block(_) => None,
+    };
+    policy.finish(cell.and_then(|c| light.at(c)))
 }
 
 impl InteriorScene {
@@ -158,6 +176,7 @@ impl InteriorScene {
         size: [i32; 3],
         surfaces: &[InteriorItem],
         facts: &StateFacts,
+        policy: &LightPolicy,
     ) -> Vec<InteriorItem> {
         let mut out = Vec::with_capacity(self.floor.len() + surfaces.len() + self.blocks.len());
         for f in &self.floor {
@@ -165,14 +184,19 @@ impl InteriorScene {
                 continue;
             }
             let (translation, sc) = floor_transform(f.cell, scale, size);
+            // The floor block's visible face is its top: the light of the jar cell above it.
             out.push(InteriorItem {
                 key: InteriorKey::Floor(f.cell),
                 state: f.state,
                 translation,
                 scale: sc,
+                light: surface_light(InteriorKey::Floor(f.cell), &self.light, policy),
             });
         }
-        out.extend_from_slice(surfaces);
+        out.extend(surfaces.iter().map(|s| InteriorItem {
+            light: surface_light(s.key, &self.light, policy),
+            ..*s
+        }));
         for b in &self.blocks {
             let (translation, sc) = interior_block_transform(b.d, scale, size);
             out.push(InteriorItem {
@@ -180,6 +204,7 @@ impl InteriorScene {
                 state: b.state,
                 translation,
                 scale: sc,
+                light: policy.finish(self.light.face(b.d)),
             });
         }
         out
@@ -220,7 +245,7 @@ pub fn diff_items(old: &[InteriorItem], new: &[InteriorItem]) -> SceneDiff {
                 replaced.insert(n.key);
                 out.add.push(*n);
             }
-            Some(o) if o.state != n.state => out.change.push(*n),
+            Some(o) if o.state != n.state || o.light != n.light => out.change.push(*n),
             Some(_) => {}
         }
     }
@@ -254,6 +279,7 @@ mod tests {
             state,
             translation: [t, 0.0, 0.0],
             scale: [1.0; 3],
+            light: None,
         }
     }
 
@@ -350,6 +376,46 @@ mod tests {
     }
 
     #[test]
+    fn scene_items_carry_the_light_of_the_outside() {
+        use crate::preview::sample::LightMode;
+        let mut facts = StateFacts::new();
+        facts.record_renderable_interior(5, true);
+        let mut light = OutsideLight::default();
+        light.insert([0, 0, 0], Light::new(2, 15)); // the jar cell
+        light.insert([2, 0, 0], Light::new(12, 9)); // air next to the outside block
+        let scene = InteriorScene {
+            blocks: vec![OutsideSample { d: [1, 0, 0], state: 5 }, OutsideSample { d: [5, 5, 5], state: 5 }],
+            floor: vec![FloorSample { cell: [0, 0, 0], state: 5 }],
+            light,
+        };
+        let surfaces = vec![item(InteriorKey::Surface { cell: [0, 0, 0], side: Side::Up, layer: 0 }, 10, 0.0)];
+        let policy = LightPolicy::default();
+        let items = scene.items(2, [2, 2, 2], &surfaces, &facts, &policy);
+        let of = |k: InteriorKey| items.iter().find(|i| i.key == k).and_then(|i| i.light);
+        // Floor and surfaces: the jar cell's light, with the block floor of 4.
+        assert_eq!(of(InteriorKey::Floor([0, 0, 0])), Some(Light::new(4, 15)));
+        assert_eq!(of(InteriorKey::Surface { cell: [0, 0, 0], side: Side::Up, layer: 0 }), Some(Light::new(4, 15)));
+        // An outside block: its brightest neighbour (the jar cell counts too).
+        assert_eq!(of(InteriorKey::Block([1, 0, 0])), Some(Light::new(12, 15)));
+        // Nothing known around it: the fallback, never 0.
+        assert_eq!(of(InteriorKey::Block([5, 5, 5])), Some(Light::new(4, 15)));
+        // Client mode: no override at all.
+        let client = LightPolicy { mode: LightMode::Client, ..policy };
+        assert!(scene.items(2, [2, 2, 2], &surfaces, &facts, &client).iter().all(|i| i.light.is_none()));
+    }
+
+    #[test]
+    fn a_light_only_change_is_an_in_place_change() {
+        let k = InteriorKey::Block([1, 0, 0]);
+        let a = InteriorItem { light: Some(Light::new(4, 15)), ..item(k, 5, 0.0) };
+        let b = InteriorItem { light: Some(Light::new(14, 15)), ..a };
+        let d = diff_items(&[a], &[b]);
+        assert!(d.add.is_empty() && d.remove.is_empty());
+        assert_eq!(d.change, vec![b]);
+        assert!(diff_items(&[a], &[a]).is_empty());
+    }
+
+    #[test]
     fn scene_items_follow_java_order_and_skip_undrawn_floor() {
         let mut facts = StateFacts::new();
         facts.record_renderable_interior(5, true);
@@ -359,9 +425,10 @@ mod tests {
                 FloorSample { cell: [0, 0, 0], state: 5 },
                 FloorSample { cell: [1, 0, 0], state: 0 },
             ],
+            light: OutsideLight::default(),
         };
         let surfaces = vec![item(InteriorKey::Surface { cell: [0, 0, 0], side: Side::Up, layer: 0 }, 10, 0.0)];
-        let items = scene.items(2, [4, 2, 2], &surfaces, &facts);
+        let items = scene.items(2, [4, 2, 2], &surfaces, &facts, &LightPolicy::default());
         let keys: Vec<InteriorKey> = items.iter().map(|i| i.key).collect();
         assert_eq!(
             keys,

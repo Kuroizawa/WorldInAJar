@@ -10,13 +10,18 @@
 //!   per offset, so the job hands the reads to a caller-supplied closure in small units, then
 //!   (after the caller filled the missing block facts) builds the occluder grid, traces
 //!   occlusion in slices and selects the blocks to draw;
-//! * [`OcclusionCache`]: the 64-entry LRU of visibility results (§8.6 step 2).
+//! * [`OcclusionCache`]: the 64-entry LRU of visibility results (§8.6 step 2);
+//! * the **light** of the outside (plan 17): after the occluder grid the job reads the real
+//!   block and sky light of every non-occluding position a drawn face can look into (next to a
+//!   renderable block, plus the jar's own cells), see [`InteriorJob::read_light`] and
+//!   [`OutsideLight`].
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::assembly::JarAssembly;
 use crate::occlusion::{OccluderGrid, OcclusionJob, PreviewOcclusion};
+use crate::preview::wire::Light;
 use crate::snapshot::{AIR_STATE, StateFacts};
 
 /// Smallest render scale of a scaled entity (the client's limit, `NVF:208`).
@@ -554,6 +559,8 @@ pub struct JobParams {
     pub offsets: Arc<[[i32; 3]]>,
     /// Occlusion cache key ([`occlusion_key`]).
     pub key: u64,
+    /// Read the real light of the outside (`preview.lighting.mode = "real"`, plan 17).
+    pub light: bool,
 }
 
 /// Stage of an [`InteriorJob`].
@@ -565,6 +572,8 @@ pub enum Stage {
     Facts,
     /// Building the occluder grid.
     Grid,
+    /// Reading the light of the outside from the host ([`InteriorJob::read_light`]).
+    Light,
     /// Tracing occlusion.
     Trace,
     /// Selecting the blocks to draw.
@@ -592,7 +601,63 @@ pub struct JobOutput {
     pub cache_hit: bool,
     /// Block reads performed.
     pub reads: usize,
+    /// The light of the outside, one byte ([`Light::to_byte`]) per entry (offsets, then floor
+    /// cells) — meaningful at the positions of the light plan only — or `None` when it was not
+    /// read (lighting not `real`, the chunks went away, an outside cache without light).
+    pub light: Option<Arc<Vec<u8>>>,
+    /// The light by position for the scene ([`OutsideLight`]); empty when `light` is `None`.
+    pub outside_light: OutsideLight,
 }
+
+/// The light of the outside around a jar, by offset from the jar origin: only the non-occluding
+/// positions a drawn face can look into are present (see [`InteriorJob::read_light`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OutsideLight {
+    map: HashMap<[i32; 3], Light>,
+}
+
+impl OutsideLight {
+    /// Whether no light is known.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Number of positions with a known light.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// The light at offset `d` (a non-occluding position of the plan).
+    #[must_use]
+    pub fn at(&self, d: [i32; 3]) -> Option<Light> {
+        self.map.get(&d).copied()
+    }
+
+    /// The light a block at `d` shows, as the client lights a face: the brightest (per
+    /// component) of its own position (when not occluding) and its non-occluding neighbours.
+    /// `None` when none of them is known.
+    #[must_use]
+    pub fn face(&self, d: [i32; 3]) -> Option<Light> {
+        let mut best: Option<Light> = self.at(d);
+        for n in NEIGHBOURS {
+            let p = [d[0].saturating_add(n[0]), d[1].saturating_add(n[1]), d[2].saturating_add(n[2])];
+            if let Some(l) = self.at(p) {
+                best = Some(best.map_or(l, |b| b.max(l)));
+            }
+        }
+        best
+    }
+
+    /// Inserts a known light (tests, the cache path).
+    pub fn insert(&mut self, d: [i32; 3], light: Light) {
+        self.map.insert(d, light);
+    }
+}
+
+/// The six face neighbours.
+const NEIGHBOURS: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
 /// The resumable pipeline `Read -> Facts -> Grid -> Trace -> Select`.
 ///
@@ -620,8 +685,23 @@ pub struct InteriorJob {
     blocks: Vec<OutsideSample>,
     truncated: bool,
     unchanged: bool,
-    /// Only the block states are wanted (the outside cache): the job ends after the read stage.
+    /// Only the block states (and the light) are wanted (the outside cache): the job ends after
+    /// the read stage, or after the light stage when light is read.
     capture_only: bool,
+    /// Entry indices whose light is wanted (computed from the grid, see [`Self::read_light`]).
+    light_plan: Vec<u32>,
+    /// Plan entries read so far.
+    light_cursor: usize,
+    /// One byte per entry; complete when `light_known`.
+    light: Vec<u8>,
+    /// The light of every plan entry is known (read live or loaded from the cache).
+    light_known: bool,
+    /// Stage after the light stage.
+    after_light: Stage,
+    /// Light reads performed (positions; two host calls each).
+    light_reads: usize,
+    /// No light is read (the area is not live and the cache had none, or the chunks went away).
+    light_skip: bool,
 }
 
 impl InteriorJob {
@@ -650,13 +730,21 @@ impl InteriorJob {
             truncated: false,
             unchanged: false,
             capture_only: false,
+            light_plan: Vec::new(),
+            light_cursor: 0,
+            light: Vec::new(),
+            light_known: false,
+            after_light: Stage::Select,
+            light_reads: 0,
+            light_skip: false,
             p: params,
         }
     }
 
-    /// A job that only **reads** the block states (offsets, then floor cells) and ends: the
-    /// capture of the outside cache. `prev` is the cached state list; a read equal to it ends
-    /// with [`JobOutput::unchanged`] set (nothing to write).
+    /// A job that only **reads** the block states (offsets, then floor cells) and, with
+    /// [`JobParams::light`], the light of the light plan, then ends: the capture of the outside
+    /// cache. `prev` is the cached state list; a read equal to it ends with
+    /// [`JobOutput::unchanged`] set (nothing to write).
     #[must_use]
     pub fn capture(params: JobParams, prev: Option<Arc<Vec<u16>>>) -> Self {
         let mut job = Self::new(
@@ -757,7 +845,7 @@ impl InteriorJob {
         if self.prev.as_ref().is_some_and(|prev| prev.as_slice() == self.states.as_slice()) {
             self.unchanged = true;
             self.stage = Stage::Done;
-        } else if self.capture_only {
+        } else if self.capture_only && !self.p.light {
             self.stage = Stage::Done;
         } else {
             self.stage = Stage::Facts;
@@ -769,13 +857,26 @@ impl InteriorJob {
     /// read stage then runs unchanged, so the result equals a live sampling that saw the same
     /// states. Returns `false` (and changes nothing) when the job already started or `states`
     /// has the wrong length.
-    pub fn load_states(&mut self, states: &[u16]) -> bool {
+    ///
+    /// `light` is the cached light of the same entries ([`JobOutput::light`]); without it the
+    /// scene gets no real light (the policy's fallback) because the area cannot be read.
+    pub fn load_states(&mut self, states: &[u16], light: Option<&[u8]>) -> bool {
         let total = self.total_entries();
         if self.stage != Stage::Read || self.cursor != 0 || !self.states.is_empty() || states.len() != total {
             return false;
         }
         self.states.extend_from_slice(states);
         self.cursor = total;
+        match light {
+            Some(l) if self.p.light && l.len() == total => {
+                self.light = l.to_vec();
+                self.light_known = true;
+            }
+            _ => {
+                // Nothing to read the light from: the light stage is skipped.
+                self.light_skip = true;
+            }
+        }
         self.end_read();
         true
     }
@@ -825,11 +926,12 @@ impl InteriorJob {
 
     /// Runs the pure stages for at most `units` units (see the `*_UNIT` constants); returns
     /// `true` when the job is done. `Facts` is passed through (the caller recorded the facts).
+    /// Stops at [`Stage::Light`] (host reads, [`Self::read_light`]).
     pub fn compute(&mut self, facts: &StateFacts, cache: &mut OcclusionCache, units: usize) -> bool {
         let mut left = units.max(1);
         while left > 0 {
             match self.stage {
-                Stage::Read | Stage::Done => break,
+                Stage::Read | Stage::Light | Stage::Done => break,
                 Stage::Facts => {
                     self.stage = Stage::Grid;
                 }
@@ -888,13 +990,131 @@ impl InteriorJob {
             }
         }
         self.grid_fp = grid.fingerprint();
-        if self.p.occlusion.is_some() {
-            self.grid = Some(grid);
-            self.stage = Stage::Trace;
+        let next = if self.capture_only {
+            Stage::Done
+        } else if self.p.occlusion.is_some() {
+            Stage::Trace
         } else {
-            self.grid = Some(grid);
-            self.stage = Stage::Select;
+            Stage::Select
+        };
+        self.grid = Some(grid);
+        self.after_light = next;
+        if self.p.light && !self.light_skip {
+            self.plan_light();
+            // Light loaded from the cache: the plan only names the positions.
+            self.stage = if self.light_known { next } else { Stage::Light };
+        } else {
+            self.stage = next;
         }
+    }
+
+    /// Builds the light plan from the occluder grid: every non-occluding offset that is
+    /// renderable itself or has a renderable face neighbour (a drawn face can look into it), and
+    /// every cell of the jar (its glass in the real world: the light of the floor and the walls).
+    fn plan_light(&mut self) {
+        let Some(grid) = self.grid.as_ref() else {
+            return;
+        };
+        let mut plan = Vec::new();
+        for (i, d) in self.p.offsets.iter().enumerate() {
+            let wy = self.p.origin[1].saturating_add(d[1]);
+            if wy < self.p.min_y || wy >= self.p.max_y {
+                continue;
+            }
+            let cell = is_cell(&self.p.assembly, *d);
+            let wanted = cell
+                || (!grid.occluding(d[0], d[1], d[2])
+                    && (grid.renderable(d[0], d[1], d[2])
+                        || NEIGHBOURS.iter().any(|n| grid.renderable(d[0] + n[0], d[1] + n[1], d[2] + n[2]))));
+            if wanted && let Ok(i) = u32::try_from(i) {
+                plan.push(i);
+            }
+        }
+        self.light_plan = plan;
+        if !self.light_known {
+            self.light = vec![0; self.total_entries()];
+        }
+    }
+
+    /// Number of positions the light stage reads (two host calls each); `0` before the plan.
+    #[must_use]
+    pub fn light_plan_len(&self) -> usize {
+        self.light_plan.len()
+    }
+
+    /// Performs at most `max` light reads (positions; `read` returns block and sky light of a
+    /// world position) of the light plan. Returns the number of positions read. The closure must
+    /// not hold any lock; the caller checks that the area is still loaded.
+    pub fn read_light(&mut self, max: usize, read: &mut dyn FnMut([i32; 3]) -> Light) -> usize {
+        if self.stage != Stage::Light {
+            return 0;
+        }
+        let mut made = 0usize;
+        while self.light_cursor < self.light_plan.len() && made < max {
+            let Some(&i) = self.light_plan.get(self.light_cursor) else {
+                break;
+            };
+            self.light_cursor += 1;
+            let Some(pos) = usize::try_from(i).ok().and_then(|i| self.position(i)) else {
+                continue;
+            };
+            made += 1;
+            let l = read(pos);
+            if let Some(slot) = usize::try_from(i).ok().and_then(|i| self.light.get_mut(i)) {
+                *slot = l.to_byte();
+            }
+        }
+        self.light_reads = self.light_reads.saturating_add(made);
+        if self.light_cursor >= self.light_plan.len() {
+            self.light_known = true;
+            self.stage = self.after_light;
+        }
+        made
+    }
+
+    /// The area cannot be read any more (its chunks went away): the job goes on without light.
+    pub fn skip_light(&mut self) {
+        if self.stage == Stage::Light {
+            self.light_skip = true;
+            self.light_known = false;
+            self.light = Vec::new();
+            self.stage = self.after_light;
+        }
+    }
+
+    /// Light positions read so far.
+    #[must_use]
+    pub const fn light_reads(&self) -> usize {
+        self.light_reads
+    }
+
+    /// Whether the light of the plan is known (complete).
+    #[must_use]
+    pub const fn light_known(&self) -> bool {
+        self.light_known
+    }
+
+    /// The light bytes per entry when known ([`JobOutput::light`]).
+    #[must_use]
+    pub fn light_bytes(&self) -> Option<&[u8]> {
+        (self.light_known && self.light.len() == self.total_entries()).then_some(self.light.as_slice())
+    }
+
+    fn outside_light(&self) -> OutsideLight {
+        let mut out = OutsideLight::default();
+        if !self.light_known {
+            return out;
+        }
+        for &i in &self.light_plan {
+            let Ok(i) = usize::try_from(i) else {
+                continue;
+            };
+            let (Some(d), Some(&b)) = (self.p.offsets.get(i), self.light.get(i)) else {
+                continue;
+            };
+            out.map.insert(*d, Light::from_byte(b));
+        }
+        out
     }
 
     fn step_trace(&mut self, cache: &mut OcclusionCache, units: usize) -> bool {
@@ -1000,7 +1220,7 @@ impl InteriorJob {
 
     /// Consumes the finished job.
     #[must_use]
-    pub fn finish(self) -> JobOutput {
+    pub fn finish(mut self) -> JobOutput {
         let n = self.p.offsets.len();
         let floor: Vec<FloorSample> = if self.unchanged {
             Vec::new()
@@ -1014,7 +1234,15 @@ impl InteriorJob {
                 })
                 .collect()
         };
+        let outside_light = if self.unchanged { OutsideLight::default() } else { self.outside_light() };
+        let light = if self.light_known && self.light.len() == self.total_entries() {
+            Some(Arc::new(std::mem::take(&mut self.light)))
+        } else {
+            None
+        };
         JobOutput {
+            light,
+            outside_light,
             unchanged: self.unchanged,
             blocks: self.blocks,
             floor,
@@ -1057,6 +1285,7 @@ mod tests {
             max_blocks,
             occlusion: occlusion.then_some((15, 128)),
             offsets,
+            light: false,
         }
     }
 
@@ -1074,6 +1303,127 @@ mod tests {
             assert!(guard < 10_000, "job does not terminate");
         }
         calls
+    }
+
+    /// Light of the light tests' world: sky 15 at y >= 64, block 7 in the column x == 2.
+    fn light_at(p: [i32; 3]) -> Light {
+        Light::new(if p[0] == 2 { 7 } else { 0 }, if p[1] >= 64 { 15 } else { 0 })
+    }
+
+    /// Runs a job to the end, light stage included; returns the light positions read.
+    fn run_lit(job: &mut InteriorJob, world: &World, cache: &mut OcclusionCache) -> usize {
+        let f = facts();
+        while job.stage() == Stage::Read {
+            job.read(READ_UNIT, &mut |p| world.get(&p).copied().unwrap_or(0));
+        }
+        let mut reads = 0usize;
+        let mut guard = 0;
+        loop {
+            match job.stage() {
+                Stage::Done => break,
+                Stage::Light => reads += job.read_light(50, &mut light_at),
+                _ => {
+                    job.compute(&f, cache, 64);
+                }
+            }
+            guard += 1;
+            assert!(guard < 10_000, "job does not terminate");
+        }
+        reads
+    }
+
+    /// Ground of stone up to y 63 under a jar at (0, 64, 0), one stone block next to it.
+    fn ground() -> World {
+        let mut w = World::new();
+        for x in -6..=6 {
+            for z in -6..=6 {
+                for y in 55..=63 {
+                    w.insert([x, y, z], STONE);
+                }
+            }
+        }
+        w.insert([2, 64, 0], STONE);
+        w
+    }
+
+    #[test]
+    fn the_light_plan_reads_only_where_a_drawn_face_can_look() {
+        let mut p = params(4, 4096, false);
+        p.light = true;
+        let mut job = InteriorJob::new(p.clone(), None);
+        let mut cache = OcclusionCache::default();
+        let reads = run_lit(&mut job, &ground(), &mut cache);
+        assert_eq!(job.stage(), Stage::Done);
+        assert!(job.light_known());
+        assert_eq!(reads, job.light_plan_len());
+        // Far fewer light reads than block reads: only the air touching the ground is read.
+        assert!(reads * 4 < p.offsets.len(), "{reads} light reads for {} offsets", p.offsets.len());
+        let out = job.finish();
+        let light = &out.outside_light;
+        assert_eq!(light.at([0, 0, 0]), Some(Light::new(0, 15)), "the jar cell");
+        assert_eq!(light.at([1, 0, 0]), Some(Light::new(0, 15)), "air on the ground");
+        assert_eq!(light.at([0, -2, 0]), None, "buried stone");
+        assert_eq!(light.at([0, 3, 0]), None, "air touching nothing drawn");
+        // A face is lit by its brightest non-occluding neighbour.
+        assert_eq!(light.face([1, -1, 0]), Some(Light::new(0, 15)));
+        assert_eq!(light.face([2, 0, 0]), Some(Light::new(7, 15)));
+        assert_eq!(light.face([0, -3, 0]), None, "nothing known around a buried block");
+        assert_eq!(out.light.as_ref().map(|l| l.len()), Some(p.offsets.len() + 1));
+    }
+
+    #[test]
+    fn light_comes_from_the_cache_or_is_skipped_without_reads() {
+        let mut p = params(4, 4096, false);
+        p.light = true;
+        let mut cache = OcclusionCache::default();
+        let mut live = InteriorJob::new(p.clone(), None);
+        run_lit(&mut live, &ground(), &mut cache);
+        let live_out = live.finish();
+        let states = live_out.states.as_ref().clone();
+        let bytes = live_out.light.as_ref().map(|l| l.as_ref().clone());
+        assert!(bytes.is_some());
+
+        // Cached states and light: the same light, no light read.
+        let mut cold = InteriorJob::new(p.clone(), None);
+        assert!(cold.load_states(&states, bytes.as_deref()));
+        assert_eq!(run_lit(&mut cold, &World::new(), &mut cache), 0);
+        let cold_out = cold.finish();
+        assert_eq!(cold_out.outside_light, live_out.outside_light);
+        assert_eq!(cold_out.blocks, live_out.blocks);
+
+        // Cached states without light (an old cache file): no light at all, still no reads.
+        let mut dark = InteriorJob::new(p.clone(), None);
+        assert!(dark.load_states(&states, None));
+        assert_eq!(run_lit(&mut dark, &World::new(), &mut cache), 0);
+        let dark_out = dark.finish();
+        assert!(dark_out.outside_light.is_empty());
+        assert!(dark_out.light.is_none());
+        assert_eq!(dark_out.blocks, live_out.blocks);
+
+        // The chunks went away during the light stage: the job ends without light.
+        let mut cut = InteriorJob::new(p.clone(), None);
+        let f = facts();
+        while cut.stage() == Stage::Read {
+            cut.read(READ_UNIT, &mut |q| ground().get(&q).copied().unwrap_or(0));
+        }
+        while cut.stage() != Stage::Light {
+            cut.compute(&f, &mut cache, 64);
+        }
+        cut.read_light(3, &mut light_at);
+        cut.skip_light();
+        while !cut.compute(&f, &mut cache, 64) {}
+        let cut_out = cut.finish();
+        assert!(cut_out.outside_light.is_empty());
+        assert_eq!(cut_out.blocks, live_out.blocks);
+    }
+
+    #[test]
+    fn without_real_light_there_is_no_light_stage() {
+        let p = params(4, 4096, false);
+        let mut job = InteriorJob::new(p, None);
+        let mut cache = OcclusionCache::default();
+        assert_eq!(run_lit(&mut job, &ground(), &mut cache), 0);
+        assert!(job.finish().outside_light.is_empty());
     }
 
     #[test]
