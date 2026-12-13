@@ -39,7 +39,15 @@ so never keep only one of the two. Do not edit `jars.json` while the server runs
 
 Replace `world_in_a_jar-1.3.0.wasm` with `world_in_a_jar-1.4.0.wasm` and restart. Nothing else:
 the data files are unchanged, and an existing `config.toml` loads as it is (the new keys below
-take their defaults; add them to the file to change them).
+take their defaults; add them to the file to change them). The outside cache files are rewritten
+in a new format (`WJO3`, with the contents of signs and the like) as they are refreshed; older
+ones still load.
+
+For whoever builds the plugin for a new Minecraft version: `tools/preview-audit/` holds the two
+scripts the previews depend on. `gen_item_ids.py` regenerates the item id table
+(`crates/wiaj-core/src/preview/item_ids.rs`; the bot's `item_ids_match_pumpkin_data` test fails
+when it is stale), `find_undrawable_blocks.py` lists the blocks whose model draws nothing (see the
+script's header).
 
 ## Upgrading from 1.2.0
 
@@ -167,6 +175,33 @@ server GourdPerms logs one `No such file or directory` error while it reads its 
 `config.toml`; that is GourdPerms itself and harmless. A permission set through GourdPerms is
 applied when the player's data is loaded; a node set while the player is online applies at once.
 
+## What the previews can and cannot show
+
+Both previews (the miniature in the glass, the outside world seen from inside) draw every block
+as the world has it: double chests as one chest, doors, beds, tall plants and pistons whole,
+fences, walls, panes, stairs and redstone wire connected. They also show:
+
+- **Water and lava** as flat translucent surfaces at the right height (`preview.fluids`). A real
+  client draws fluids only from its own chunks, so these are an imitation: one colour, no
+  texture, no waves or flow animation, no slope between two levels, not visible from below or
+  from inside the water.
+- **Sign text** on standing, wall and hanging signs, both sides, in the sign's colour; glowing
+  text is bright but has no outline.
+- **Banner patterns, player head skins, decorated pot sherds** (the block is drawn as its item,
+  exactly where the block is; a wall banner shows a short pole stub under its cloth), **campfire
+  items** and **the book on a lectern** (not its pages).
+- Not shown: the contents of chests and other containers, item frames and paintings (entities),
+  book pages, animated block entities (a chest lid opening, a bell swinging).
+
+**Privacy.** A vanilla server sends every sign's text to every player in view distance. The
+previews send less: only contents of blocks a preview actually draws (hidden and capped blocks
+send nothing), and in the miniature sign text only to players within `preview.content.text-range`
+blocks of the jar (removed again when they walk away). Where a sign side has a filtered version,
+that one is sent to everyone. Container contents, book pages and raw block data never leave the
+server; only the drawn content is kept in the outside cache file. Every kind can be switched off
+under `[preview.content]`, and `preview.content.max-entities`, `max-text-bytes` and the packet
+budget bound what a wall of signs can cost.
+
 ## Configuration
 
 `plugins/data/WorldInAJar/config.toml` (TOML; the key structure of the Java `config.yml`).
@@ -211,6 +246,14 @@ afterwards, *restart* needs a server restart.
 | `preview.lighting.mode` | `"real"` | live | `real`: every preview block carries the light of the block it shows; `fixed`: one level for all; `client`: no override (the client lights a whole preview from one point, the behaviour before 1.4.0). |
 | `preview.lighting.min-block-light` | `4` | live | Lowest block light of a preview block in `real` mode (0–15). |
 | `preview.lighting.fixed-block-light` / `fixed-sky-light` | `15` / `15` | live | Levels of `fixed` mode (0–15). |
+| `preview.blocks.keep-pairs` | `true` | live | Never draw half of a pair (double chest, door, bed, tall plant, extended piston): a half hidden by occlusion is drawn after all, a half whose partner is cut (block cap, radius, world height) is drawn as its single form. `false`: the behaviour before 1.4.0. |
+| `preview.fluids.mode` | `"quads"` | live | Water and lava: `quads` (flat translucent rectangles in the fluid's colour at its height), `blocks` (a stand-in block per surface block, squashed to the fluid height), `off`. |
+| `preview.fluids.water-color` / `lava-color` | `"B42C529E"` / `"FFD45A12"` | live | `AARRGGBB` colours of the quads; side faces are darkened like the client darkens block sides. |
+| `preview.fluids.water-block` / `lava-block` | `"minecraft:blue_stained_glass"` / `"minecraft:magma_block"` | live | Stand-in blocks of mode `blocks`; `""` hides that fluid. |
+| `preview.content.signs` / `banners` / `heads` / `pots` / `campfires` / `lecterns` | all `true` | live | Draw sign text, banner patterns, head skins, pot sherds, campfire items, the lectern's book. Off: that block is drawn as before 1.4.0. |
+| `preview.content.max-entities` | `128` | live | Extra displays per preview (sign text, campfire items, lectern books), nearest first; banners, heads and pots replace their block and cost nothing. Blocks are never dropped for contents. |
+| `preview.content.text-range` | `8` | live | Miniature only: sign text is sent to players within this many blocks of the jar; `0` = never. |
+| `preview.content.max-text-bytes` | `1024` | live | A sign side whose text component is larger is sent as plain text (4 lines of 64 characters). |
 | `performance.max-millis-per-tick` | `2.0` | live | Wall-clock budget per server tick for all background work of the plugin. |
 | `performance.packets-per-tick` | `512` | live | Preview packets per tick across all viewers. |
 | `performance.snapshot-reads-per-tick` | `16384` | live | Upper cap of interior block reads per tick. |
@@ -299,7 +342,11 @@ What a player or admin will notice (details and the reasons are in
   entities that the plugin manages and sweeps), not packet-only copies. Sleeping bodies of
   spectators are only marked. The outside view of an unloaded area is the last cached picture.
   Every preview block carries its own light instead of the light at one point, the miniature's
-  cubes touch (no gaps between them), and mirrors carry no names by default.
+  cubes touch (no gaps between them), and mirrors carry no names by default. Pairs are never
+  drawn cut in half (the Java plugin drew the cut halves), water and lava are drawn as
+  translucent surfaces (the Java plugin's fluid displays showed nothing), and sign text, banner
+  patterns, head skins, pot sherds, campfire items and lectern books are shown (the Java plugin
+  drew none).
 - **Interior weather and mob spawning**: Pumpkin shares game rules, spawn point and weather rules
   between worlds, so the interior world itself stays clear; occupants see the time and weather of
   the world their jar stands in, per player. `interior.mob-spawning = false` applies to chunks
@@ -326,7 +373,8 @@ What a player or admin will notice (details and the reasons are in
 ## Known limits
 
 - Things that need a real client were checked with a headless test client only: the look of the
-  miniature and its light, the sky and rain inside a jar, the poses and the arm swing of mirrors,
+  miniature and its light, the fluid surfaces, sign text, items in place of banners, heads and
+  pots, the lectern book, the sky and rain inside a jar, the poses and the arm swing of mirrors,
   the skins of mannequins, the camera lock of spectating, and every Distant Horizons interaction.
   See `docs/TESTING.md` for the manual checklists.
 - The arrival check outside a jar reads the outside world only where it is loaded, else the jar's
@@ -357,13 +405,13 @@ Needs Rust ≥ 1.100 with the `wasm32-wasip3` target. The plugin crate pins the 
 
 ## Testing
 
-- `scripts/dev.sh test` – 607 unit tests of the pure logic.
+- `scripts/dev.sh test` – 699 unit tests of the pure logic.
 - `SMOKE_COMMANDS=$'jar selftest' scripts/dev.sh smoke 25` – boots `run/pumpkin` headless, runs the
-  console selftest (85 checks of host calls that need no player) and fails on any plugin error.
-- `scripts/bot-test.sh` – plays 63 in-game scenarios with a headless bot client against a
+  console selftest (87 checks of host calls that need no player) and fails on any plugin error.
+- `scripts/bot-test.sh` – plays 76 in-game scenarios with a headless bot client against a
   throwaway server (join, place, enter, combine, break, walk through portals, spectate, recall,
   relog, GourdPerms…); see [`docs/BOT_TESTING.md`](docs/BOT_TESTING.md).
-  On Pumpkin 0.3.0, 53 run (1 506 checks); the 10 that need PumpkinVoice, the Distant Horizons
+  On Pumpkin 0.3.0, 66 run (1 834 checks); the 10 that need PumpkinVoice, the Distant Horizons
   plugins or GourdPerms are skipped loudly until those have builds for plugin API v0.2.
 - `docs/TESTING.md` – the manual checklists for what the bot cannot see.
 - `docs/PERFORMANCE.md` – measured per-tick cost of the plugin.

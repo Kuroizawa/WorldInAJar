@@ -47,11 +47,73 @@ Requires the same server as 1.3.0 (Pumpkin 0.3.0, Minecraft 26.4). Replace the w
   may only come back into the same jar, and is brought back after 10 seconds. Moves to other
   places from there are refused as usual. Scenario `teleport_allowed`.
 
+- **Block states drawn whole in both previews.** A double chest is one chest, a door, a bed, a
+  tall plant and an extended piston are whole: a half hidden by occlusion inside a jar is drawn
+  when its partner is visible, a half whose partner is cut (block cap, radius, world height) is
+  drawn as its single form (a single chest, a retracted piston). States are derived from the
+  block's properties, no block list. A door opened by hand, a chest placed beside another, an
+  edited sign: the previews follow within a second (the clicked block is looked at again two
+  ticks later; Pumpkin has no event for these). `[preview.blocks] keep-pairs` (`true`).
+  Scenarios `preview_states`, `preview_states_cap`, `preview_states_interior`,
+  `preview_states_live`.
+- **Water and lava are visible in the previews.** A client draws fluids only from its own chunks,
+  so a display of water showed nothing. The previews now draw the visible faces of every fluid
+  body as flat translucent surfaces at the vanilla height, in the fluid's colour, with side faces
+  shaded like the client's; lava glows. `[preview.fluids] mode = "quads"` (default), `"blocks"`
+  (a stand-in block per surface block, squashed to the fluid height) or `"off"`; colours and
+  stand-in blocks are configurable. Blocks whose model draws nothing are no longer sent at all.
+  Scenarios `preview_fluids`, `preview_fluids_blocks`, `preview_fluids_off`.
+- **Contents of blocks in the previews:** sign text (standing, wall and hanging signs, both
+  sides, dyed and glowing colours), banner patterns, player head skins, decorated pot sherds,
+  campfire items and the book on a lectern, placed where the vanilla client draws them. The
+  miniature reads them from the jar's snapshot, the outside view in a short read cycle (and keeps
+  them in the outside cache, now `WJO3`; older cache files still load). Sign text in the miniature
+  goes only to players within `preview.content.text-range` (8) blocks of the jar. Each kind has its
+  switch under `[preview.content]`; `max-entities` (128, nearest first) and `max-text-bytes` bound
+  the cost. Scenarios `preview_signs`, `preview_signs_cold`, `preview_signs_off`,
+  `preview_items`, `preview_items_off`, `preview_content_cap`. See *What the previews can and
+  cannot show* in the README (stated limits, privacy rules).
+
 ### Changed
 
 - **No text over mirrors** by default: the player's name over a player mirror, a mob's name over
   its mirror and the "Mannequin" label under them are gone (`preview.markers.names = true` brings
   the names back; the label stays hidden). An invisible player's mirror never shows a name.
+- `tools/preview-audit/`: the scripts that regenerate the item id table and list the blocks a
+  display cannot draw, for the next Minecraft version.
+
+## 1.3.0
+
+Requires **Pumpkin 0.3.0 (Minecraft 26.4)** and its plugin API v0.2 (the plugin is built for
+`wasm32-wasip3`). The worlds of a 1.2.0 server must be converted once (README, *Upgrading from
+1.2.0*); the plugin's own data loads unchanged.
+
+### Changed
+
+- **Plugin API v0.2.** The plugin compiles against the v0.2 API of Pumpkin 0.3.0, and every
+  workaround of the old API was checked against it: where v0.2 has a native call it replaced the
+  workaround, the rest are kept with the reason (`docs/port/UPSTREAM.md`).
+- **Every item goes through a portal**, as in the Paper plugin: summoned items, dispenser output
+  and stacks from any source, not only those the plugin or a player dropped (the item entity's
+  stack is read natively). A thrown jar is found by its stack when recalled.
+- **Stacks are dropped natively** (`world.drop-item`) instead of through a temporary barrel.
+- **Jar items on the ground** get the occupant lore refresh too (before: only when picked up).
+- **Giving a jar** (`/jar create`, `/jar give`) uses the server's own give: no slot scan.
+- **Cursor insertion:** a click on a carried jar with a stack on the cursor sends the stack inside,
+  as in the Paper plugin; the 1.2.0 number-key / F gesture still works.
+- **Clicks** use the face and hand the client sent (no ray trace by the plugin); off-hand clicks
+  repeat the main-hand decision.
+- **Explosions and pistons** never break the glass (the jar's blocks are taken out of the
+  explosion's block list; a piston is stopped only when it would move a jar block of its own
+  world). 1.2.0 let the glass break and repaired it a tick later.
+- **Block breaks** are judged in their own world (a break without a player in another world no
+  longer counts).
+- **A recall closes the `/jar back` menu** natively.
+- **Work queued for an unloaded chunk** (block writes, container cleanup, dropped stacks) loads the
+  chunk for a moment with a force ticket instead of waiting for a player; mobs and entity
+  removals still wait for a player (Pumpkin loads saved entities only for players).
+- Chunk-loaded checks, the build height, the stack size limit and entity lookups by id, uuid or
+  box come from the server.
 
 ## 1.2.0
 

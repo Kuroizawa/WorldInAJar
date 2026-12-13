@@ -1895,3 +1895,40 @@ Bot scenarios: `shell_margin` (new jar, all six sides, north and west exit walls
    block at head height in front of a jar's door and `/jar exit`: you arrive beside it on the
    ground. Fill a small jar completely: the portal says `There is no free place to stand in this
    jar.`; `/jar admin enter` still takes an admin in (into the stone; creative recommended).
+
+## 1.4.0 — plan 18: block states, fluids and block contents in the previews (manual, real client)
+
+The headless bot proves the bytes of every item below (states, quad rectangles and colours, text,
+item components, transforms against the vanilla numbers: `scripts/bot-test.sh preview_states*
+preview_fluids* preview_signs* preview_items* preview_content_cap`). What needs eyes is the look,
+once on a vanilla 26.4 client and once with Sodium, Iris (with and without a shader pack),
+EntityCulling and MoreCulling. Build inside a jar at the default scale and look at the miniature
+from outside, then build the same next to the jar and look from inside.
+
+1. **Pairs.** A double chest in each of the 4 facings, a trapped one, a copper one: one chest,
+   latch in the middle, no open side. Place the second half while a second player watches the
+   miniature: it joins within a second; break one half: the other becomes a single chest.
+2. **Two-block and connected blocks.** A door (both halves; open and close it with a click while
+   watched), a bed, a sunflower, an extended piston; a fence corner, a wall post, a pane cross,
+   corner stairs, powered redstone wire, vines on two faces: drawn as in the world.
+3. **Caps and culling.** `preview.exterior.max-blocks` set low: no half chest at the cut. Inside a
+   jar beside a house: a double chest whose half is hidden behind a wall is drawn whole.
+4. **Fluids, the deciding item.** A pond, an aquarium with glass walls, a waterfall, a lava pool,
+   a waterlogged stair: the quads are visible from every side and from above, the water reads as
+   water, nothing flickers against the aquarium glass, stained glass behind the water, or the
+   jar itself. If a face is missing everywhere, the front side of a quad is the other one (one
+   constant); if quads flicker or vanish with the mods, `preview.fluids.mode = "blocks"` is the
+   fallback (report it).
+5. **Sign text.** Standing, wall and hanging signs, front and back, in both previews: the text
+   sits on the board, centred. A dyed sign has its colour; a glowing sign is bright in a dark
+   room but has **no outline** (stated limit); a plain sign in a dark room is dark. Walk away
+   from a jar with signs inside: the text vanishes beyond `preview.content.text-range` (8 blocks)
+   and comes back when you return.
+6. **Heads, banners, pots.** A player head with a skin (the first sight may show the default
+   skin until the client loaded the texture), a standing banner and a wall banner with patterns
+   (the wall banner shows a short pole stub, about 1/6 block, under its cloth: accepted), a pot
+   with sherds: each exactly where the plain block was, facing the same way.
+7. **Campfire and lectern.** A campfire with four items: they lie flat on the logs in the four
+   corners, in both previews. A lectern with a book: the book lies on the slope and reads as a
+   book (the orientation is derived from the vanilla renderer, not seen yet: if it is wrong, set
+   `preview.content.lecterns = false` and report it).

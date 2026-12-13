@@ -162,6 +162,18 @@ Assertions (all poll until they hold or the timeout, default in brackets, runs o
 | `expect_weather <rain\|thunder> <cmp> <level> [timeout]` | the client's rain / thunder level from the game events (0–1; `==`/`!=` with a 0.05 tolerance) (plan 17) |
 | `expect_entity_meta <type> <field> <value> [all\|count=<n>] [timeout]` | live entities of `<type>` whose metadata says `<value>` for `<field>`: `name`, `name_visible`, `description` (`true`/`false`; never sent counts as false), `pose` (`standing crouching swimming fall_flying sleeping`), `flag:burning`, `flag:sneaking`, `flag:sprinting`, `flag:swimming`, `flag:invisible`, `flag:glowing`, `flag:gliding`; at least one, `all` of them, or exactly `n` (plan 17) |
 | `expect_entity_profile <type> [count=<n>] [timeout]` | mannequins whose metadata carried a resolvable profile (the server's own default profile counts: the bot cannot tell it from the plugin's skin packet) |
+| `expect_display_state <block[key=value,...]> <cmp> <n> [timeout]` | the number of live block displays whose decoded state is that block with at least the given properties (decoded with the server's own block tables) (plan 18) |
+| `expect_display_box <block> <sx> <sy> <sz> [tol=0.001] [timeout]` | every live block display of `<block>` (at least one) has this scale (plan 18) |
+| `expect_quad <water\|lava\|AARRGGBB\|*> <cmp> <n> [light:<cond>] [timeout]` | the number of live fluid quads (text displays showing `" "` with a background) of that colour; `water` / `lava` are the default colours with the client's face shading (plan 18) |
+| `expect_quad_box <pos\|@block:dx,dy,dz> <a> <b> <up\|north\|south\|west\|east> [tol=0.002] [timeout]` | a live fluid quad faces `<face>`, is `a` wide and `b` high, its lower-left corner (seen from the side it faces) at `<pos>`; `@block:` is relative to the minimum corner of the single display of that block (plan 18) |
+| `edit_sign <x y z> <front\|back> "<l1\|l2\|l3\|l4>"` | right-clicks the sign with an empty hand (Pumpkin accepts a sign update only from the player it opened the editor for), then sends the sign update for that side (plan 18) |
+| `expect_text <cmp> <n> "<l1\|l2..>\|*" [light:<cond>] [timeout]` | the number of live text displays (not fluid quads) whose plain text, as trimmed lines without the trailing empty ones, is the given one (plan 18) |
+| `expect_text_color "<#RRGGBB>" <cmp> <n> [text=<l1\|..>] [timeout]` | the number of text displays whose root colour is that one (quote it: a token starting with `#` is a comment) (plan 18) |
+| `expect_display_rotation <qx> <qy> <qz> <qw> [tol] [text=<l1\|..>] [timeout]` | a live display has this left rotation (`q` and `-q` are the same turn); with `text=`, a text display with that text (plan 18) |
+| `expect_text_at "<l1\|..>" @<block> <px> <py> <pz> <sx> <sy> [tol=0.002] [timeout]` | a text display with that text is anchored at the block-local point `p` of the single display of `<block>` (its minimum corner plus `p` times its box size) with the scale `(sx, sy)` times that size (plan 18) |
+| `expect_item_display <item\|*> <cmp> <n> [timeout]` | the number of live item displays showing `<item>` (plan 18) |
+| `expect_item_component <item> <profile\|banner_patterns\|pot_decorations\|context> "<text>" [timeout]` | a live item display of `<item>` whose component reads as `<text>`: the profile's name; `pattern/dye,...`; `back,left,right,front` with `-` for none; the display context ordinal (plan 18) |
+| `expect_item_at <item> @<block> <px> <py> <pz> <qx> <qy> <qz> <qw> <s> [tol=0.002] [timeout]` | an item display of `<item>` anchored at the block-local point `p` of the single display of `<block>`, left rotation `q` (or `-q`) and scale `s` times the box size (plan 18) |
 
 **Scenario headers** (read by `scripts/bot-test.sh` before the server starts, comments for the bot):
 
@@ -296,6 +308,24 @@ Selftest commands used: `jar selftest voice`, `jar selftest dh` (the `SELFTEST V
 | `mirrors_names` (+`.bot2`) | `preview.markers.names = true`: the name over a player mirror (never over an invisible player), a named cow's name over its mirror, never the description label |
 | `teleport_allowed` | `isolation.teleport-allowed-worlds`: a round trip through a listed world (no refusal, back on the same spot, the outside time kept, `/jar exit` works after), two trips in a row, an unlisted world refused, a move elsewhere from the listed world bounced back, a trip that never returns brought back after 10 s, a non-occupant unaffected (selftest `jar selftest park`, `park_elsewhere`, `park_never`, `park_unlisted`) |
 | `safe_arrival` | free entry and exit points are kept exactly; an entry point built over → the nearest free spot, no damage; a block at head height in front of the door → `/jar exit` to the nearest free spot (the outside read from the outside cache: its chunks are not loaded while the bot is inside); a room filled completely → the portal refuses with a message, the admin entry lands on the entry point |
+
+### Plan 18 scenarios (1.4.0): block states, fluids and contents in the previews
+
+The expected numbers are the vanilla 26.4 renderer chains (unit tests in `wiaj-core`
+`preview::content_display`, `preview::fluid_mesh`), given in block units from a reference block's
+display, so the same assertion works in the miniature (`1/S`) and the outside view (`S`).
+
+| Scenario | Covers |
+|---|---|
+| `preview_states` | every state of double chests (4 facings, trapped, copper), a fence run, corner stairs, a door, a bed, a wall sign, a head arrives on the wire as the world has it; water and lava are quads, not block displays |
+| `preview_states_cap` | `preview.exterior.max-blocks = 1`: the cut double chest is drawn as `type=single` |
+| `preview_states_interior` | the outside view: an open pair, a walled-in door half promoted (a walled-in gold block stays culled), a pair at the radius edge and under the jar drawn stand-alone |
+| `preview_states_live` (+`.bot2`) | a door opened by a click and a chest half placed and broken while a second player watches: both previews follow within a second |
+| `preview_fluids`, `preview_fluids_blocks`, `preview_fluids_off` | a pond as one quad at 8/9 height against a gold block (outside view and miniature), lava at block light 15, a waterlogged slab keeps its display; mode `blocks` (stand-in blocks squashed to the fluid height); mode `off` |
+| `preview_signs` (+`.bot2`) | sign text in both previews at the vanilla place, rotation, scale and colour (dyed, glowing, back side); an edit appears within a second; the miniature's text only within `text-range` |
+| `preview_signs_cold`, `preview_signs_off` | one player only (the outside view drawn from the cache, with its text); `preview.content.signs = false` |
+| `preview_items`, `preview_items_off` | a head with a profile, a standing and a wall banner with patterns, a pot with sherds (each in place of its block display), a campfire with two items, a lectern with a book: item, component and transform in both previews; then every kind switched off |
+| `preview_content_cap` | `preview.content.max-entities = 5` with 20 signs: 5 texts (the 5 nearest to the jar in the outside view) and all 20 sign blocks in both previews |
 
 ### Selftest commands for scenarios (cell materialization)
 
