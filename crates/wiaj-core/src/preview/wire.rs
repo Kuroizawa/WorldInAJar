@@ -239,6 +239,14 @@ impl MetaWriter {
         self
     }
 
+    /// Appends an item-stack entry from its encoded value (`item_wire::item_stack`).
+    #[must_use]
+    pub fn item_stack(mut self, index: u8, stack: &[u8]) -> Self {
+        self.head(index, ty::ITEM_STACK);
+        self.0.extend_from_slice(stack);
+        self
+    }
+
     /// Appends an absent optional-component entry (a single `0x00` value byte).
     #[must_use]
     pub fn no_component(mut self, index: u8) -> Self {
@@ -663,6 +671,54 @@ pub fn text_change_metadata(component: &[u8], light: Option<Light>) -> Vec<u8> {
     w.component(index::TEXT, component).finish()
 }
 
+/// An item display showing a content's item (plan 18 §3.6.2: heads, banners, pots, campfire
+/// items, the lectern's book).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ItemSpec<'a> {
+    /// Translation relative to the entity position.
+    pub translation: [f32; 3],
+    /// Left rotation `x, y, z, w`.
+    pub rotation: [f32; 4],
+    /// Scale.
+    pub scale: [f32; 3],
+    /// Brightness override.
+    pub brightness: Option<Light>,
+    /// The item stack value (`item_wire::item_stack`).
+    pub stack: &'a [u8],
+    /// `ItemDisplayContext` ordinal.
+    pub context: u8,
+}
+
+/// Initial metadata of a content item display: no gravity, translation, scale, left rotation
+/// (when not identity), the brightness override, view range, the item and its display context.
+#[must_use]
+pub fn item_metadata(spec: &ItemSpec<'_>) -> Vec<u8> {
+    let mut w = MetaWriter::new()
+        .boolean(index::NO_GRAVITY, true)
+        .vector3(index::TRANSLATION, spec.translation)
+        .vector3(index::SCALE, spec.scale);
+    if spec.rotation != [0.0, 0.0, 0.0, 1.0] {
+        w = w.quaternion(index::LEFT_ROTATION, spec.rotation);
+    }
+    if let Some(light) = spec.brightness {
+        w = w.int(index::BRIGHTNESS, light.packed());
+    }
+    w.float(index::VIEW_RANGE, VIEW_RANGE)
+        .item_stack(index::ITEM, spec.stack)
+        .byte(index::ITEM_CONTEXT, spec.context)
+        .finish()
+}
+
+/// Metadata of an in-place change of a content item display's item and light.
+#[must_use]
+pub fn item_change_metadata(stack: &[u8], light: Option<Light>) -> Vec<u8> {
+    let mut w = MetaWriter::new();
+    if let Some(l) = light {
+        w = w.int(index::BRIGHTNESS, l.packed());
+    }
+    w.item_stack(index::ITEM, stack).finish()
+}
+
 /// Metadata of an in-place translation change (the portal face flipping sides).
 #[must_use]
 pub fn translation_metadata(translation: [f32; 3]) -> Vec<u8> {
@@ -707,6 +763,36 @@ mod tests {
         ];
         assert_eq!(text_metadata(&spec), want);
         assert_eq!(text_change_metadata(&QUAD_TEXT, None), vec![0x17, 0x05, 0x08, 0x00, 0x01, 0x20, 0xFF]);
+    }
+
+    /// Hand-computed bytes of an item display: stone (`01 01 00 00`), translation (0.5, 0, 0),
+    /// rotation (0, 1, 0, 0), scale 1, no light override, context FIXED (8).
+    ///
+    /// `05 08 01`; `0B 27 3F000000 0 0`; `0C 27 3F800000 x3`; `0D 28 0 3F800000 0 0`;
+    /// `11 03 43000000`; `17 07 01 01 00 00`; `18 00 08`; `FF`.
+    #[test]
+    fn golden_item_metadata() {
+        let stack = [1u8, 1, 0, 0];
+        let spec = ItemSpec {
+            translation: [0.5, 0.0, 0.0],
+            rotation: [0.0, 1.0, 0.0, 0.0],
+            scale: [1.0; 3],
+            brightness: None,
+            stack: &stack,
+            context: 8,
+        };
+        let want: Vec<u8> = vec![
+            0x05, 0x08, 0x01, //
+            0x0B, 0x27, 0x3F, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, //
+            0x0C, 0x27, 0x3F, 0x80, 0, 0, 0x3F, 0x80, 0, 0, 0x3F, 0x80, 0, 0, //
+            0x0D, 0x28, 0, 0, 0, 0, 0x3F, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
+            0x11, 0x03, 0x43, 0x00, 0x00, 0x00, //
+            0x17, 0x07, 0x01, 0x01, 0x00, 0x00, //
+            0x18, 0x00, 0x08, //
+            0xFF,
+        ];
+        assert_eq!(item_metadata(&spec), want);
+        assert_eq!(item_change_metadata(&stack, Some(Light::new(1, 2))), vec![0x10, 0x01, 0x90, 0x80, 0x80, 0x01, 0x17, 0x07, 1, 1, 0, 0, 0xFF]);
     }
 
     #[test]

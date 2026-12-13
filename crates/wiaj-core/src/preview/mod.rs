@@ -28,6 +28,8 @@ pub mod fluid_mesh;
 pub mod form;
 pub mod ids;
 pub mod interior;
+pub mod item_ids;
+pub mod item_wire;
 pub mod layer;
 pub mod light;
 pub mod mirror;

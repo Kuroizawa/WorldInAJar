@@ -1,0 +1,119 @@
+# Plan 18 phase 8: block-entity contents drawn as item displays, in both previews.
+#
+# One row of blocks, a gold block G as the reference and then, at G + (k, 0, 0):
+#   1 a player head (rotation 4) with a profile          -> replaces the block display
+#   2 a white standing banner (rotation 0), two layers   -> replaces the block display
+#   3 a red wall banner facing south (stone behind it)   -> replaces the block display
+#   4 a decorated pot facing north with two sherds       -> replaces the block display
+#   5 an unlit campfire facing south, items in slots 0, 2 -> two extra item displays
+#   6 a lectern facing north with a book                 -> one extra item display
+# Outside the jar first (seen from inside it, from the outside cache: one player only), then the
+# same row inside the jar (seen in the miniature). The expected transforms are the vanilla
+# renderer chains of plan 18 3.6 (unit tests in wiaj-core preview::content_display), given in
+# block units from G's minimum corner.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-6 ~-1 ~-8 ~6 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-6 ~ ~-8 ~6 ~6 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+cmd setblock ~-3 ~ ~-5 minecraft:gold_block
+cmd setblock ~-2 ~ ~-5 minecraft:player_head[rotation=4]
+cmd setblock ~-1 ~ ~-5 minecraft:white_banner[rotation=0]
+cmd setblock ~0 ~ ~-6 minecraft:stone
+cmd setblock ~0 ~ ~-5 minecraft:red_wall_banner[facing=south]
+cmd setblock ~1 ~ ~-5 minecraft:decorated_pot[facing=north]
+cmd setblock ~2 ~ ~-5 minecraft:campfire[facing=south,lit=false]
+cmd setblock ~3 ~ ~-5 minecraft:lectern[facing=north,has_book=true]
+wait 3t
+cmd data merge block ~-2 ~ ~-5 {profile:{name:'Alex'}}
+cmd data merge block ~-1 ~ ~-5 {patterns:[{pattern:'minecraft:stripe_top',color:'red'},{pattern:'minecraft:border',color:'black'}]}
+cmd data merge block ~0 ~ ~-5 {patterns:[{pattern:'minecraft:cross',color:'white'}]}
+cmd data merge block ~1 ~ ~-5 {sherds:['minecraft:angler_pottery_sherd','minecraft:brick','minecraft:brick','minecraft:skull_pottery_sherd']}
+cmd data merge block ~2 ~ ~-5 {Items:[{Slot:0b,id:'minecraft:beef',count:1},{Slot:2b,id:'minecraft:cod',count:1}]}
+cmd data merge block ~3 ~ ~-5 {Book:{id:'minecraft:writable_book',count:1}}
+wait 10t
+
+# --- in: the outside row, from the cache
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 20t
+expect_display_block gold_block == 1 30s
+expect_item_display * == 7 10s
+expect_display_block player_head == 0
+expect_display_block white_banner == 0
+expect_display_block red_wall_banner == 0
+expect_display_block decorated_pot == 0
+expect_display_block campfire == 1
+expect_display_block lectern == 1
+expect_item_component player_head profile "Alex"
+expect_item_component player_head context "0"
+expect_item_component white_banner banner_patterns "stripe_top/red,border/black"
+expect_item_component red_banner banner_patterns "cross/white"
+expect_item_component decorated_pot pot_decorations "angler_pottery_sherd,-,-,skull_pottery_sherd"
+expect_item_component beef context "8"
+expect_item_at player_head @gold_block 1.5 0.5 0.5 0 -0.70711 0 0.70711 1
+expect_item_at white_banner @gold_block 2.5 0.5 0.5 0 1 0 0 1
+expect_item_at red_banner @gold_block 3.5 -0.47917 0.0625 0 1 0 0 1
+expect_item_at decorated_pot @gold_block 4.5 0.5 0.5 0 1 0 0 1
+expect_item_at beef @gold_block 5.1875 0.44922 0.1875 0 0.70711 0.70711 0 0.375
+expect_item_at cod @gold_block 5.8125 0.44922 0.8125 -0.70711 0 0 0.70711 0.375
+expect_item_at writable_book @gold_block 6.5 1.01466 0.38452 -0.55557 0 0 -0.83147 0.5
+
+# --- the same row inside the jar
+anchor
+cmd setblock ~-3 ~ ~-3 minecraft:gold_block
+cmd setblock ~-2 ~ ~-3 minecraft:player_head[rotation=4]
+cmd setblock ~-1 ~ ~-3 minecraft:white_banner[rotation=0]
+cmd setblock ~0 ~ ~-4 minecraft:stone
+cmd setblock ~0 ~ ~-3 minecraft:red_wall_banner[facing=south]
+cmd setblock ~1 ~ ~-3 minecraft:decorated_pot[facing=north]
+cmd setblock ~2 ~ ~-3 minecraft:campfire[facing=south,lit=false]
+cmd setblock ~3 ~ ~-3 minecraft:lectern[facing=north,has_book=true]
+wait 3t
+cmd data merge block ~-2 ~ ~-3 {profile:{name:'Alex'}}
+cmd data merge block ~-1 ~ ~-3 {patterns:[{pattern:'minecraft:stripe_top',color:'red'},{pattern:'minecraft:border',color:'black'}]}
+cmd data merge block ~0 ~ ~-3 {patterns:[{pattern:'minecraft:cross',color:'white'}]}
+cmd data merge block ~1 ~ ~-3 {sherds:['minecraft:angler_pottery_sherd','minecraft:brick','minecraft:brick','minecraft:skull_pottery_sherd']}
+cmd data merge block ~2 ~ ~-3 {Items:[{Slot:0b,id:'minecraft:beef',count:1},{Slot:2b,id:'minecraft:cod',count:1}]}
+cmd data merge block ~3 ~ ~-3 {Book:{id:'minecraft:writable_book',count:1}}
+wait 10t
+
+# --- out: the miniature draws the inner row (from the snapshot)
+cmd jar exit
+expect_world_change
+wait 10t
+move $outside
+expect_display_block gold_block == 1 30s
+expect_item_display * == 7 10s
+expect_display_block player_head == 0
+expect_display_block white_banner == 0
+expect_display_block red_wall_banner == 0
+expect_display_block decorated_pot == 0
+expect_display_block campfire == 1
+expect_display_block lectern == 1
+expect_item_component player_head profile "Alex"
+expect_item_component white_banner banner_patterns "stripe_top/red,border/black"
+expect_item_component red_banner banner_patterns "cross/white"
+expect_item_component decorated_pot pot_decorations "angler_pottery_sherd,-,-,skull_pottery_sherd"
+expect_item_component cod context "8"
+expect_item_at player_head @gold_block 1.5 0.5 0.5 0 -0.70711 0 0.70711 1
+expect_item_at white_banner @gold_block 2.5 0.5 0.5 0 1 0 0 1
+expect_item_at red_banner @gold_block 3.5 -0.47917 0.0625 0 1 0 0 1
+expect_item_at decorated_pot @gold_block 4.5 0.5 0.5 0 1 0 0 1
+expect_item_at beef @gold_block 5.1875 0.44922 0.1875 0 0.70711 0.70711 0 0.375
+expect_item_at cod @gold_block 5.8125 0.44922 0.8125 -0.70711 0 0 0.70711 0.375
+expect_item_at writable_book @gold_block 6.5 1.01466 0.38452 -0.55557 0 0 -0.83147 0.5
+expect_no_log "ERROR"

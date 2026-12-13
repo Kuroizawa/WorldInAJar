@@ -17,6 +17,11 @@ use std::sync::Arc;
 
 use crate::preview::content::{Content, SignSide, Tag, parse_network_tag, plain_text};
 use crate::preview::form::{ContentForm, ContentKind};
+use crate::preview::item_ids::item_id;
+use crate::preview::item_wire::{
+    CONTEXT_FIXED, CONTEXT_NONE, banner_patterns_component, component, item_ref_stack, item_stack,
+    pot_decorations_component, profile_component,
+};
 use crate::preview::wire::Light;
 
 /// What an extra display shows.
@@ -24,6 +29,13 @@ use crate::preview::wire::Light;
 pub enum Payload {
     /// A text display with this text component (network NBT).
     Text(Arc<Vec<u8>>),
+    /// An item display of this item stack (`ITEM_STACK` value) in display context `context`.
+    Item {
+        /// The item stack bytes.
+        stack: Arc<Vec<u8>>,
+        /// `ItemDisplayContext` ordinal.
+        context: u8,
+    },
 }
 
 /// One extra display of a content, in block-local coordinates.
@@ -41,6 +53,9 @@ pub struct ContentDisplay {
     pub light: Option<Light>,
     /// What it shows.
     pub payload: Payload,
+    /// The display stands for the block itself (banner, head, pot): the block display is not
+    /// drawn.
+    pub replaces_block: bool,
 }
 
 impl ContentDisplay {
@@ -95,6 +110,123 @@ fn apply_y(deg: f64, v: [f64; 3]) -> [f64; 3] {
 
 fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+/// Quaternion product `a * b` (`x, y, z, w`).
+fn qmul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+/// A rotation by `deg` degrees about the unit axis `axis` (f64).
+fn qaxis(axis: [f64; 3], deg: f64) -> [f64; 4] {
+    let (s, c) = (deg.to_radians() / 2.0).sin_cos();
+    [axis[0] * s, axis[1] * s, axis[2] * s, c]
+}
+
+/// Rotates `v` by the unit quaternion `q`.
+fn qapply(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let u = [q[0], q[1], q[2]];
+    let w = q[3];
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let t = cross(u, v).map(|c| 2.0 * c);
+    let ut = cross(u, t);
+    [v[0] + w * t[0] + ut[0], v[1] + w * t[1] + ut[1], v[2] + w * t[2] + ut[2]]
+}
+
+const fn to_f32(q: [f64; 4]) -> [f32; 4] {
+    [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32]
+}
+
+const X: [f64; 3] = [1.0, 0.0, 0.0];
+const Y: [f64; 3] = [0.0, 1.0, 0.0];
+const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+// ---------------------------------------------------------------------------------------------
+// Items (heads, banners, pots, campfires, lecterns)
+// ---------------------------------------------------------------------------------------------
+//
+// An item display draws its item under `R_y(pi)` (`DisplayRenderer.ItemDisplayRenderer`), then
+// the display context transform (`ItemTransform.apply`: `NONE` is only `T(-0.5,-0.5,-0.5)`) and
+// the item model's own transformation (`items/*.json`, `ItemStackRenderState`). The placements
+// below make that chain equal to the block entity renderer's chain on the same model.
+
+/// Head (`SkullBlockRenderer.createGroundTransformation` / `createWallTransformation`; the item
+/// `player_head` carries `T(0.5,0,0.5) R_x(180)`): standing at the block centre turned
+/// `R_y(-22.5 r)`; on a wall facing `f` at `(0.5 - 0.25 fx, 0.75, 0.5 - 0.25 fz)` turned
+/// `R_y(-yRot(opposite f))`.
+#[must_use]
+pub fn head_placement(wall: bool, yaw16: u8) -> ([f64; 3], [f32; 4]) {
+    let a = 22.5 * f64::from(yaw16 % 16);
+    if !wall {
+        return ([0.5, 0.5, 0.5], to_f32(qaxis(Y, -a)));
+    }
+    let (fx, fz) = (-a.to_radians().sin(), a.to_radians().cos());
+    ([0.5 - 0.25 * fx, 0.75, 0.5 - 0.25 * fz], to_f32(qaxis(Y, -(a + 180.0))))
+}
+
+/// Offset of the wall banner's cloth from the standing one's, in the banner's frame: the wall
+/// model has the flag and bar at model `(0, -20.5, 10.5)`, the standing one (the only item model)
+/// at `(0, -44, 0)` (`BannerFlagModel`, `BannerModel`), times the model scale `(2/3, -2/3, -2/3)`.
+const BANNER_WALL_OFFSET: [f64; 3] = [0.0, -23.5 / 16.0 * (2.0 / 3.0), -10.5 / 16.0 * (2.0 / 3.0)];
+
+/// Banner (`BannerRenderer.modelTransformation`: `T(0.5,0,0.5) R_y(-a) S(2/3,-2/3,-2/3)`, the same
+/// translation and scale as the banner item): the block centre, turned `R_y(-a + 180)`; a wall
+/// banner (the item is always the standing model) moved by [`BANNER_WALL_OFFSET`] turned with it.
+#[must_use]
+pub fn banner_placement(wall: bool, yaw16: u8) -> ([f64; 3], [f32; 4]) {
+    let a = 22.5 * f64::from(yaw16 % 16);
+    let mut point = [0.5, 0.5, 0.5];
+    if wall {
+        let off = apply_y(-a, BANNER_WALL_OFFSET);
+        point = add(point, off);
+    }
+    (point, to_f32(qaxis(Y, 180.0 - a)))
+}
+
+/// Decorated pot (`DecoratedPotRenderer.createModelTransformation`: `R_y(180 - yRot)` about the
+/// block centre; the item has no transformation): the block centre turned `R_y(-yRot)`.
+#[must_use]
+pub fn pot_placement(yaw16: u8) -> ([f64; 3], [f32; 4]) {
+    ([0.5, 0.5, 0.5], to_f32(qaxis(Y, -22.5 * f64::from(yaw16 % 16))))
+}
+
+/// Scale of a campfire item.
+pub const CAMPFIRE_ITEM_SCALE: f64 = 0.375;
+
+/// Campfire slot `slot` (`CampfireRenderer.submit`): `T(0.5,0.44921875,0.5) R_y(-yRot(d)) R_x(90)
+/// T(-0.3125,-0.3125,0) S(0.375)` with `d = from2DDataValue((slot + facing) % 4)`; the display
+/// sits at that chain's origin, turned `R_y(-yRot(d)) R_x(90) R_y(180)` (undoing the display's own
+/// half turn), context `FIXED` as vanilla.
+#[must_use]
+pub fn campfire_placement(yaw16: u8, slot: u8) -> ([f64; 3], [f32; 4]) {
+    let d = (u16::from(slot) + u16::from(yaw16 / 4)) % 4;
+    let yrot = 90.0 * f64::from(d);
+    let turn = qmul(qaxis(Y, -yrot), qaxis(X, 90.0));
+    let point = add([0.5, 0.449_218_75, 0.5], qapply(turn, [-0.3125, -0.3125, 0.0]));
+    (point, to_f32(qmul(turn, qaxis(Y, 180.0))))
+}
+
+/// Scale of the lectern's book item.
+pub const LECTERN_BOOK_SCALE: f64 = 0.5;
+
+/// Lectern book, an approximation (Q4): vanilla draws an open-book model under
+/// `T(0.5,1.0625,0.5) R_y(-yRot) R_z(67.5) T(0,-0.125,0)` with `yRot` of the facing turned
+/// clockwise (`LecternRenderer`). The flat book item is put at that model origin, its plane in
+/// the plane the open pages lie in (spine along the slope): `R_y(-yRot) R_z(67.5) R_y(90)`, the
+/// display's own half turn undone.
+#[must_use]
+pub fn lectern_placement(yaw16: u8) -> ([f64; 3], [f32; 4]) {
+    let yrot = 22.5 * f64::from(yaw16 % 16) + 90.0;
+    let turn = qmul(qaxis(Y, -yrot), qaxis(Z, 67.5));
+    let point = add([0.5, 1.0625, 0.5], qapply(turn, [0.0, -0.125, 0.0]));
+    (point, to_f32(qmul(qmul(turn, qaxis(Y, 90.0)), qaxis(Y, -180.0))))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -268,10 +400,73 @@ pub fn content_displays(form: &ContentForm, content: &Content, block_light: Opti
                     scale,
                     light: sign_text_light(side.glowing, block_light),
                     payload: Payload::Text(Arc::new(sign_component(side, sw.max_text_bytes))),
+                    replaces_block: false,
                 })
             })
             .collect(),
+        (ContentKind::Head { wall }, Content::Head { profile }) if sw.heads => {
+            let Some((id, bytes)) = form.item.as_deref().and_then(item_id).zip(profile_component(profile)) else {
+                return Vec::new();
+            };
+            let (point, rotation) = head_placement(wall, form.yaw16);
+            vec![block_item(point, rotation, block_light, item_stack(id, &[(component::PROFILE, bytes)]))]
+        }
+        (ContentKind::Banner { wall }, Content::Banner { layers }) if sw.banners && !layers.is_empty() => {
+            let Some(id) = form.item.as_deref().and_then(item_id) else { return Vec::new() };
+            let (point, rotation) = banner_placement(wall, form.yaw16);
+            let comp = banner_patterns_component(layers);
+            vec![block_item(point, rotation, block_light, item_stack(id, &[(component::BANNER_PATTERNS, comp)]))]
+        }
+        (ContentKind::Pot, Content::Pot { sherds }) if sw.pots && sherds.iter().any(Option::is_some) => {
+            let Some(id) = form.item.as_deref().and_then(item_id) else { return Vec::new() };
+            let (point, rotation) = pot_placement(form.yaw16);
+            let comp = pot_decorations_component(sherds);
+            vec![block_item(point, rotation, block_light, item_stack(id, &[(component::POT_DECORATIONS, comp)]))]
+        }
+        (ContentKind::Campfire, Content::Campfire { items }) if sw.campfires => items
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, item)| {
+                let stack = item_ref_stack(item.as_ref()?)?;
+                let (point, rotation) = campfire_placement(form.yaw16, u8::try_from(slot).ok()?);
+                Some(ContentDisplay {
+                    part: u8::try_from(slot).ok()?,
+                    point,
+                    rotation,
+                    scale: [CAMPFIRE_ITEM_SCALE; 3],
+                    light: block_light,
+                    payload: Payload::Item { stack: Arc::new(stack), context: CONTEXT_FIXED },
+                    replaces_block: false,
+                })
+            })
+            .collect(),
+        (ContentKind::Lectern, Content::Lectern { book }) if sw.lecterns => {
+            let Some(stack) = item_ref_stack(book) else { return Vec::new() };
+            let (point, rotation) = lectern_placement(form.yaw16);
+            vec![ContentDisplay {
+                part: 0,
+                point,
+                rotation,
+                scale: [LECTERN_BOOK_SCALE; 3],
+                light: block_light,
+                payload: Payload::Item { stack: Arc::new(stack), context: CONTEXT_FIXED },
+                replaces_block: false,
+            }]
+        }
         _ => Vec::new(),
+    }
+}
+
+/// An item display that stands for its block (context `NONE`, unit scale).
+fn block_item(point: [f64; 3], rotation: [f32; 4], light: Option<Light>, stack: Vec<u8>) -> ContentDisplay {
+    ContentDisplay {
+        part: 0,
+        point,
+        rotation,
+        scale: [1.0; 3],
+        light,
+        payload: Payload::Item { stack: Arc::new(stack), context: CONTEXT_NONE },
+        replaces_block: true,
     }
 }
 
@@ -280,6 +475,197 @@ mod tests {
     use super::*;
 
     const TOL: f64 = 1e-5;
+
+    // 4x4 affine matrices for the item chains (column vectors, row-major storage).
+    type M = [[f64; 4]; 4];
+
+    fn mmul(a: M, b: M) -> M {
+        let mut r = [[0.0; 4]; 4];
+        for i in 0..4 {
+            for j in 0..4 {
+                r[i][j] = (0..4).map(|k| a[i][k] * b[k][j]).sum();
+            }
+        }
+        r
+    }
+
+    fn tr(v: [f64; 3]) -> M {
+        [[1.0, 0.0, 0.0, v[0]], [0.0, 1.0, 0.0, v[1]], [0.0, 0.0, 1.0, v[2]], [0.0, 0.0, 0.0, 1.0]]
+    }
+
+    fn sc(v: [f64; 3]) -> M {
+        [[v[0], 0.0, 0.0, 0.0], [0.0, v[1], 0.0, 0.0], [0.0, 0.0, v[2], 0.0], [0.0, 0.0, 0.0, 1.0]]
+    }
+
+    fn rq(q: [f64; 4]) -> M {
+        let c = |v: [f64; 3]| qapply(q, v);
+        let (x, y, z) = (c(X), c(Y), c(Z));
+        [[x[0], y[0], z[0], 0.0], [x[1], y[1], z[1], 0.0], [x[2], y[2], z[2], 0.0], [0.0, 0.0, 0.0, 1.0]]
+    }
+
+    fn rot(axis: [f64; 3], deg: f64) -> M {
+        rq(qaxis(axis, deg))
+    }
+
+    fn chain(ms: &[M]) -> M {
+        ms.iter().fold(tr([0.0; 3]), |acc, m| mmul(acc, *m))
+    }
+
+    fn at(m: M, p: [f64; 3]) -> [f64; 3] {
+        let v = [p[0], p[1], p[2], 1.0];
+        let r = |i: usize| (0..4).map(|k| m[i][k] * v[k]).sum::<f64>();
+        [r(0), r(1), r(2)]
+    }
+
+    /// The item display chain of a placement: `T(point) R(q) S(scale) R_y(180)` (the display's own
+    /// half turn), for a block at the origin with unit size.
+    fn display(point: [f64; 3], q: [f32; 4], scale: f64) -> M {
+        let q = [f64::from(q[0]), f64::from(q[1]), f64::from(q[2]), f64::from(q[3])];
+        chain(&[tr(point), rq(q), sc([scale; 3]), rot(Y, 180.0)])
+    }
+
+    fn same(a: M, b: M) {
+        let pts = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.3, -0.7, 0.45], [-2.0, 1.5, 0.25]];
+        for p in pts {
+            let (x, y) = (at(a, p), at(b, p));
+            assert!(close(x, y), "{p:?}: {x:?} vs {y:?}");
+        }
+    }
+
+    /// `NONE` context: `T(-0.5,-0.5,-0.5)`, then the item model's transformation.
+    fn none_ctx(item: M) -> M {
+        mmul(tr([-0.5; 3]), item)
+    }
+
+    #[test]
+    fn heads_land_on_the_skull_renderer() {
+        let item = chain(&[tr([0.5, 0.0, 0.5]), rot(X, 180.0)]); // items/player_head.json
+        for r in 0..16u8 {
+            let (p, q) = head_placement(false, r);
+            let vanilla = chain(&[tr([0.5, 0.0, 0.5]), rot(Y, -22.5 * f64::from(r)), sc([-1.0, -1.0, 1.0])]);
+            same(mmul(display(p, q, 1.0), none_ctx(item)), vanilla);
+        }
+        // wall facings south, west, north, east (step x, z) and yRot of the opposite facing
+        for (yaw16, f, opp) in [(0u8, [0.0, 1.0], 180.0), (4, [-1.0, 0.0], 270.0), (8, [0.0, -1.0], 0.0), (12, [1.0, 0.0], 90.0)] {
+            let (p, q) = head_placement(true, yaw16);
+            let vanilla = chain(&[tr([0.5 - f[0] * 0.25, 0.25, 0.5 - f[1] * 0.25]), rot(Y, -opp), sc([-1.0, -1.0, 1.0])]);
+            same(mmul(display(p, q, 1.0), none_ctx(item)), vanilla);
+        }
+    }
+
+    #[test]
+    fn banners_land_on_the_banner_renderer() {
+        let k = 2.0 / 3.0;
+        let item = chain(&[tr([0.5, 0.0, 0.5]), sc([k, -k, -k])]); // items/*_banner.json
+        for r in 0..16u8 {
+            let (p, q) = banner_placement(false, r);
+            let vanilla = chain(&[tr([0.5, 0.0, 0.5]), rot(Y, -22.5 * f64::from(r)), sc([k, -k, -k])]);
+            same(mmul(display(p, q, 1.0), none_ctx(item)), vanilla);
+        }
+        // Wall: the standing model's point p is drawn where the wall model draws p + (0, 23.5,
+        // 10.5) / 16 (flag and bar moved from (0,-44,0) to (0,-20.5,10.5)).
+        let shift = tr([0.0, 23.5 / 16.0, 10.5 / 16.0]);
+        for yaw16 in [0u8, 4, 8, 12] {
+            let (p, q) = banner_placement(true, yaw16);
+            let vanilla = chain(&[tr([0.5, 0.0, 0.5]), rot(Y, -22.5 * f64::from(yaw16)), sc([k, -k, -k]), shift]);
+            same(mmul(display(p, q, 1.0), none_ctx(item)), vanilla);
+        }
+    }
+
+    #[test]
+    fn pots_land_on_the_pot_renderer() {
+        for yaw16 in [0u8, 4, 8, 12] {
+            let (p, q) = pot_placement(yaw16);
+            let c = [0.5, 0.5, 0.5];
+            let vanilla = chain(&[tr(c), rot(Y, 180.0 - 22.5 * f64::from(yaw16)), tr([-0.5; 3])]);
+            same(mmul(display(p, q, 1.0), none_ctx(tr([0.0; 3]))), vanilla);
+        }
+    }
+
+    #[test]
+    fn campfire_items_land_on_the_campfire_renderer() {
+        // Both chains end in the same FIXED item transform, so the chains before it must agree.
+        for yaw16 in [0u8, 4, 8, 12] {
+            for slot in 0..4u8 {
+                let (p, q) = campfire_placement(yaw16, slot);
+                let d = f64::from((u16::from(slot) + u16::from(yaw16 / 4)) % 4);
+                let vanilla = chain(&[
+                    tr([0.5, 0.449_218_75, 0.5]),
+                    rot(Y, -90.0 * d),
+                    rot(X, 90.0),
+                    tr([-0.3125, -0.3125, 0.0]),
+                    sc([0.375; 3]),
+                ]);
+                same(display(p, q, CAMPFIRE_ITEM_SCALE), vanilla);
+            }
+        }
+        // slot 0 of a campfire facing south: d = south, the item lies flat, its corner pulled to
+        // (0.5 - 0.3125, 0.449, 0.5 + 0.3125)... as vanilla: R_x(90) maps -y to +z.
+        let (p, _) = campfire_placement(0, 0);
+        assert!(close(p, [0.1875, 0.449_218_75, 0.1875]), "{p:?}");
+    }
+
+    #[test]
+    fn the_lectern_book_lies_in_the_page_plane() {
+        for yaw16 in [0u8, 4, 8, 12] {
+            let (p, q) = lectern_placement(yaw16);
+            let yrot = 22.5 * f64::from(yaw16) + 90.0;
+            let book = chain(&[tr([0.5, 1.0625, 0.5]), rot(Y, -yrot), rot(Z, 67.5), tr([0.0, -0.125, 0.0])]);
+            // the anchor is the book model's origin
+            assert!(close(p, at(book, [0.0; 3])), "{p:?}");
+            // the item's up (spine) and its normal, after the display's half turn
+            let m = display([0.0; 3], q, 1.0);
+            let up = at(m, Y);
+            let normal = at(m, Z);
+            let spine = at(chain(&[rot(Y, -yrot), rot(Z, 67.5)]), Y);
+            let page_normal = at(chain(&[rot(Y, -yrot), rot(Z, 67.5)]), X);
+            assert!(close(up, spine), "{up:?} {spine:?}");
+            assert!(close(normal, page_normal) || close(normal, page_normal.map(|c| -c)), "{normal:?} {page_normal:?}");
+        }
+    }
+
+    #[test]
+    fn item_contents_per_kind_with_switches_and_fallbacks() {
+        use crate::preview::content::{BannerLayer, ItemRef, Profile};
+        let sw = ContentSwitches::default();
+        let form = |kind: ContentKind, item: Option<&str>| ContentForm { kind, yaw16: 4, item: item.map(str::to_owned) };
+        let head = form(ContentKind::Head { wall: false }, Some("player_head"));
+        let profile = Content::Head { profile: Profile { name: Some("Alex".into()), id: None, properties: vec![] } };
+        let d = content_displays(&head, &profile, Some(Light::new(3, 9)), &sw);
+        assert_eq!(d.len(), 1);
+        assert!(d[0].replaces_block && !d[0].is_text());
+        assert_eq!(d[0].light, Some(Light::new(3, 9)));
+        assert!(matches!(&d[0].payload, Payload::Item { context: CONTEXT_NONE, .. }));
+        // no profile left to send, a foreign item, the switch off: nothing (the block stays)
+        assert!(content_displays(&head, &Content::Head { profile: Profile::default() }, None, &sw).is_empty());
+        assert!(content_displays(&form(ContentKind::Head { wall: false }, Some("x:head")), &profile, None, &sw).is_empty());
+        assert!(content_displays(&head, &profile, None, &ContentSwitches { heads: false, ..sw }).is_empty());
+
+        let banner = form(ContentKind::Banner { wall: true }, Some("red_banner"));
+        let layers = vec![BannerLayer { asset: "minecraft:stripe_top".into(), translation_key: "k".into(), dye: 0 }];
+        assert_eq!(content_displays(&banner, &Content::Banner { layers: layers.clone() }, None, &sw).len(), 1);
+        assert!(content_displays(&banner, &Content::Banner { layers: vec![] }, None, &sw).is_empty());
+        assert!(content_displays(&banner, &Content::Banner { layers }, None, &ContentSwitches { banners: false, ..sw }).is_empty());
+
+        let pot = form(ContentKind::Pot, Some("decorated_pot"));
+        let sherds = Content::Pot { sherds: [None, Some("minecraft:angler_pottery_sherd".into()), None, None] };
+        assert_eq!(content_displays(&pot, &sherds, None, &sw).len(), 1);
+        assert!(content_displays(&pot, &sherds, None, &ContentSwitches { pots: false, ..sw }).is_empty());
+
+        let item = |id: &str| Some(ItemRef { id: id.into(), dyed_color: None, glint: false });
+        let fire = Content::Campfire { items: [item("minecraft:beef"), None, item("x:unknown"), item("minecraft:cod")] };
+        let d = content_displays(&form(ContentKind::Campfire, None), &fire, None, &sw);
+        assert_eq!(d.iter().map(|c| c.part).collect::<Vec<_>>(), vec![0, 3], "unknown items are not drawn");
+        assert!(d.iter().all(|c| !c.replaces_block && c.scale == [CAMPFIRE_ITEM_SCALE; 3]));
+        assert!(matches!(&d[0].payload, Payload::Item { context: CONTEXT_FIXED, .. }));
+        assert!(content_displays(&form(ContentKind::Campfire, None), &fire, None, &ContentSwitches { campfires: false, ..sw }).is_empty());
+
+        let book = Content::Lectern { book: ItemRef { id: "minecraft:written_book".into(), dyed_color: None, glint: false } };
+        assert_eq!(content_displays(&form(ContentKind::Lectern, None), &book, None, &sw).len(), 1);
+        assert!(content_displays(&form(ContentKind::Lectern, None), &book, None, &ContentSwitches { lecterns: false, ..sw }).is_empty());
+        // a content of another kind than the state's (stale record): nothing
+        assert!(content_displays(&pot, &fire, None, &sw).is_empty());
+    }
 
     #[test]
     fn text_range_is_measured_to_the_jar_box() {

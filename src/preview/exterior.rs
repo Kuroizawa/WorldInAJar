@@ -855,11 +855,16 @@ pub fn tick_sample(_server: &Server, budget: &mut Budget) {
 
         if done {
             let missing = job.missing_facts();
-            let (samples, quads) = job.finish_all();
+            let (mut samples, quads) = job.finish_all();
+            let capped = maximum > 0 && samples.len().saturating_add(quads.len()) >= maximum;
             let switches = cfg.preview.content.switches();
             let origin = state::with_preview(|p| p.scenes.get(&jid).map(|s| exterior_origin(&s.jar))).flatten();
-            let content_list = origin.map(|o| content_list(cell, scale, o, &samples, &switches)).unwrap_or_default();
-            let capped = maximum > 0 && samples.len().saturating_add(quads.len()) >= maximum;
+            let (content_list, replaced) =
+                origin.map(|o| content_list(cell, scale, o, &samples, &switches)).unwrap_or_default();
+            // A banner, head or pot drawn as its item is not drawn as a block as well.
+            if !replaced.is_empty() {
+                samples.retain(|s| !replaced.contains(&s.local));
+            }
             let colors = [cfg.preview.fluids.water_color, cfg.preview.fluids.lava_color];
             let warn_now = state::with_preview(|p| {
                 let warn_now = capped && p.scenes.get(&jid).is_some_and(|s| !s.cap_warned);
@@ -896,8 +901,15 @@ pub fn tick_sample(_server: &Server, budget: &mut Budget) {
 }
 
 /// The content displays of a finished sample list (plan 18 §3.6.2): every drawn block with a
-/// content form whose block entity data in the snapshot parses, mapped like its block display.
-fn content_list(cell: i32, scale: i32, origin: [f64; 3], samples: &[Sample], sw: &ContentSwitches) -> Vec<(ContentKey, EntityData)> {
+/// content form whose block entity data in the snapshot parses, mapped like its block display;
+/// and the blocks whose display an item replaces.
+fn content_list(
+    cell: i32,
+    scale: i32,
+    origin: [f64; 3],
+    samples: &[Sample],
+    sw: &ContentSwitches,
+) -> (Vec<(ContentKey, EntityData)>, HashSet<[i32; 3]>) {
     let forms: Vec<(usize, ContentForm)> = state::with_palette(|pl| {
         samples
             .iter()
@@ -908,7 +920,7 @@ fn content_list(cell: i32, scale: i32, origin: [f64; 3], samples: &[Sample], sw:
     })
     .unwrap_or_default();
     if forms.is_empty() {
-        return Vec::new();
+        return (Vec::new(), HashSet::new());
     }
     let parsed: Vec<(usize, ContentForm, be::Content)> = content::with_snapshot(cell, |snap| {
         let Some(snap) = snap else { return Vec::new() };
@@ -924,15 +936,19 @@ fn content_list(cell: i32, scale: i32, origin: [f64; 3], samples: &[Sample], sw:
     });
     let unit = exterior_unit(scale);
     let mut out: Vec<(ContentKey, EntityData)> = Vec::new();
+    let mut replaced: HashSet<[i32; 3]> = HashSet::new();
     for (i, form, parsed) in parsed {
         let Some(sample) = samples.get(i) else { continue };
         let local = sample.local;
         for d in content_displays(&form, &parsed, sample.light, sw) {
+            if d.replaces_block {
+                replaced.insert(local);
+            }
             let map = |p: [f64; 3]| exterior_point(local, p, scale);
             out.push(((local, d.part), contents::entity(origin, &d, &map, unit)));
         }
     }
-    out
+    (out, replaced)
 }
 
 /// Brings `jar`'s content displays in line with `list` (text only to the viewers in range).

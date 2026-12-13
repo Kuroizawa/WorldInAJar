@@ -24,6 +24,10 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "ti
 bytes = "1.12"
 uuid = { version = "1.29", features = ["v3", "v4"] }
 
+[dev-dependencies]
+# The plugin's pure crate: its generated item table is checked against pumpkin-data (plan 18).
+wiaj-core = { path = "../../crates/wiaj-core" }
+
 [profile.release]
 # Fast to build; this is a test tool.
 opt-level = 2

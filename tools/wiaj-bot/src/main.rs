@@ -8,6 +8,7 @@
 
 mod component;
 mod entities;
+mod items;
 mod net;
 mod scenario;
 

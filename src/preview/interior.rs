@@ -146,6 +146,10 @@ pub struct InScene {
     pub contents: ContentReads,
     /// Their extra displays (plan 18 §3.6.2); every viewer sees the text.
     content_displays: ContentEntities,
+    /// The last display list of the sampling, before the blocks an item replaces were taken out.
+    unfiltered: Vec<InteriorItem>,
+    /// Outside blocks drawn as their item (banner, head, pot), not as a block.
+    replaced: HashSet<[i32; 3]>,
 }
 
 impl InScene {
@@ -371,6 +375,8 @@ pub fn create_scene(
         job_forced: false,
         contents: ContentReads::default(),
         content_displays: ContentEntities::default(),
+        unfiltered: Vec::new(),
+        replaced: HashSet::new(),
     };
     // The surfaces exist at once; the outside blocks follow when the first job is done.
     for item in &surfaces {
@@ -382,6 +388,7 @@ pub fn create_scene(
         scene.ids.insert(item.key, id);
         scene.items.push(*item);
     }
+    scene.unfiltered.clone_from(&scene.items);
     debug!(
         "interior scene of jar {} created at tick {now} ({} surfaces, sealed {sealed})",
         rec.id(),
@@ -1465,7 +1472,14 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
                     }
                 }
                 if let Some(items) = items {
-                    apply_items(p, jid, items, &interior_world, ctx.viewer_pos);
+                    let shown = p.interior.scenes.get_mut(&jid).map(|s| {
+                        let shown = without_replaced(&items, &s.replaced);
+                        s.unfiltered = items;
+                        shown
+                    });
+                    if let Some(shown) = shown {
+                        apply_items(p, jid, shown, &interior_world, ctx.viewer_pos);
+                    }
                 }
                 warn_now
             })
@@ -1660,9 +1674,9 @@ fn refresh_contents(jar: JarId, interior_world: &str) {
     let Some((found, center, scale, size)) = state::with_preview(|p| {
         let s = p.interior.scenes.get(&jar)?;
         // The drawn block of each target: its state and light (a target that is not drawn any
-        // more has no display).
+        // more has no display). Before the replaced blocks were taken out.
         let drawn: HashMap<[i32; 3], (u16, Option<Light>)> = s
-            .items
+            .unfiltered
             .iter()
             .filter_map(|item| match item.key {
                 InteriorKey::Block(d) => Some((d, (item.state, item.light))),
@@ -1695,10 +1709,14 @@ fn refresh_contents(jar: JarId, interior_world: &str) {
             .unwrap_or_default();
     let unit = f64::from(scale);
     let mut list: Vec<(ContentKey, EntityData)> = Vec::new();
+    let mut replaced: HashSet<[i32; 3]> = HashSet::new();
     for (f, form) in found.iter().zip(forms) {
         let Some(form) = form else { continue };
         let (corner, _) = interior_block_transform(f.d, scale, size);
         for disp in content_displays(&form, &f.content, f.light, &switches) {
+            if disp.replaces_block {
+                replaced.insert(f.d);
+            }
             let map = |p: [f64; 3]| {
                 let at = |i: usize| (f64::from(corner.get(i).copied().unwrap_or(0.0)) + p.get(i).copied().unwrap_or(0.0) * unit) as f32;
                 [at(0), at(1), at(2)]
@@ -1707,12 +1725,31 @@ fn refresh_contents(jar: JarId, interior_world: &str) {
         }
     }
     state::with_preview(|p| {
-        let PreviewState { layer, interior, .. } = p;
-        let Some(s) = interior.scenes.get_mut(&jar) else { return };
-        if list.is_empty() && s.content_displays.is_empty() {
-            return;
+        let reshown = {
+            let PreviewState { layer, interior, .. } = &mut *p;
+            let Some(s) = interior.scenes.get_mut(&jar) else { return };
+            if !(list.is_empty() && s.content_displays.is_empty()) {
+                let viewers: Vec<PlayerId> = s.viewers.iter().copied().collect();
+                s.content_displays.apply(layer, SceneId::Interior(jar), interior_world, list, &viewers, &viewers);
+            }
+            // A block newly drawn as its item leaves, one no longer drawn so comes back.
+            (s.replaced != replaced).then(|| {
+                s.replaced = replaced;
+                without_replaced(&s.unfiltered, &s.replaced)
+            })
+        };
+        if let Some(items) = reshown {
+            let anchor = p.interior.scenes.get(&jar).map(center_of).unwrap_or([0.0; 3]);
+            apply_items(p, jar, items, interior_world, anchor);
         }
-        let viewers: Vec<PlayerId> = s.viewers.iter().copied().collect();
-        s.content_displays.apply(layer, SceneId::Interior(jar), interior_world, list, &viewers, &viewers);
     });
+}
+
+/// `items` without the outside blocks in `replaced`.
+fn without_replaced(items: &[InteriorItem], replaced: &HashSet<[i32; 3]>) -> Vec<InteriorItem> {
+    items
+        .iter()
+        .filter(|i| !matches!(i.key, InteriorKey::Block(d) if replaced.contains(&d)))
+        .copied()
+        .collect()
 }

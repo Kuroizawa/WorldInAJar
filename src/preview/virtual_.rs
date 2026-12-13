@@ -20,9 +20,9 @@ use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::preview::Out;
 use wiaj_core::preview::content_display::SIGN_LINE_WIDTH;
 use wiaj_core::preview::wire::{
-    self, BlockDisplaySpec, Light, QUAD_TEXT, QuadSpec, R_TEXT_DISPLAY, TextSpec, block_change_metadata,
-    block_display_metadata, block_display_spawn, display_spawn, quad_change_metadata, quad_metadata, text_change_metadata,
-    text_metadata, translation_metadata,
+    self, BlockDisplaySpec, ItemSpec, Light, QUAD_TEXT, QuadSpec, R_ITEM_DISPLAY, R_TEXT_DISPLAY, TextSpec,
+    block_change_metadata, block_display_metadata, block_display_spawn, display_spawn, item_change_metadata,
+    item_metadata, quad_change_metadata, quad_metadata, text_change_metadata, text_metadata, translation_metadata,
 };
 
 use crate::state::{self, PreviewState};
@@ -52,6 +52,9 @@ pub enum EntityKind {
     Quad,
     /// A content's text (plan 18 §3.6.2, sign text): a text display showing `payload`.
     Text,
+    /// A content's item (plan 18 §3.6.2: head, banner, pot, campfire item, lectern book): an
+    /// item display of the item stack `payload` in display context `state`.
+    Item,
 }
 
 /// Payload of one virtual block display.
@@ -61,7 +64,7 @@ pub struct EntityData {
     pub kind: EntityKind,
     /// Entity position.
     pub pos: [f64; 3],
-    /// Runtime block state id.
+    /// Runtime block state id; the display context of an [`EntityKind::Item`].
     pub state: u16,
     /// Translation (variant 0 for a portal: the viewer is behind the door plane).
     pub translation: [f32; 3],
@@ -75,9 +78,13 @@ pub struct EntityData {
     pub rotation: [f32; 4],
     /// Background colour of a quad (ARGB); unused for blocks.
     pub argb: u32,
-    /// The text component of a [`EntityKind::Text`] display (network NBT).
+    /// The text component of a [`EntityKind::Text`] display (network NBT), the item stack of an
+    /// [`EntityKind::Item`].
     pub payload: Option<Arc<Vec<u8>>>,
 }
+
+/// An empty item stack (count 0): what an item display without a payload shows.
+const EMPTY_STACK: [u8; 1] = [0];
 
 /// The identity rotation.
 pub const NO_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -126,13 +133,26 @@ impl EntityData {
         }
     }
 
+    /// Wire spec of a content item display.
+    #[must_use]
+    pub fn item_spec(&self) -> ItemSpec<'_> {
+        ItemSpec {
+            translation: self.translation,
+            rotation: self.rotation,
+            scale: self.scale,
+            brightness: self.light,
+            stack: self.payload.as_deref().map_or(&EMPTY_STACK[..], Vec::as_slice),
+            context: u8::try_from(self.state).unwrap_or(0),
+        }
+    }
+
     /// World-space centre of the drawn box (distance sorting only).
     #[must_use]
     pub fn center(&self) -> [f64; 3] {
         let c = |i: usize| -> f64 {
             let p = self.pos.get(i).copied().unwrap_or(0.0);
             let t = self.translation.get(i).copied().unwrap_or(0.0);
-            let s = if matches!(self.kind, EntityKind::Quad | EntityKind::Text) {
+            let s = if matches!(self.kind, EntityKind::Quad | EntityKind::Text | EntityKind::Item) {
                 0.0
             } else {
                 self.scale.get(i).copied().unwrap_or(1.0)
@@ -157,6 +177,7 @@ pub fn spawn_packets(id: i32, data: &EntityData, variant: u8) -> [ClientboundPac
     let (f, metadata) = match data.kind {
         EntityKind::Quad => (display_spawn(id, R_TEXT_DISPLAY, spec.pos), quad_metadata(&data.quad_spec())),
         EntityKind::Text => (display_spawn(id, R_TEXT_DISPLAY, spec.pos), text_metadata(&data.text_spec())),
+        EntityKind::Item => (display_spawn(id, R_ITEM_DISPLAY, spec.pos), item_metadata(&data.item_spec())),
         EntityKind::Block | EntityKind::Portal => (block_display_spawn(id, spec.pos), block_display_metadata(&spec)),
     };
     [
@@ -184,6 +205,7 @@ pub fn meta_packet(id: i32, data: &EntityData, variant: u8) -> ClientboundPacket
         EntityKind::Portal => translation_metadata(data.spec(variant).translation),
         EntityKind::Quad => quad_change_metadata(data.argb, data.light),
         EntityKind::Text => text_change_metadata(data.payload.as_deref().map_or(&QUAD_TEXT[..], Vec::as_slice), data.light),
+        EntityKind::Item => item_change_metadata(data.payload.as_deref().map_or(&EMPTY_STACK[..], Vec::as_slice), data.light),
     };
     ClientboundPacket::CSetEntityMetadata(CSetEntityMetadata {
         entity_id: id,

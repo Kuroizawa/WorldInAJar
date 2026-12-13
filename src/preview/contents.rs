@@ -150,13 +150,14 @@ impl ContentEntities {
 pub fn entity(pos: [f64; 3], d: &ContentDisplay, map: &dyn Fn([f64; 3]) -> [f32; 3], u: f64) -> EntityData {
     let translation = map(d.point);
     let scale = [(d.scale[0] * u) as f32, (d.scale[1] * u) as f32, (d.scale[2] * u) as f32];
-    let (kind, payload) = match &d.payload {
-        Payload::Text(c) => (EntityKind::Text, Some(c.clone())),
+    let (kind, payload, state) = match &d.payload {
+        Payload::Text(c) => (EntityKind::Text, Some(c.clone()), 0),
+        Payload::Item { stack, context } => (EntityKind::Item, Some(stack.clone()), u16::from(*context)),
     };
     EntityData {
         kind,
         pos,
-        state: 0,
+        state,
         translation,
         inset_translation: translation,
         scale,

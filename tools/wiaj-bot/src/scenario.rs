@@ -1740,6 +1740,115 @@ impl Ctx {
                     None => Outcome::Fail(check(&lock(&self.bot.state)).err().unwrap_or_default()),
                 })
             }
+            "expect_item_display" => {
+                // expect_item_display <item|*> <cmp> <n> [timeout] (plan 18): the number of live
+                // item displays showing <item>.
+                let usage = "expect_item_display <item|*> <cmp> <n> [timeout]";
+                let name = a.first().ok_or(usage)?.clone();
+                let cmp = Cmp::parse(a.get(1).ok_or(usage)?)?;
+                let n: usize = a.get(2).ok_or(usage)?.parse().map_err(|_| "bad count")?;
+                let t = Self::timeout_arg(&a, 3, 3.0)?;
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        let count = item_displays(&s, &name).len();
+                        (cmp.holds(count, n) && health(&s).is_none()).then_some(count)
+                    })
+                    .await;
+                let s = lock(&self.bot.state);
+                Ok(match (found, health(&s)) {
+                    (Some(c), _) => Outcome::Pass(format!("{c} item display(s) of {name}")),
+                    (None, Some(problem)) => Outcome::Fail(problem),
+                    (None, None) => Outcome::Fail(format!(
+                        "{} item display(s) of {name}, wanted {} {n}; items: {}",
+                        item_displays(&s, &name).len(),
+                        cmp.name(),
+                        describe_items(&s)
+                    )),
+                })
+            }
+            "expect_item_component" => {
+                // expect_item_component <item> <profile|banner_patterns|pot_decorations|context>
+                // "<text>" [timeout] (plan 18): a live item display of <item> whose component
+                // reads as <text> (profile: the name; banner_patterns: pattern/dye,...;
+                // pot_decorations: back,left,right,front with - for none; context: the display
+                // context ordinal).
+                let usage = "expect_item_component <item> <profile|banner_patterns|pot_decorations|context> \"<text>\" [timeout]";
+                let name = a.first().ok_or(usage)?.clone();
+                let comp = a.get(1).ok_or(usage)?.clone();
+                let want = a.get(2).ok_or(usage)?.clone();
+                let t = Self::timeout_arg(&a, 3, 3.0)?;
+                let read = move |e: &TrackedEntity| -> Option<String> {
+                    let item = e.item.as_ref()?;
+                    match comp.as_str() {
+                        "profile" => crate::items::profile_text(item.component(73)?),
+                        "banner_patterns" => crate::items::banner_patterns_text(item.component(75)?),
+                        "pot_decorations" => crate::items::pot_decorations_text(item.component(77)?),
+                        "context" => Some(e.item_context.unwrap_or(0).to_string()),
+                        _ => None,
+                    }
+                };
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        item_displays(&s, &name).into_iter().find_map(|e| read(e).filter(|v| *v == want))
+                    })
+                    .await;
+                let s = lock(&self.bot.state);
+                Ok(match found {
+                    Some(v) => Outcome::Pass(format!("{name}: {} = {v}", a.get(1).map_or("", |x| x.as_str()))),
+                    None => {
+                        let seen: Vec<String> = item_displays(&s, &name).into_iter().map(|e| format!("{:?}", read(e))).collect();
+                        Outcome::Fail(format!("no {name} with {} \"{want}\"; seen: {seen:?}", a.get(1).map_or("", |x| x.as_str())))
+                    }
+                })
+            }
+            "expect_item_at" => {
+                // expect_item_at <item> @<block> <px> <py> <pz> <qx> <qy> <qz> <qw> <s> [tol=0.002]
+                // [timeout] (plan 18): an item display of <item> anchored at the block-local
+                // point p of the reference: the single block display of <block>, its minimum
+                // corner plus p times its box size (p may lie outside it); left rotation q (or
+                // -q, within 1e-4) and scale s times the box size.
+                let usage = "expect_item_at <item> @<block> <px> <py> <pz> <qx> <qy> <qz> <qw> <s> [tol=0.002] [timeout]";
+                let name = a.first().ok_or(usage)?.clone();
+                let block = a.get(1).and_then(|b| b.strip_prefix('@')).ok_or(usage)?.to_owned();
+                let mut v = [0f64; 8];
+                for (i, slot) in v.iter_mut().enumerate() {
+                    *slot = a.get(2 + i).ok_or(usage)?.parse().map_err(|_| usage)?;
+                }
+                let tol: f64 = a.iter().find_map(|t| t.strip_prefix("tol=")).map_or(Ok(0.002), |t| t.parse().map_err(|_| "bad tol"))?;
+                let t = a.iter().skip(10).find(|x| !x.starts_with("tol=")).map_or(Ok(Duration::from_secs(3)), |x| parse_duration(x))?;
+                let q = [v[3] as f32, v[4] as f32, v[5] as f32, v[6] as f32];
+                let check = |s: &State| -> Result<String, String> {
+                    let refs = displays_of_block(s, entities::block_display_type(), &block);
+                    let [r] = refs.as_slice() else {
+                        return Err(format!("{} displays of {block}, expected one as the reference", refs.len()));
+                    };
+                    let m = r.min_corner();
+                    let bs = r.scale_or_default();
+                    let at = [m[0] + v[0] * f64::from(bs[0]), m[1] + v[1] * f64::from(bs[1]), m[2] + v[2] * f64::from(bs[2])];
+                    let size = v[7] * f64::from(bs[0]);
+                    let mut seen = Vec::new();
+                    for e in item_displays(s, &name) {
+                        let p = e.min_corner();
+                        let es = e.scale_or_default();
+                        let r = e.rotation_or_default();
+                        let rot_ok = r.iter().zip(q).all(|(a, b)| (a - b).abs() <= 1e-4) || r.iter().zip(q).all(|(a, b)| (a + b).abs() <= 1e-4);
+                        let ok = rot_ok && p.iter().zip(at).all(|(g, w)| (g - w).abs() <= tol) && (f64::from(es[0]) - size).abs() <= tol;
+                        let desc = format!("#{} at {:.4} {:.4} {:.4} rot {:?} scale {:.4}", e.id, p[0], p[1], p[2], r, es[0]);
+                        if ok {
+                            return Ok(desc);
+                        }
+                        seen.push(desc);
+                    }
+                    Err(format!("no {name} at {:.4} {:.4} {:.4} rot {q:?} scale {size:.4} (tol {tol}); seen: {seen:?}", at[0], at[1], at[2]))
+                };
+                let found = self.poll(t, |c| check(&lock(&c.bot.state)).ok()).await;
+                Ok(match found {
+                    Some(m) => Outcome::Pass(m),
+                    None => Outcome::Fail(check(&lock(&self.bot.state)).err().unwrap_or_default()),
+                })
+            }
             "expect_quad" => {
                 // expect_quad <water|lava|AARRGGBB|*> <cmp> <n> [light:<cond>] [timeout] (plan 18):
                 // the number of live fluid quads (text displays showing " " with a background) of
@@ -2056,6 +2165,30 @@ fn quads(s: &State) -> Vec<&TrackedEntity> {
         .values()
         .filter(|e| e.ty == ty && !e.removed && e.text.as_deref() == Some(&[0x08, 0x00, 0x01, 0x20][..]))
         .collect()
+}
+
+/// Live item displays of item `name` (any with `*`).
+fn item_displays<'a>(s: &'a State, name: &str) -> Vec<&'a TrackedEntity> {
+    let ty = entities::item_display_type();
+    let want = if name == "*" { None } else { crate::items::item_id(name) };
+    let mut v: Vec<&TrackedEntity> = s
+        .entities
+        .values()
+        .filter(|e| e.ty == ty && !e.removed)
+        .filter(|e| name == "*" || (want.is_some() && e.item.as_ref().map(|i| i.id) == want))
+        .collect();
+    v.sort_by_key(|e| e.id);
+    v
+}
+
+/// A short list of the live item displays for a failure message.
+fn describe_items(s: &State) -> String {
+    let all: Vec<String> = item_displays(s, "*")
+        .iter()
+        .take(16)
+        .map(|e| format!("#{} {}", e.id, e.item.as_ref().map_or("-".to_owned(), |i| crate::items::item_name(i.id))))
+        .collect();
+    format!("[{}]", all.join(", "))
 }
 
 /// Live text displays that are not fluid quads, with their decoded component.

@@ -1,0 +1,91 @@
+# config: preview.content.heads=false
+# config: preview.content.banners=false
+# config: preview.content.pots=false
+# config: preview.content.campfires=false
+# config: preview.content.lecterns=false
+# Plan 18 phase 8: the row of preview_items with every item kind switched off by its key: no item
+# display in either preview, and the head, banners and pot are drawn by their block displays as
+# before plan 18.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-6 ~-1 ~-8 ~6 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-6 ~ ~-8 ~6 ~6 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+cmd setblock ~-3 ~ ~-5 minecraft:gold_block
+cmd setblock ~-2 ~ ~-5 minecraft:player_head[rotation=4]
+cmd setblock ~-1 ~ ~-5 minecraft:white_banner[rotation=0]
+cmd setblock ~0 ~ ~-6 minecraft:stone
+cmd setblock ~0 ~ ~-5 minecraft:red_wall_banner[facing=south]
+cmd setblock ~1 ~ ~-5 minecraft:decorated_pot[facing=north]
+cmd setblock ~2 ~ ~-5 minecraft:campfire[facing=south,lit=false]
+cmd setblock ~3 ~ ~-5 minecraft:lectern[facing=north,has_book=true]
+wait 3t
+cmd data merge block ~-2 ~ ~-5 {profile:{name:'Alex'}}
+cmd data merge block ~-1 ~ ~-5 {patterns:[{pattern:'minecraft:stripe_top',color:'red'},{pattern:'minecraft:border',color:'black'}]}
+cmd data merge block ~0 ~ ~-5 {patterns:[{pattern:'minecraft:cross',color:'white'}]}
+cmd data merge block ~1 ~ ~-5 {sherds:['minecraft:angler_pottery_sherd','minecraft:brick','minecraft:brick','minecraft:skull_pottery_sherd']}
+cmd data merge block ~2 ~ ~-5 {Items:[{Slot:0b,id:'minecraft:beef',count:1},{Slot:2b,id:'minecraft:cod',count:1}]}
+cmd data merge block ~3 ~ ~-5 {Book:{id:'minecraft:writable_book',count:1}}
+wait 10t
+
+# --- in: the outside row, from the cache
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 20t
+expect_display_block gold_block == 1 30s
+wait 1s
+expect_item_display * == 0
+expect_display_block player_head == 1
+expect_display_block white_banner == 1
+expect_display_block red_wall_banner == 1
+expect_display_block decorated_pot == 1
+expect_display_block campfire == 1
+expect_display_block lectern == 1
+
+# --- the same row inside the jar
+anchor
+cmd setblock ~-3 ~ ~-3 minecraft:gold_block
+cmd setblock ~-2 ~ ~-3 minecraft:player_head[rotation=4]
+cmd setblock ~-1 ~ ~-3 minecraft:white_banner[rotation=0]
+cmd setblock ~0 ~ ~-4 minecraft:stone
+cmd setblock ~0 ~ ~-3 minecraft:red_wall_banner[facing=south]
+cmd setblock ~1 ~ ~-3 minecraft:decorated_pot[facing=north]
+cmd setblock ~2 ~ ~-3 minecraft:campfire[facing=south,lit=false]
+cmd setblock ~3 ~ ~-3 minecraft:lectern[facing=north,has_book=true]
+wait 3t
+cmd data merge block ~-2 ~ ~-3 {profile:{name:'Alex'}}
+cmd data merge block ~-1 ~ ~-3 {patterns:[{pattern:'minecraft:stripe_top',color:'red'},{pattern:'minecraft:border',color:'black'}]}
+cmd data merge block ~0 ~ ~-3 {patterns:[{pattern:'minecraft:cross',color:'white'}]}
+cmd data merge block ~1 ~ ~-3 {sherds:['minecraft:angler_pottery_sherd','minecraft:brick','minecraft:brick','minecraft:skull_pottery_sherd']}
+cmd data merge block ~2 ~ ~-3 {Items:[{Slot:0b,id:'minecraft:beef',count:1},{Slot:2b,id:'minecraft:cod',count:1}]}
+cmd data merge block ~3 ~ ~-3 {Book:{id:'minecraft:writable_book',count:1}}
+wait 10t
+
+# --- out: the miniature draws the inner row (from the snapshot)
+cmd jar exit
+expect_world_change
+wait 10t
+move $outside
+expect_display_block gold_block == 1 30s
+wait 1s
+expect_item_display * == 0
+expect_display_block player_head == 1
+expect_display_block white_banner == 1
+expect_display_block red_wall_banner == 1
+expect_display_block decorated_pot == 1
+expect_display_block campfire == 1
+expect_display_block lectern == 1
+expect_no_log "ERROR"

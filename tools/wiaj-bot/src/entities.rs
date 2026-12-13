@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::tracked_data::block_display as bd;
+use pumpkin_data::tracked_data::item_display as idd;
 use pumpkin_data::tracked_data::text_display as td;
 use pumpkin_util::math::vector3::Vector3;
 
@@ -52,6 +53,25 @@ pub struct TrackedEntity {
     pub background: Option<i32>,
     /// Text display: style flags (index 27), default 0.
     pub style_flags: Option<u8>,
+    /// Item display: the item stack (index 23).
+    pub item: Option<ItemValue>,
+    /// Item display: the display context (index 24), default 0 (`NONE`).
+    pub item_context: Option<u8>,
+}
+
+/// An item stack of entity metadata: item id and the components it carries (raw value bytes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemValue {
+    pub count: i32,
+    pub id: i32,
+    pub components: Vec<(i32, Vec<u8>)>,
+}
+
+impl ItemValue {
+    /// The value bytes of component `id`.
+    pub fn component(&self, id: i32) -> Option<&[u8]> {
+        self.components.iter().find(|(c, _)| *c == id).map(|(_, v)| v.as_slice())
+    }
 }
 
 impl TrackedEntity {
@@ -76,6 +96,8 @@ impl TrackedEntity {
             text: None,
             background: None,
             style_flags: None,
+            item: None,
+            item_context: None,
         }
     }
 
@@ -145,6 +167,7 @@ pub fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
 pub enum DisplayKind {
     Block,
     Text,
+    Item,
 }
 
 /// The display kind of protocol entity type `ty`.
@@ -153,9 +176,16 @@ pub fn display_kind(ty: i32) -> Option<DisplayKind> {
         Some(DisplayKind::Block)
     } else if ty == text_display_type() {
         Some(DisplayKind::Text)
+    } else if ty == item_display_type() {
+        Some(DisplayKind::Item)
     } else {
         None
     }
+}
+
+/// Protocol id of `item_display`.
+pub fn item_display_type() -> i32 {
+    i32::from(EntityType::ITEM_DISPLAY.id)
 }
 
 /// Protocol id of `text_display`.
@@ -186,6 +216,8 @@ pub enum Value {
     Quat([f32; 4]),
     /// A text component: its network NBT (tag type byte, payload).
     Text(Vec<u8>),
+    /// An item stack.
+    Item(ItemValue),
 }
 
 struct Reader<'a> {
@@ -290,6 +322,100 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// One item stack value (`ItemStack.OPTIONAL_STREAM_CODEC`): count, item id, the component
+    /// patch. Only the components the plugin sends are understood (anything else is an error:
+    /// the plugin must not send it).
+    fn item_stack(&mut self) -> Result<ItemValue, String> {
+        let count = self.varint()?;
+        if count == 0 {
+            return Ok(ItemValue { count, id: 0, components: Vec::new() });
+        }
+        let id = self.varint()?;
+        let added = self.varint()?;
+        let removed = self.varint()?;
+        if !(0..=64).contains(&added) || removed != 0 {
+            return Err(format!("item patch with {added} added / {removed} removed components"));
+        }
+        let mut components = Vec::new();
+        for _ in 0..added {
+            let cid = self.varint()?;
+            let before = self.b;
+            self.component(cid)?;
+            let used = before.len().saturating_sub(self.b.len());
+            components.push((cid, before.get(..used).unwrap_or_default().to_vec()));
+        }
+        Ok(ItemValue { count, id, components })
+    }
+
+    /// Skips the value of data component `cid` (the ones the plugin sends).
+    fn component(&mut self, cid: i32) -> Result<(), String> {
+        match cid {
+            21 => {
+                if self.u8()? > 1 {
+                    return Err("glint override is not a boolean".into());
+                }
+            }
+            48 => self.take(4)?,
+            73 => {
+                // resolvable profile: partial only (the plugin never sends a full one)
+                if self.u8()? != 0 {
+                    return Err("full game profile".into());
+                }
+                if self.flag()? {
+                    self.string()?;
+                }
+                if self.flag()? {
+                    self.take(16)?;
+                }
+                let n = self.varint()?;
+                for _ in 0..n.max(0) {
+                    self.string()?;
+                    self.string()?;
+                    if self.flag()? {
+                        self.string()?;
+                    }
+                }
+                for _ in 0..4 {
+                    if self.flag()? {
+                        return Err("skin patch entry".into());
+                    }
+                }
+            }
+            75 => {
+                let n = self.varint()?;
+                for _ in 0..n.max(0) {
+                    if self.varint()? != 0 {
+                        return Err("banner pattern by registry id (the plugin sends direct ones)".into());
+                    }
+                    self.string()?;
+                    self.string()?;
+                    self.varint()?;
+                }
+            }
+            77 => {
+                for _ in 0..4 {
+                    if self.flag()? {
+                        self.varint()?;
+                        self.varint()?;
+                        if (self.varint()?, self.varint()?) != (0, 0) {
+                            return Err("pot sherd with components".into());
+                        }
+                    }
+                }
+            }
+            other => return Err(format!("item component {other} not expected from the plugin")),
+        }
+        Ok(())
+    }
+
+    fn flag(&mut self) -> Result<bool, String> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            b => Err(format!("boolean byte {b}")),
+        }
+    }
+
     fn string(&mut self) -> Result<(), String> {
         let n = usize::try_from(self.varint()?).map_err(|_| "negative string length".to_string())?;
         for _ in 0..n {
@@ -315,6 +441,17 @@ fn expected_type_of(kind: DisplayKind, index: u8) -> Option<i32> {
             match own.iter().find(|(i, _)| *i == index) {
                 Some((_, t)) => Some(*t),
                 // shared fields only (index 23 of a block display is its block state)
+                None if index < bd::DATA_BLOCK_STATE_ID.id.0 => expected_type(index),
+                None => None,
+            }
+        }
+        DisplayKind::Item => {
+            let own = [
+                (idd::DATA_ITEM_STACK_ID.id.0, idd::DATA_ITEM_STACK_ID.r#type.id),
+                (idd::DATA_ITEM_DISPLAY_ID.id.0, idd::DATA_ITEM_DISPLAY_ID.r#type.id),
+            ];
+            match own.iter().find(|(i, _)| *i == index) {
+                Some((_, t)) => Some(*t),
                 None if index < bd::DATA_BLOCK_STATE_ID.id.0 => expected_type(index),
                 None => None,
             }
@@ -401,6 +538,7 @@ pub fn decode_display(bytes: &[u8], kind: DisplayKind) -> Result<BTreeMap<u8, Va
                 other => return Err(format!("index {index}: boolean byte {other}")),
             },
             14 => Value::BlockState(r.varint()?),
+            7 => Value::Item(r.item_stack()?),
             39 => Value::Vec3([r.f32()?, r.f32()?, r.f32()?]),
             40 => Value::Quat([r.f32()?, r.f32()?, r.f32()?, r.f32()?]),
             5 => {
@@ -606,6 +744,10 @@ pub fn apply(entity: &mut TrackedEntity, meta: &BTreeMap<u8, Value>) {
             (i, Value::Byte(b)) if i == td::DATA_STYLE_FLAGS_ID.id.0 && entity.ty == text_display_type() => {
                 entity.style_flags = Some(*b);
             }
+            (i, Value::Item(v)) if i == idd::DATA_ITEM_STACK_ID.id.0 => entity.item = Some(v.clone()),
+            (i, Value::Byte(b)) if i == idd::DATA_ITEM_DISPLAY_ID.id.0 && entity.ty == item_display_type() => {
+                entity.item_context = Some(*b);
+            }
             _ => {}
         }
     }
@@ -694,6 +836,35 @@ mod tests {
         let close = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
         assert!(close(ll, [10.0 + 1.0 + 0.4, 64.5, 20.0 - 2.0]), "{ll:?}");
         assert!(close(right, [-1.0, 0.0, 0.0]) && close(up, [0.0, 1.0, 0.0]) && close(n, [0.0, 0.0, -1.0]));
+    }
+
+    /// The plugin's own item display metadata (a head with a profile) decodes strictly.
+    #[test]
+    fn decodes_the_item_display_metadata_of_the_plugin() {
+        use wiaj_core::preview::content::Profile;
+        use wiaj_core::preview::item_wire::{component, item_stack, profile_component};
+        use wiaj_core::preview::wire::{ItemSpec, item_metadata};
+        let id = wiaj_core::preview::item_ids::item_id("player_head").unwrap();
+        let profile = profile_component(&Profile { name: Some("Alex".into()), id: None, properties: vec![] }).unwrap();
+        let stack = item_stack(id, &[(component::PROFILE, profile)]);
+        let bytes = item_metadata(&ItemSpec {
+            translation: [0.5, 0.5, 0.5],
+            rotation: [0.0, 1.0, 0.0, 0.0],
+            scale: [1.0; 3],
+            brightness: Some(wiaj_core::preview::wire::Light::new(4, 15)),
+            stack: &stack,
+            context: 0,
+        });
+        let m = decode_display(&bytes, DisplayKind::Item).unwrap();
+        let mut e = TrackedEntity::new(1, item_display_type(), Vector3::new(0.0, 0.0, 0.0));
+        apply(&mut e, &m);
+        let item = e.item.clone().unwrap();
+        assert_eq!((item.count, i64::from(item.id)), (1, i64::from(id)));
+        assert_eq!(crate::items::profile_text(item.component(73).unwrap()).as_deref(), Some("Alex"));
+        assert_eq!(e.item_context, Some(0));
+        assert_eq!(e.light(), Some((4, 15)));
+        // the same bytes are not a text display (index 23 is a component there)
+        assert!(decode_display(&bytes, DisplayKind::Text).is_err());
     }
 
     #[test]
