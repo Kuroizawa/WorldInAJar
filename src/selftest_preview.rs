@@ -31,6 +31,7 @@ pub fn check_wire_golden() -> Result<(), String> {
         translation: [0.25, 0.5, 0.75],
         inset_translation: [0.25, 0.5, 0.75],
         scale: [0.5, 0.5, 0.5],
+        light: None,
     };
     let id = 2_000_000_007;
     let [spawn, meta] = virtual_::spawn_packets(id, &data, 0);
@@ -54,6 +55,27 @@ pub fn check_wire_golden() -> Result<(), String> {
     if m.entity_id != id || m.metadata != want {
         return Err(format!("metadata {:02x?} != golden {want:02x?}", m.metadata));
     }
+    // Plan 17: with a brightness override, `10 01 <VarInt>` sits between scale and view range,
+    // and an in-place change carries it before the block state.
+    let lit = EntityData {
+        light: Some(wiaj_core::preview::wire::Light::new(4, 0)),
+        ..data.clone()
+    };
+    let [_, lit_meta] = virtual_::spawn_packets(id, &lit, 0);
+    let ClientboundPacket::CSetEntityMetadata(lm) = lit_meta else {
+        return Err("lit: second packet is not CSetEntityMetadata".into());
+    };
+    let mut want_lit = want.clone();
+    want_lit.splice(31..31, [0x10, 0x01, 0x40]);
+    if lm.metadata != want_lit {
+        return Err(format!("lit metadata {:02x?} != {want_lit:02x?}", lm.metadata));
+    }
+    let ClientboundPacket::CSetEntityMetadata(change) = virtual_::meta_packet(id, &lit, 0) else {
+        return Err("lit: meta packet is not CSetEntityMetadata".into());
+    };
+    if change.metadata != [0x10, 0x01, 0x40, 0x17, 0x0E, 0x01, 0xFF] {
+        return Err(format!("lit change metadata {:02x?}", change.metadata));
+    }
     // The portal face: variant 0 vs 1 only differ in the translation entry.
     let portal = EntityData {
         kind: EntityKind::Portal,
@@ -62,6 +84,7 @@ pub fn check_wire_golden() -> Result<(), String> {
         translation: [0.0, 0.0, 0.601],
         inset_translation: [0.0, 0.0, 0.301],
         scale: [1.0; 3],
+        light: None,
     };
     let ClientboundPacket::CSetEntityMetadata(back) = virtual_::meta_packet(id, &portal, 0) else {
         return Err("meta packet is not CSetEntityMetadata".into());
@@ -248,10 +271,7 @@ pub fn check_incremental() -> Result<(), String> {
     )
     .map_err(|e| format!("record: {e}"))?;
     let samples: Vec<Sample> = (0..2048)
-        .map(|i| Sample {
-            local: [1 + i % 16, i / 256, 1 + (i / 16) % 16],
-            state: stone,
-        })
+        .map(|i| Sample::new([1 + i % 16, i / 256, 1 + (i / 16) % 16], stone))
         .collect();
     let budget = u32::try_from(state::config().performance.packets_per_tick.max(1)).unwrap_or(512);
 
@@ -276,7 +296,7 @@ pub fn check_incremental() -> Result<(), String> {
 
     let result = (|| {
         state::with_preview(|p| {
-            exterior::create_scene(p, &rec, Some(portal));
+            exterior::create_scene(p, &rec, Some(portal), true);
             exterior::enter_viewer(p, jar, viewer, [11.0, 64.0, 24.0]);
             exterior::apply_samples(p, jar, samples.clone());
         });
@@ -304,10 +324,7 @@ pub fn check_incremental() -> Result<(), String> {
         if let Some(s) = next.get_mut(1) {
             s.state = dirt;
         }
-        next.push(Sample {
-            local: [20, 20, 20],
-            state: stone,
-        });
+        next.push(Sample::new([20, 20, 20], stone));
         state::with_preview(|p| exterior::apply_samples(p, jar, next));
         let (ticks, units, outs) = drain_ticks(10)?;
         let removes = outs.iter().filter(|o| matches!(o, Out::Remove(ids) if ids.len() == 1)).count();

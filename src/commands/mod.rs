@@ -90,11 +90,15 @@ pub async fn register_all(context: &Context) -> Result<(), String> {
             .then(CommandNode::literal("outside_drop").execute(selftest::OutsideDropHandler))
             .then(
                 CommandNode::literal("shell")
-                    .execute(selftest::LiveCheckHandler { content: false }),
+                    .execute(selftest::LiveCheckHandler { content: false, light: false }),
             )
             .then(
                 CommandNode::literal("content")
-                    .execute(selftest::LiveCheckHandler { content: true }),
+                    .execute(selftest::LiveCheckHandler { content: true, light: false }),
+            )
+            .then(
+                CommandNode::literal("light_probe")
+                    .execute(selftest::LiveCheckHandler { content: false, light: true }),
             )
             .then(CommandNode::literal("legacy").execute(selftest::LegacyHandler))
             .then(CommandNode::literal("styled_item").execute(selftest::StyledItemHandler))

@@ -4,6 +4,8 @@
 //! calls and can be sliced across ticks by a [`SampleJob`].
 
 use crate::assembly::{Cell, JarAssembly};
+use crate::preview::light::LightGrid;
+use crate::preview::wire::Light;
 use crate::snapshot::{AIR_STATE, Section, Snapshot, StateFacts, local_to_section};
 
 /// One interior block to draw: snapshot-local position (`world - cell min`) and block state id.
@@ -15,6 +17,91 @@ pub struct Sample {
     pub local: [i32; 3],
     /// Runtime block state id.
     pub state: u16,
+    /// Brightness override of the display (Plan 17); `None` = no override (`client` mode).
+    pub light: Option<Light>,
+}
+
+impl Sample {
+    /// A sample without a light value (set by the job's light stage).
+    #[must_use]
+    pub const fn new(local: [i32; 3], state: u16) -> Self {
+        Self { local, state, light: None }
+    }
+}
+
+/// How the miniature is lit (`[preview.lighting]`, Plan 17).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LightMode {
+    /// Light computed per block from the snapshot ([`LightGrid`]).
+    Real,
+    /// One level for every display.
+    Fixed(Light),
+    /// No override: the client lights every display from the light at its position (the Java
+    /// behaviour; an escape hatch).
+    Client,
+}
+
+/// The lighting settings of one scene.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LightPolicy {
+    /// Mode.
+    pub mode: LightMode,
+    /// `preview.lighting.min-block-light`: the block component is at least this (real mode).
+    pub min_block: u8,
+    /// Whether the world the jar stands in has sky light (not the Nether or the End): without it
+    /// the sky component is 0 and only the block light (with its floor) lights the miniature.
+    pub sky: bool,
+}
+
+impl Default for LightPolicy {
+    fn default() -> Self {
+        Self {
+            mode: LightMode::Real,
+            min_block: 4,
+            sky: true,
+        }
+    }
+}
+
+impl LightPolicy {
+    /// The policy of a scene from `[preview.lighting]`; `sky` = the world has sky light
+    /// ([`dimension_has_sky`]).
+    #[must_use]
+    pub fn from_config(cfg: &crate::config::LightingConfig, sky: bool) -> Self {
+        use crate::config::LightingMode as M;
+        let mode = match cfg.mode {
+            M::Real => LightMode::Real,
+            M::Fixed => LightMode::Fixed(Light::new(cfg.fixed_block_light, cfg.fixed_sky_light)),
+            M::Client => LightMode::Client,
+        };
+        Self {
+            mode,
+            min_block: cfg.min_block_light,
+            sky,
+        }
+    }
+
+    /// The override of a display whose computed light is `computed` (`None` = unknown: a room too
+    /// large to flood fill, or no room block next to it, read as the open sky).
+    #[must_use]
+    pub fn finish(&self, computed: Option<Light>) -> Option<Light> {
+        match self.mode {
+            LightMode::Client => None,
+            LightMode::Fixed(l) => Some(l),
+            LightMode::Real => {
+                let l = computed.unwrap_or(Light::new(0, 15));
+                let l = if self.sky { l } else { Light::new(l.block, 0) };
+                Some(l.with_block_floor(self.min_block))
+            }
+        }
+    }
+}
+
+/// Whether a dimension type (`minecraft:the_nether`, ...) has sky light: every dimension except
+/// the Nether and the End (custom dimensions are assumed to be overworld-like).
+#[must_use]
+pub fn dimension_has_sky(dimension: &str) -> bool {
+    !matches!(dimension, "minecraft:the_nether" | "minecraft:the_end")
 }
 
 /// Coordinate ranges of one assembly cell (`min` inclusive, `max` exclusive).
@@ -67,6 +154,10 @@ pub struct SampleJob {
     missing: bool,
     last_work: u32,
     snapshot_version: u64,
+    assembly: JarAssembly,
+    policy: LightPolicy,
+    grid: Option<LightGrid>,
+    lit: bool,
 }
 
 impl SampleJob {
@@ -76,6 +167,19 @@ impl SampleJob {
     /// snapshot's current version to know the result may be stale.
     #[must_use]
     pub fn new(assembly: &JarAssembly, scale: i32, maximum: usize, snapshot_version: u64) -> Self {
+        Self::with_light(assembly, scale, maximum, snapshot_version, LightPolicy::default())
+    }
+
+    /// [`SampleJob::new`] with the lighting settings of the scene: after sampling, the job runs a
+    /// light stage ([`LightGrid`] in [`LightMode::Real`]) and sets [`Sample::light`].
+    #[must_use]
+    pub fn with_light(
+        assembly: &JarAssembly,
+        scale: i32,
+        maximum: usize,
+        snapshot_version: u64,
+        policy: LightPolicy,
+    ) -> Self {
         let mut cells: Vec<Cell> = assembly.cells().to_vec();
         cells.sort_by_key(|c| (c.y, c.x, c.z));
         Self {
@@ -90,13 +194,17 @@ impl SampleJob {
             missing: false,
             last_work: 0,
             snapshot_version,
+            assembly: assembly.clone(),
+            policy,
+            grid: None,
+            lit: false,
         }
     }
 
-    /// Whether the job has produced its final result.
+    /// Whether the job has produced its final result (samples and their light).
     #[must_use]
     pub const fn is_done(&self) -> bool {
-        self.done
+        self.done && self.lit
     }
 
     /// Snapshot version the job was created for.
@@ -130,8 +238,55 @@ impl SampleJob {
         self.out
     }
 
-    /// Advances the job by at most `max_work` units. Returns `true` when it is done.
+    /// Advances the job by at most `max_work` units (sampling, then the light stage). Returns
+    /// `true` when it is done.
     pub fn step(&mut self, snapshot: &Snapshot, facts: &StateFacts, max_work: u32) -> bool {
+        if !self.done {
+            self.sample_step(snapshot, facts, max_work);
+            if !self.done {
+                return false;
+            }
+            if self.last_work >= max_work {
+                return self.is_done() || self.light_trivially(); // the light stage starts next call
+            }
+        }
+        if !self.lit {
+            let left = max_work.saturating_sub(self.last_work).max(1);
+            self.light_step(snapshot, facts, left);
+        }
+        self.is_done()
+    }
+
+    /// Finishes the light stage at once when it needs no flood fill (`fixed`, `client`, nothing
+    /// sampled). Returns whether the job is done.
+    fn light_trivially(&mut self) -> bool {
+        if !self.lit && (self.policy.mode != LightMode::Real || self.out.is_empty()) {
+            let policy = self.policy;
+            for s in &mut self.out {
+                s.light = policy.finish(None);
+            }
+            self.lit = true;
+        }
+        self.is_done()
+    }
+
+    fn light_step(&mut self, snapshot: &Snapshot, facts: &StateFacts, max_work: u32) {
+        if self.light_trivially() {
+            return;
+        }
+        let grid = self.grid.get_or_insert_with(|| LightGrid::new(&self.assembly, self.scale));
+        if !grid.step(snapshot, facts, max_work) {
+            return;
+        }
+        let policy = self.policy;
+        for s in &mut self.out {
+            s.light = policy.finish(grid.face_light(s.local));
+        }
+        self.grid = None;
+        self.lit = true;
+    }
+
+    fn sample_step(&mut self, snapshot: &Snapshot, facts: &StateFacts, max_work: u32) {
         let mut work: u32 = 0;
         while !self.done {
             if work > 0 && work.saturating_add(2) > max_work {
@@ -196,7 +351,6 @@ impl SampleJob {
             }
         }
         self.last_work = work;
-        self.done
     }
 
     /// Notes a missing-facts state and returns whether `state` is drawn.
@@ -236,10 +390,7 @@ impl SampleJob {
         }
         *work = work.saturating_add(1);
         if self.exposed(snapshot, facts, x, y, z) {
-            self.out.push(Sample {
-                local: [x, y, z],
-                state,
-            });
+            self.out.push(Sample::new([x, y, z], state));
             if self.out.len() >= self.maximum {
                 self.done = true;
             }
@@ -441,6 +592,74 @@ mod tests {
         );
         let got = sample_interior(&snap, &a, 4, &facts(), 100);
         assert_eq!(locals(&got), vec![[0, 1, 1], [3, 1, 1], [4, 1, 1], [7, 1, 1]]);
+    }
+
+    #[test]
+    fn policy_from_config_and_dimensions() {
+        use crate::config::{LightingConfig, LightingMode as M};
+        let cfg = LightingConfig::default();
+        assert_eq!(LightPolicy::from_config(&cfg, true), LightPolicy::default());
+        let fixed = LightingConfig { mode: M::Fixed, fixed_block_light: 9, fixed_sky_light: 2, ..cfg.clone() };
+        assert_eq!(LightPolicy::from_config(&fixed, false).finish(None), Some(Light::new(9, 2)));
+        let client = LightingConfig { mode: M::Client, ..cfg };
+        assert_eq!(LightPolicy::from_config(&client, true).finish(Some(Light::FULL)), None);
+        assert!(dimension_has_sky("minecraft:overworld"));
+        assert!(dimension_has_sky("custom:sky_islands"));
+        assert!(!dimension_has_sky("minecraft:the_nether"));
+        assert!(!dimension_has_sky("minecraft:the_end"));
+    }
+
+    /// Plan 17: the light stage sets every sample's override from the snapshot.
+    #[test]
+    fn samples_carry_the_light_of_their_room() {
+        const TORCH: u16 = 7;
+        let mut f = facts();
+        f.record_preview(TORCH, false, true);
+        f.record_light(TORCH, 14, 0);
+        f.record_light(STONE, 0, 15);
+        f.record_light(DIRT, 0, 15);
+        let a = JarAssembly::single();
+        // A closed stone box (walls, floor and roof are the outer layers of the room) with a torch
+        // and a dirt block three blocks east of it.
+        let mut blocks: Vec<([i32; 3], u16)> = Vec::new();
+        for a in 0..8 {
+            for b in 0..8 {
+                blocks.push(([a, 7, b], STONE));
+                blocks.push(([a, 0, b], STONE));
+                blocks.push(([0, a, b], STONE));
+                blocks.push(([7, a, b], STONE));
+                blocks.push(([a, b, 0], STONE));
+                blocks.push(([a, b, 7], STONE));
+            }
+        }
+        blocks.push(([2, 1, 2], TORCH));
+        blocks.push(([5, 1, 2], DIRT));
+        let snap = snap_with(8, &blocks);
+        let light_of = |policy: LightPolicy, p: [i32; 3]| {
+            let mut job = SampleJob::with_light(&a, 8, 4096, snap.version(), policy);
+            while !job.step(&snap, &f, 5) {}
+            job.samples().iter().find(|s| s.local == p).and_then(|s| s.light)
+        };
+        let real = LightPolicy { mode: LightMode::Real, min_block: 0, sky: true };
+        // the torch: its own light; the dirt: its west face is two steps from the torch.
+        assert_eq!(light_of(real, [2, 1, 2]), Some(Light::new(14, 0)));
+        assert_eq!(light_of(real, [5, 1, 2]), Some(Light::new(12, 0)), "its west face, two steps away");
+        // the roof: its top face looks at the open sky (shell side), its bottom face at the
+        // torch-lit room: the display takes the brightest of both, per component
+        assert_eq!(light_of(real, [3, 7, 3]), Some(Light::new(7, 15)));
+        // a corner of the box only faces the shell
+        assert_eq!(light_of(real, [7, 7, 7]), Some(Light::new(0, 15)));
+        let floor = LightPolicy { min_block: 4, ..real };
+        assert_eq!(light_of(floor, [5, 1, 2]), Some(Light::new(12, 0)));
+        assert_eq!(light_of(floor, [7, 7, 7]), Some(Light::new(4, 15)), "dark but not black");
+        // Nether / End: no sky component.
+        let nether = LightPolicy { sky: false, ..floor };
+        assert_eq!(light_of(nether, [7, 7, 7]), Some(Light::new(4, 0)));
+        // fixed and client
+        let fixed = LightPolicy { mode: LightMode::Fixed(Light::new(15, 15)), ..real };
+        assert_eq!(light_of(fixed, [5, 1, 2]), Some(Light::FULL));
+        let client = LightPolicy { mode: LightMode::Client, ..real };
+        assert_eq!(light_of(client, [5, 1, 2]), None);
     }
 
     #[test]

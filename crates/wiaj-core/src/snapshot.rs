@@ -149,6 +149,10 @@ pub struct StateFacts {
     /// spec04 §8.6 `renderable(.., includeGlass = true)`: not air, not `minecraft:barrier`, not
     /// `minecraft:structure_void` (glass **is** drawn; Plan 10 A1).
     pub renderable_interior: BitVec,
+    /// Light facts per state id (Plan 17): `luminance | opacity << 4` (both `0..=15`) of the host's
+    /// `block-state` record, recorded with the preview facts. Unknown states read as `0` (no light,
+    /// transparent).
+    pub light: Vec<u8>,
 }
 
 impl StateFacts {
@@ -222,6 +226,32 @@ impl StateFacts {
     #[inline]
     pub fn record_renderable_interior(&mut self, state_id: u16, renderable: bool) {
         self.renderable_interior.set(usize::from(state_id), renderable);
+    }
+
+    /// Records the light facts of `state_id`: emitted light and light opacity, each clamped to
+    /// `0..=15` (Plan 17).
+    pub fn record_light(&mut self, state_id: u16, luminance: u8, opacity: u8) {
+        let idx = usize::from(state_id);
+        if idx >= self.light.len() {
+            self.light.resize(idx.saturating_add(1), 0);
+        }
+        if let Some(slot) = self.light.get_mut(idx) {
+            *slot = luminance.min(15) | (opacity.min(15) << 4);
+        }
+    }
+
+    /// Light emitted by `state_id` (`0` when unknown).
+    #[inline]
+    #[must_use]
+    pub fn luminance(&self, state_id: u16) -> u8 {
+        self.light.get(usize::from(state_id)).map_or(0, |b| b & 15)
+    }
+
+    /// Light opacity of `state_id` (`0` when unknown).
+    #[inline]
+    #[must_use]
+    pub fn opacity(&self, state_id: u16) -> u8 {
+        self.light.get(usize::from(state_id)).map_or(0, |b| b >> 4)
     }
 
     /// Records the preview facts for `state_id` (Plan 09 A1).

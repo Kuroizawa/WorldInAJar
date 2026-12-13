@@ -18,7 +18,7 @@ use tracing::debug;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::preview::Out;
 use wiaj_core::preview::wire::{
-    self, BlockDisplaySpec, block_display_metadata, block_display_spawn, block_state_metadata,
+    self, BlockDisplaySpec, Light, block_change_metadata, block_display_metadata, block_display_spawn,
     translation_metadata,
 };
 
@@ -62,6 +62,8 @@ pub struct EntityData {
     pub inset_translation: [f32; 3],
     /// Scale.
     pub scale: [f32; 3],
+    /// Brightness override (Plan 17); `None` = the client's light at `pos`.
+    pub light: Option<Light>,
 }
 
 impl EntityData {
@@ -78,6 +80,7 @@ impl EntityData {
             state: self.state,
             translation,
             scale: self.scale,
+            brightness: self.light,
         }
     }
 
@@ -130,7 +133,7 @@ pub fn spawn_packets(id: i32, data: &EntityData, variant: u8) -> [ClientboundPac
 #[must_use]
 pub fn meta_packet(id: i32, data: &EntityData, variant: u8) -> ClientboundPacket {
     let metadata = match data.kind {
-        EntityKind::Block => block_state_metadata(data.state),
+        EntityKind::Block => block_change_metadata(data.state, data.light),
         EntityKind::Portal => translation_metadata(data.spec(variant).translation),
     };
     ClientboundPacket::CSetEntityMetadata(CSetEntityMetadata {

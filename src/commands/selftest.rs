@@ -94,6 +94,8 @@ impl CommandHandler for OutsideDropHandler {
 /// `/jar selftest shell|content`: live-world checks of the cell the admin stands in (bot scenarios).
 pub struct LiveCheckHandler {
     pub content: bool,
+    /// `/jar selftest light_probe` instead of a shell/content check.
+    pub light: bool,
 }
 
 impl CommandHandler for LiveCheckHandler {
@@ -111,7 +113,9 @@ impl CommandHandler for LiveCheckHandler {
             text::send_sender(&sender, msg::PLAYERS_ONLY);
             return Ok(1);
         };
-        if self.content {
+        if self.light {
+            crate::selftest_shell::run_light_probe(&server, &player);
+        } else if self.content {
             crate::selftest_shell::run_content(&server, &player);
         } else {
             crate::selftest_shell::run_shell(&server, &player);

@@ -121,6 +121,24 @@ block-update-ticks = 1
 # periodic full rescan is needed.
 block-refresh-ticks = 100
 
+# Light of the previews (the miniature in a jar and the outside world seen from inside). Every
+# preview block carries its own light level, so a preview is never black because of what stands at
+# one spot.
+[preview.lighting]
+# real: each block gets the light of the block it shows (the miniature: computed from the jar's
+# contents, a torch inside glows; the outside view: the light of the outside world). The sky part
+# still follows the time of day and the weather on the client.
+# fixed: one level for every preview block (fixed-block-light / fixed-sky-light).
+# client: no override, the client lights a whole preview from the light at one point (the
+# behaviour before 1.4.0; a block placed on that point turns the preview black).
+mode = "real"
+# Lowest block light of a preview block in real mode (0-15): dark rooms, caves, the Nether and the
+# End stay readable.
+min-block-light = 4
+# Levels used by mode = "fixed" (0-15).
+fixed-block-light = 15
+fixed-sky-light = 15
+
 [preview.exterior]
 enabled = true
 # Only players in the jar's outside world and within this distance receive virtual entity packets.
@@ -401,6 +419,44 @@ pub struct PreviewConfig {
     pub interior: InteriorPreviewConfig,
     /// `[preview.markers]` subsection (port-only).
     pub markers: MarkerPreviewConfig,
+    /// `[preview.lighting]` subsection (Plan 17, port-only).
+    pub lighting: LightingConfig,
+}
+
+/// `preview.lighting.mode` (Plan 17).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum LightingMode {
+    /// Light per block from the real world / the jar's contents.
+    #[default]
+    Real,
+    /// One fixed level for every preview block.
+    Fixed,
+    /// No brightness override (the behaviour before 1.4.0).
+    Client,
+}
+
+/// `[preview.lighting]` configuration section (Plan 17, port-only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LightingConfig {
+    /// `mode`, default `real`.
+    pub mode: LightingMode,
+    /// `min-block-light`, default `4`, clamped `0..=15`.
+    pub min_block_light: u8,
+    /// `fixed-block-light`, default `15`, clamped `0..=15`.
+    pub fixed_block_light: u8,
+    /// `fixed-sky-light`, default `15`, clamped `0..=15`.
+    pub fixed_sky_light: u8,
+}
+
+impl Default for LightingConfig {
+    fn default() -> Self {
+        Self {
+            mode: LightingMode::Real,
+            min_block_light: 4,
+            fixed_block_light: 15,
+            fixed_sky_light: 15,
+        }
+    }
 }
 
 impl Default for PreviewConfig {
@@ -412,6 +468,7 @@ impl Default for PreviewConfig {
             exterior: ExteriorPreviewConfig::default(),
             interior: InteriorPreviewConfig::default(),
             markers: MarkerPreviewConfig::default(),
+            lighting: LightingConfig::default(),
         }
     }
 }
@@ -943,6 +1000,11 @@ fn parse_preview(
                     parse_preview_markers(sub, &mut out.markers, warnings);
                 }
             }
+            "lighting" => {
+                if let Some(sub) = expect_table(v, "preview.lighting", warnings) {
+                    parse_preview_lighting(sub, &mut out.lighting, warnings);
+                }
+            }
             other => warnings.push(format!("Unknown config key 'preview.{other}'; ignoring.")),
         }
     }
@@ -1077,6 +1139,48 @@ fn parse_occlusion(tbl: &Table, out: &mut OcclusionConfig, warnings: &mut Vec<St
             }
             other => warnings.push(format!(
                 "Unknown config key 'preview.interior.occlusion.{other}'; ignoring."
+            )),
+        }
+    }
+}
+
+fn parse_light_level(val: &Value, path: &str, default: u8, warnings: &mut Vec<String>) -> u8 {
+    let raw = parse_i32(val, path, i32::from(default), warnings);
+    u8::try_from(raw.clamp(0, 15)).unwrap_or(default)
+}
+
+fn parse_preview_lighting(tbl: &Table, out: &mut LightingConfig, warnings: &mut Vec<String>) {
+    let def = LightingConfig::default();
+    for (k, v) in tbl {
+        match k.as_str() {
+            "mode" => {
+                let raw = parse_string(v, "preview.lighting.mode", "real", warnings);
+                out.mode = match raw.trim().to_ascii_lowercase().as_str() {
+                    "real" => LightingMode::Real,
+                    "fixed" => LightingMode::Fixed,
+                    "client" => LightingMode::Client,
+                    other => {
+                        warnings.push(format!(
+                            "Unknown preview.lighting.mode '{other}' (real, fixed, client); using 'real'."
+                        ));
+                        def.mode
+                    }
+                };
+            }
+            "min-block-light" => {
+                out.min_block_light =
+                    parse_light_level(v, "preview.lighting.min-block-light", def.min_block_light, warnings);
+            }
+            "fixed-block-light" => {
+                out.fixed_block_light =
+                    parse_light_level(v, "preview.lighting.fixed-block-light", def.fixed_block_light, warnings);
+            }
+            "fixed-sky-light" => {
+                out.fixed_sky_light =
+                    parse_light_level(v, "preview.lighting.fixed-sky-light", def.fixed_sky_light, warnings);
+            }
+            other => warnings.push(format!(
+                "Unknown config key 'preview.lighting.{other}'; ignoring."
             )),
         }
     }
@@ -1554,6 +1658,30 @@ viewer-scan-ticks = 99
         let (bad, w) = Config::from_toml("[performance]\noutside-cache-mb = \"x\"\n").unwrap();
         assert_eq!(bad.performance.outside_cache_mb, 32);
         assert!(!w.is_empty());
+    }
+
+    /// Plan 17: `[preview.lighting]` defaults, clamps, modes, and a file without the section.
+    #[test]
+    fn lighting_defaults_clamps_and_warnings() {
+        let (cfg, w) = Config::from_toml("").unwrap();
+        assert!(w.is_empty());
+        assert_eq!(cfg.preview.lighting, LightingConfig::default());
+        assert_eq!(cfg.preview.lighting.mode, LightingMode::Real);
+        assert_eq!(cfg.preview.lighting.min_block_light, 4);
+        let (cfg, w) = Config::from_toml(
+            "[preview.lighting]\nmode = \"FIXED\"\nmin-block-light = 99\nfixed-block-light = -3\nfixed-sky-light = 7\n",
+        )
+        .unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(cfg.preview.lighting.mode, LightingMode::Fixed);
+        assert_eq!(cfg.preview.lighting.min_block_light, 15);
+        assert_eq!(cfg.preview.lighting.fixed_block_light, 0);
+        assert_eq!(cfg.preview.lighting.fixed_sky_light, 7);
+        let (cfg, w) = Config::from_toml("[preview.lighting]\nmode = \"dark\"\nbogus = 1\n").unwrap();
+        assert_eq!(cfg.preview.lighting.mode, LightingMode::Real);
+        assert_eq!(w.len(), 2, "{w:?}");
+        let (cfg, _) = Config::from_toml("[preview.lighting]\nmode = \"client\"\n").unwrap();
+        assert_eq!(cfg.preview.lighting.mode, LightingMode::Client);
     }
 
     #[test]

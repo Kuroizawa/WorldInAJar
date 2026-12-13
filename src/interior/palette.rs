@@ -201,6 +201,8 @@ const UNDRAWN_INTERIOR_BLOCKS: [&str; 2] = ["barrier", "structure_void"];
 ///   cubes that do not occlude. `is-solid-block` (the redstone-conductor flag) is *not* used: it is
 ///   true for the barrier, which would make a solid jar look hollow.
 /// * `renderable_exterior` = not `is-air` and `block-name` not in [`UNDRAWN_BLOCKS`].
+/// * light facts (Plan 17): `luminance` and `opacity` of the same record, for the miniature's
+///   light ([`wiaj_core::preview::light::LightGrid`]).
 ///
 /// A state the host does not know (`None`) is recorded as neither occluding nor drawn.
 pub fn ensure_preview_facts(states: &[u16]) -> u32 {
@@ -214,21 +216,24 @@ pub fn ensure_preview_facts(states: &[u16]) -> u32 {
             continue;
         }
         // Host lookup strictly outside any lock.
-        let (occluding, renderable, renderable_interior) = match world::get_block_state_by_id(state_id) {
+        let (occluding, renderable, renderable_interior, luminance, opacity) = match world::get_block_state_by_id(state_id) {
             Some(bs) => {
                 let name = bs.block_name.strip_prefix("minecraft:").unwrap_or(&bs.block_name);
                 (
                     bs.is_full_cube && bs.opacity >= 15,
                     !bs.is_air && !UNDRAWN_BLOCKS.contains(&name),
                     !bs.is_air && !UNDRAWN_INTERIOR_BLOCKS.contains(&name),
+                    bs.luminance,
+                    bs.opacity,
                 )
             }
-            None => (false, false, false),
+            None => (false, false, false, 0, 0),
         };
         calls = calls.saturating_add(1);
         state::with_palette(|p| {
             p.facts.record_preview(state_id, occluding, renderable);
             p.facts.record_renderable_interior(state_id, renderable_interior);
+            p.facts.record_light(state_id, luminance, opacity);
         });
     }
     calls

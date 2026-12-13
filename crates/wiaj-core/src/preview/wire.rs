@@ -371,6 +371,8 @@ pub struct BlockDisplaySpec {
     pub translation: [f32; 3],
     /// Scale.
     pub scale: [f32; 3],
+    /// Brightness override (Plan 17); `None` = the client's light at `pos` (Java behaviour).
+    pub brightness: Option<Light>,
 }
 
 /// Fields of the *Add Entity* packet (`CSpawnEntity` of the plugin API).
@@ -422,9 +424,10 @@ pub fn block_display_spawn(id: i32, pos: [f64; 3]) -> SpawnFields {
 ///
 /// Java sends every synched field (`packAll`); the visible result is identical. Compared with the
 /// defaults (spec04 §10.2): no gravity `true` (default `false`) is sent, translation only when it
-/// is not `0,0,0`, scale only when it is not `1,1,1`, view range `128` (default `1`), block state
-/// always. Left/right rotation (identity), billboard (fixed), brightness (-1), interpolation
-/// durations (0), shadow radius (0), width/height (0) and glow colour (-1) are defaults.
+/// is not `0,0,0`, scale only when it is not `1,1,1`, the brightness override when the spec has
+/// one (Plan 17; Java never sent it), view range `128` (default `1`), block state always.
+/// Left/right rotation (identity), billboard (fixed), interpolation durations (0), shadow radius
+/// (0), width/height (0) and glow colour (-1) are defaults.
 #[must_use]
 pub fn block_display_metadata(spec: &BlockDisplaySpec) -> Vec<u8> {
     let mut w = MetaWriter::new().boolean(index::NO_GRAVITY, true);
@@ -433,6 +436,9 @@ pub fn block_display_metadata(spec: &BlockDisplaySpec) -> Vec<u8> {
     }
     if spec.scale != [1.0; 3] {
         w = w.vector3(index::SCALE, spec.scale);
+    }
+    if let Some(light) = spec.brightness {
+        w = w.int(index::BRIGHTNESS, light.packed());
     }
     w.float(index::VIEW_RANGE, VIEW_RANGE)
         .block_state(index::BLOCK_STATE, spec.state)
@@ -443,6 +449,18 @@ pub fn block_display_metadata(spec: &BlockDisplaySpec) -> Vec<u8> {
 #[must_use]
 pub fn block_state_metadata(state: u16) -> Vec<u8> {
     MetaWriter::new().block_state(index::BLOCK_STATE, state).finish()
+}
+
+/// Metadata of an in-place change of a display's block and light (Plan 17): the brightness
+/// override when there is one, then the block state. A light-only change is sent the same way
+/// (the state entry is a few bytes and keeps one code path).
+#[must_use]
+pub fn block_change_metadata(state: u16, light: Option<Light>) -> Vec<u8> {
+    let mut w = MetaWriter::new();
+    if let Some(l) = light {
+        w = w.int(index::BRIGHTNESS, l.packed());
+    }
+    w.block_state(index::BLOCK_STATE, state).finish()
 }
 
 /// Metadata of an in-place translation change (the portal face flipping sides).
@@ -467,6 +485,7 @@ mod tests {
             state: 1,
             translation: [0.25, 0.5, 0.75],
             scale: [0.5, 0.5, 0.5],
+            brightness: None,
         };
         let want: Vec<u8> = vec![
             0x05, 0x08, 0x01, //
@@ -486,11 +505,23 @@ mod tests {
             state: 5534, // VarInt 0x9E 0x2B
             translation: [0.0; 3],
             scale: [1.0; 3],
+            brightness: None,
         };
         assert_eq!(
             block_display_metadata(&spec),
             vec![0x05, 0x08, 0x01, 0x11, 0x03, 0x43, 0, 0, 0, 0x17, 0x0E, 0x9E, 0x2B, 0xFF]
         );
+        // With an override: `10 01 <VarInt>` between scale and view range.
+        let lit = BlockDisplaySpec {
+            brightness: Some(Light::new(4, 0)),
+            ..spec
+        };
+        assert_eq!(
+            block_display_metadata(&lit),
+            vec![0x05, 0x08, 0x01, 0x10, 0x01, 0x40, 0x11, 0x03, 0x43, 0, 0, 0, 0x17, 0x0E, 0x9E, 0x2B, 0xFF]
+        );
+        assert_eq!(block_change_metadata(1, Some(Light::FULL)), vec![0x10, 0x01, 0xF0, 0x81, 0xC0, 0x07, 0x17, 0x0E, 0x01, 0xFF]);
+        assert_eq!(block_change_metadata(1, None), block_state_metadata(1));
     }
 
     #[test]

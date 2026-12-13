@@ -170,7 +170,7 @@ mod tests {
     #[test]
     fn exterior_transform_matches_the_java_formula() {
         // scale 4 -> unit 0.25; block (1, 2, 3): spec04 §11.1.
-        let (t, s) = exterior_block_transform(&Sample { local: [1, 2, 3], state: 1 }, 4);
+        let (t, s) = exterior_block_transform(&Sample::new([1, 2, 3], 1), 4);
         let e = 0.0005_f32;
         assert_eq!(t, [-0.5 + 0.25 + e, 0.5 + e, -0.5 + 0.75 + e]);
         assert_eq!(s, [0.25 - 2.0 * e; 3]);
@@ -179,7 +179,7 @@ mod tests {
         assert!((origin_x + t[0] - (1.0 / 4.0 + e)).abs() < 1e-6);
         assert!((s[0] - (0.25 - 0.001)).abs() < 1e-6);
         // scale 1: unit 1 -> a full-size block shrunk by 2e.
-        let (t1, s1) = exterior_block_transform(&Sample { local: [1, 0, 1], state: 1 }, 1);
+        let (t1, s1) = exterior_block_transform(&Sample::new([1, 0, 1], 1), 1);
         assert_eq!(t1, [0.5 + e, e, 0.5 + e]);
         assert_eq!(s1, [1.0 - 2.0 * e; 3]);
     }

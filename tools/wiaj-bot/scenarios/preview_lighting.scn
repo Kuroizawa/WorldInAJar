@@ -1,5 +1,9 @@
 # Plan 17: preview lighting.
 #
+# Phase 2 (miniature in the jar): every miniature block carries the light its real block has
+# inside the jar (sky through the open room, block light from a torch inside), independent of
+# what stands around the jar block outside.
+#
 # Phase 1 (proof of the cause): every display of the interior view (the outside world seen from
 # inside a jar) is lit by the client from the light at one point, the cell centre; a block placed
 # on that point turns the whole view black. The displays carry no brightness override.
@@ -34,6 +38,15 @@ wait 10t
 expect_display_block gold_block == 1 5s
 print_state
 
+# --- what light the server gives the inside of a jar (plan 17 §2.4): the values are in the log
+cmd jar selftest light_probe
+expect_log "light_probe feet=" 5s
+expect_log "light_probe centre="
+expect_log "light_probe top="
+expect_log "light_probe floor="
+expect_log "light_probe above_shell="
+expect_log "light_probe below_shell="
+
 # --- the reported case: a block on the light point of every display (the cell centre)
 cmd fill ~-1 ~15 ~-16 ~1 ~17 ~-13 minecraft:stone
 wait 2s
@@ -42,3 +55,47 @@ wait 2s
 expect_display_light * set == 0
 expect_display_light gold_block unset == 1
 expect_display_light glass unset == 5
+
+# --- phase 2: build inside, next to a torch and far from it
+cmd setblock ~-4 ~ ~-4 minecraft:emerald_block
+wait 3t
+cmd setblock ~-3 ~ ~-4 minecraft:torch
+wait 3t
+cmd setblock ~6 ~ ~-20 minecraft:diamond_block
+wait 30t
+cmd jar exit
+expect_world_change
+expect_near $outside:0,0,0 3 5s
+move $outside:0,0,0
+expect_display_block emerald_block == 1 5s
+expect_display_block diamond_block == 1 5s
+# every display of the miniature carries an override (the portal face too)
+expect_display_light * unset == 0 5s
+# next to the torch (luminance 14): the face towards the torch gets 14; open room: sky 15
+expect_display_light emerald_block block==14 == 1
+expect_display_light emerald_block sky==15 == 1
+# far from it: the configured floor (min-block-light = 4)
+expect_display_light diamond_block block==4 == 1
+expect_display_light diamond_block sky==15 == 1
+
+# --- a roof over the jar block in the real world changes nothing (the old point light went dark)
+cmd setblock ~ ~1 ~-2 minecraft:stone
+wait 10t
+cmd setblock ~ ~2 ~-2 minecraft:stone
+wait 2s
+expect_display_light * unset == 0
+expect_display_light emerald_block block==14 == 1
+expect_display_light diamond_block sky==15 == 1
+
+# --- the torch goes: the miniature block next to it falls back to the floor
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+cmd setblock ~-3 ~ ~-4 minecraft:air
+wait 30t
+cmd jar exit
+expect_world_change
+move $outside:0,0,0
+expect_display_block emerald_block == 1 5s
+expect_display_light emerald_block block==4 == 1 5s
+expect_display_light * unset == 0

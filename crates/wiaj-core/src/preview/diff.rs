@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::preview::sample::Sample;
+use crate::preview::wire::Light;
 
 /// What must change on the client to turn `old` into `new`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -15,7 +16,7 @@ pub struct Diff {
     pub remove: Vec<[i32; 3]>,
     /// Samples that are newly drawn (in `new` order).
     pub add: Vec<Sample>,
-    /// Samples drawn before and now with another block state (in `new` order).
+    /// Samples drawn before and now with another block state or another light (in `new` order).
     pub change: Vec<Sample>,
 }
 
@@ -33,7 +34,7 @@ impl Diff {
 /// `remove` (the cap follows from the sampling order, so the lists are directly comparable).
 #[must_use]
 pub fn diff(old: &[Sample], new: &[Sample]) -> Diff {
-    let old_map: HashMap<[i32; 3], u16> = old.iter().map(|s| (s.local, s.state)).collect();
+    let old_map: HashMap<[i32; 3], (u16, Option<Light>)> = old.iter().map(|s| (s.local, (s.state, s.light))).collect();
     let new_keys: HashSet<[i32; 3]> = new.iter().map(|s| s.local).collect();
     let mut out = Diff::default();
     for s in old {
@@ -44,7 +45,7 @@ pub fn diff(old: &[Sample], new: &[Sample]) -> Diff {
     for s in new {
         match old_map.get(&s.local) {
             None => out.add.push(*s),
-            Some(&state) if state != s.state => out.change.push(*s),
+            Some(&(state, light)) if state != s.state || light != s.light => out.change.push(*s),
             Some(_) => {}
         }
     }
@@ -56,7 +57,19 @@ mod tests {
     use super::*;
 
     fn s(x: i32, y: i32, z: i32, state: u16) -> Sample {
-        Sample { local: [x, y, z], state }
+        Sample::new([x, y, z], state)
+    }
+
+    #[test]
+    fn a_light_only_change_is_a_change() {
+        let mut lit = s(2, 0, 1, 2);
+        lit.light = Some(Light::new(14, 15));
+        let mut dark = lit;
+        dark.light = Some(Light::new(4, 0));
+        let d = diff(&[lit], &[dark]);
+        assert_eq!(d.change, vec![dark]);
+        assert!(d.add.is_empty() && d.remove.is_empty());
+        assert!(diff(&[lit], &[lit]).is_empty());
     }
 
     #[test]

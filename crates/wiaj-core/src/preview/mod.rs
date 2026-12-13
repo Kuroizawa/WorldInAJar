@@ -23,6 +23,7 @@ pub mod diff;
 pub mod ids;
 pub mod interior;
 pub mod layer;
+pub mod light;
 pub mod mirror;
 pub mod outbox;
 pub mod outside_cache;
@@ -36,7 +37,7 @@ pub use diff::{Diff, diff};
 pub use ids::{IdAllocator, VIRTUAL_ID_BASE, is_virtual};
 pub use layer::{Layer, Out};
 pub use outbox::{Outbox, Packet};
-pub use sample::{Sample, SampleJob, sample_interior, unknown_states};
+pub use sample::{LightMode, LightPolicy, Sample, SampleJob, dimension_has_sky, sample_interior, unknown_states};
 pub use transform::{
     BACK_PORTAL_INWARD, EXTERIOR_EPSILON, FRONT_PORTAL_INWARD, exterior_block_transform,
     exterior_origin, on_portal_side, portal_axis, portal_origin, portal_transform,

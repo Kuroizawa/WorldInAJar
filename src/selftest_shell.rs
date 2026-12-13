@@ -278,3 +278,39 @@ pub fn check_materialize_idle() -> Result<(), String> {
         Err("the materialization phase has queued work although the check runs from the console".to_owned())
     }
 }
+
+/// `/jar selftest light_probe`: logs the server's sky and block light inside the cell the player
+/// is in (feet, cell centre, just under the cap, the top of the room and just above the shell),
+/// so a scenario can tell what light the interior world gives a jar's room (plan 17 §2.4). Every
+/// value is a `SELFTEST INFO light_probe <where>=<block>/<sky>` log line.
+pub fn run_light_probe(server: &Server, player: &pumpkin_plugin_api::Player) {
+    let Some(jar) = interior::sync_player_now(server, player) else {
+        fail("light_probe", "the player is not inside a jar");
+        return;
+    };
+    let Some(world) = crate::worlds::by_key(server, &interior::world_name()) else {
+        fail("light_probe", "interior world unavailable");
+        return;
+    };
+    let geo = geo_of(&jar);
+    let (bmin, bmax) = geo.block_bounds();
+    let p = player.get_position();
+    #[allow(clippy::cast_possible_truncation)]
+    let feet = [p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32];
+    let mid = |a: i32, b: i32| a + (b - a) / 2;
+    let centre = [mid(bmin[0], bmax[0]), mid(bmin[1], bmax[1]), mid(bmin[2], bmax[2])];
+    let points = [
+        ("feet", feet),
+        ("centre", centre),
+        ("top", [centre[0], bmax[1], centre[2]]),
+        ("floor", [centre[0], bmin[1], centre[2]]),
+        ("above_shell", [centre[0], bmax[1].saturating_add(2), centre[2]]),
+        ("below_shell", [centre[0], bmin[1].saturating_sub(2), centre[2]]),
+    ];
+    for (name, [x, y, z]) in points {
+        let pos = BlockPos { x, y, z };
+        let block = world.get_block_light(pos);
+        let sky = world.get_sky_light(pos);
+        info!("SELFTEST INFO light_probe {name}={block}/{sky} at {x} {y} {z}");
+    }
+}

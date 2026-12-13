@@ -217,6 +217,7 @@ fn entity_of(s: &InScene, item: &InteriorItem) -> EntityData {
         translation: item.translation,
         inset_translation: item.translation,
         scale: item.scale,
+        light: None,
     }
 }
 

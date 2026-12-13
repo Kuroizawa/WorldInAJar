@@ -17,10 +17,11 @@ use wiaj_core::face::Face;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::preview::transform::portal_transform;
 use wiaj_core::preview::viewer::chunk_of;
+use wiaj_core::preview::wire::Light;
 use wiaj_core::preview::{
-    BACK_PORTAL_INWARD, FRONT_PORTAL_INWARD, Sample, SampleJob, diff, exterior_block_transform,
-    exterior_origin, is_exterior_viewer, on_portal_side, portal_axis, portal_origin,
-    unknown_states,
+    BACK_PORTAL_INWARD, FRONT_PORTAL_INWARD, LightMode, LightPolicy, Sample, SampleJob, diff,
+    dimension_has_sky, exterior_block_transform, exterior_origin, is_exterior_viewer, on_portal_side,
+    portal_axis, portal_origin, unknown_states,
 };
 use wiaj_core::record::JarRecord;
 use wiaj_core::snapshot::Snapshot;
@@ -47,6 +48,7 @@ enum Work {
         cell: i32,
         scale: i32,
         assembly: JarAssembly,
+        light: LightPolicy,
     },
 }
 
@@ -68,6 +70,9 @@ pub struct Scene {
     scale: i32,
     assembly: JarAssembly,
     door: Option<SceneDoor>,
+    /// Lighting of the miniature (Plan 17): `[preview.lighting]` and whether the jar's world has
+    /// sky light.
+    light: LightPolicy,
     /// Players that currently see the scene (shown, or about to be).
     pub viewers: HashSet<PlayerId>,
     /// Viewers shown the portal in its door-side position.
@@ -87,7 +92,7 @@ pub struct Scene {
 }
 
 impl Scene {
-    fn new(jar: &JarRecord, cell_scale: i32) -> Self {
+    fn new(jar: &JarRecord, cell_scale: i32, light: LightPolicy) -> Self {
         let door = jar.door().map(|face| {
             let o = jar.outside_origin();
             SceneDoor {
@@ -103,6 +108,7 @@ impl Scene {
             scale: cell_scale,
             assembly: jar.assembly().clone(),
             door,
+            light,
             viewers: HashSet::new(),
             inset: HashSet::new(),
             viewer_pos: HashMap::new(),
@@ -169,9 +175,19 @@ pub fn drop_all_scenes(p: &mut PreviewState) {
     }
 }
 
-/// Creates the scene of `record` with its portal face entity.
-pub fn create_scene(p: &mut PreviewState, record: &JarRecord, portal_state: Option<u16>) {
-    let mut scene = Scene::new(record, record.scale());
+/// Light of the portal face display: a nether portal glows with light 11 by itself.
+fn portal_light(policy: &LightPolicy) -> Option<Light> {
+    match policy.mode {
+        LightMode::Real => policy.finish(Some(Light::new(11, 15))),
+        LightMode::Fixed(_) | LightMode::Client => policy.finish(None),
+    }
+}
+
+/// Creates the scene of `record` with its portal face entity; `sky` = the jar's world has sky
+/// light (Plan 17).
+pub fn create_scene(p: &mut PreviewState, record: &JarRecord, portal_state: Option<u16>, sky: bool) {
+    let policy = LightPolicy::from_config(&state::config().preview.lighting, sky);
+    let mut scene = Scene::new(record, record.scale(), policy);
     if let (Some(door), Some(state)) = (scene.door, portal_state) {
         let o = portal_origin(record);
         let front = portal_transform(door.face, door.cell, FRONT_PORTAL_INWARD);
@@ -183,6 +199,7 @@ pub fn create_scene(p: &mut PreviewState, record: &JarRecord, portal_state: Opti
             translation: back,
             inset_translation: front,
             scale: [1.0; 3],
+            light: portal_light(&policy),
         });
     }
     p.scenes.insert(record.id(), scene);
@@ -222,6 +239,7 @@ pub fn apply_samples(p: &mut PreviewState, jar: JarId, new: Vec<Sample>) {
         };
         if let Some(data) = layer.data_mut(id) {
             data.state = s.state;
+            data.light = s.light;
         }
         for v in &viewers {
             layer.meta(*v, SceneId::Exterior(jar), id, 0);
@@ -239,6 +257,7 @@ pub fn apply_samples(p: &mut PreviewState, jar: JarId, new: Vec<Sample>) {
             translation,
             inset_translation: translation,
             scale,
+            light: s.light,
         }) else {
             warn!("preview: ran out of virtual entity ids");
             break;
@@ -390,6 +409,17 @@ pub fn tick_viewers(server: &Server, _budget: &mut Budget) {
     viewer_pass(server, &players, now, ext.viewer_distance);
 }
 
+/// Whether the world of key `world` has sky light (Plan 17): from the dimension part of the key,
+/// else one host lookup (a bare custom world name). An unknown world counts as having sky.
+#[must_use]
+pub fn world_has_sky(server: &Server, world: &str) -> bool {
+    let canonical = wiaj_core::world_key::canonical(world);
+    if let (_, Some(dimension)) = wiaj_core::world_key::split_key(&canonical) {
+        return dimension_has_sky(dimension);
+    }
+    crate::worlds::by_key(server, world).is_none_or(|w| dimension_has_sky(&w.get_dimension()))
+}
+
 /// What one viewer pass did (selftest / diagnostics).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PassStats {
@@ -484,7 +514,7 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64, radius
         v
     })
     .unwrap_or_default();
-    let mut built: Vec<(JarRecord, Option<u16>)> = Vec::new();
+    let mut built: Vec<(JarRecord, Option<u16>, bool)> = Vec::new();
     for jid in need {
         let Some(rec) = state::with_repo(|r| r.by_id(jid).cloned()).flatten() else {
             continue;
@@ -493,7 +523,8 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64, radius
             let axis = portal_axis(face)?;
             palette::string_to_state(&format!("minecraft:nether_portal[axis={axis}]"))
         });
-        built.push((rec, portal_state));
+        let sky = world_has_sky(server, rec.world());
+        built.push((rec, portal_state, sky));
     }
 
     // 5. Apply (pure state changes under one lock).
@@ -503,9 +534,9 @@ pub fn viewer_pass(server: &Server, players: &[PlayerSnapshot], now: u64, radius
         players.iter().map(|s| (s.id, s)).collect()
     };
     state::with_preview(|p| {
-        for (rec, portal_state) in &built {
+        for (rec, portal_state, sky) in &built {
             if !p.scenes.contains_key(&rec.id()) {
-                create_scene(p, rec, *portal_state);
+                create_scene(p, rec, *portal_state, *sky);
             }
         }
 
@@ -625,6 +656,7 @@ pub fn tick_sample(_server: &Server, budget: &mut Budget) {
                 cell: scene.cell,
                 scale: scene.scale,
                 assembly: scene.assembly.clone(),
+                light: scene.light,
             })
         })
         .flatten();
@@ -635,6 +667,7 @@ pub fn tick_sample(_server: &Server, budget: &mut Budget) {
                 cell,
                 scale,
                 assembly,
+                light,
             }) => {
                 // Facts of every state in the snapshot first (one host lookup per distinct state,
                 // cached), then a real job over the snapshot.
@@ -649,7 +682,7 @@ pub fn tick_sample(_server: &Server, budget: &mut Budget) {
                     let calls = palette::ensure_preview_facts(&unknown);
                     note_host_calls(u64::from(calls));
                 }
-                (SampleJob::new(&assembly, scale, maximum, version), cell, scale)
+                (SampleJob::with_light(&assembly, scale, maximum, version, light), cell, scale)
             }
         };
 
