@@ -1,0 +1,44 @@
+# Plan 17: preview lighting.
+#
+# Phase 1 (proof of the cause): every display of the interior view (the outside world seen from
+# inside a jar) is lit by the client from the light at one point, the cell centre; a block placed
+# on that point turns the whole view black. The displays carry no brightness override.
+#
+# jar scale 32, door facing south. J = the jar block = anchor + (0, 0, -2). Inside, the bot
+# arrives 1.5 blocks in front of the door wall, in the door column: the cell centre is about
+# (0, +16, -14.5) from there.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd setblock ~-2 ~ ~-2 minecraft:gold_block
+wait 3t
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 10t
+
+# --- in: the outside view is drawn
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+expect_display_block gold_block == 1 5s
+print_state
+
+# --- the reported case: a block on the light point of every display (the cell centre)
+cmd fill ~-1 ~15 ~-16 ~1 ~17 ~-13 minecraft:stone
+wait 2s
+# today: no display carries a brightness override, so all of them take the light of the now
+# solid centre block (0 = black on a real client)
+expect_display_light * set == 0
+expect_display_light gold_block unset == 1
+expect_display_light glass unset == 5

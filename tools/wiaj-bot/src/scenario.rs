@@ -1277,6 +1277,51 @@ impl Ctx {
                     }
                 })
             }
+            "expect_display_light" => {
+                // expect_display_light <block|*> <cond> <cmp> <n> [timeout]: the number of live block
+                // displays of <block> (any with `*`) whose brightness override matches <cond>:
+                // `unset` (no override), `set`, or `block<op>K` / `sky<op>K` (op: >= <= == > < !=).
+                let usage = "expect_display_light <block|*> <unset|set|block>=K|sky<=K..> <cmp> <n> [timeout]";
+                let name = a.first().ok_or(usage)?.clone();
+                let cond = LightCond::parse(a.get(1).ok_or(usage)?)?;
+                let cmp = Cmp::parse(a.get(2).ok_or(usage)?)?;
+                let n: usize = a.get(3).ok_or(usage)?.parse().map_err(|_| "bad count")?;
+                let t = Self::timeout_arg(&a, 4, 3.0)?;
+                let ty = entities::block_display_type();
+                let count_of = |s: &State| -> usize {
+                    let all: Vec<&TrackedEntity> = if name == "*" {
+                        s.entities.values().filter(|e| e.ty == ty && !e.removed).collect()
+                    } else {
+                        displays_of_block(s, ty, &name)
+                    };
+                    all.into_iter().filter(|e| cond.holds(e.light())).count()
+                };
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        let count = count_of(&s);
+                        (cmp.holds(count, n) && health(&s).is_none()).then_some(count)
+                    })
+                    .await;
+                let s = lock(&self.bot.state);
+                Ok(match (found, health(&s)) {
+                    (Some(c), _) => Outcome::Pass(format!("{c} display(s) of {name} with light {}", a.get(1).map_or("", |v| v.as_str()))),
+                    (None, Some(problem)) => Outcome::Fail(problem),
+                    (None, None) => {
+                        let mut seen: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+                        for e in s.entities.values().filter(|e| e.ty == ty && !e.removed) {
+                            let k = e.light().map_or("unset".to_owned(), |(b, k)| format!("{b}/{k}"));
+                            *seen.entry(k).or_default() += 1;
+                        }
+                        Outcome::Fail(format!(
+                            "{} display(s) of {name} with light {}, wanted {} {n}; all displays by block/sky: {seen:?}",
+                            count_of(&s),
+                            a.get(1).map_or("", |v| v.as_str()),
+                            cmp.name()
+                        ))
+                    }
+                })
+            }
             "expect_display_block" => {
                 // expect_display_block <block name> <cmp> <n> [timeout]
                 let usage = "expect_display_block <block name> <cmp> <n> [timeout]";
@@ -1466,6 +1511,47 @@ fn health(s: &State) -> Option<String> {
         return Some(format!("block display {id} was spawned twice ({} duplicate spawn(s))", s.duplicate_spawns.len()));
     }
     None
+}
+
+/// Condition on a display's brightness override (`expect_display_light`).
+enum LightCond {
+    Unset,
+    Set,
+    Block(Cmp, i32),
+    Sky(Cmp, i32),
+}
+
+impl LightCond {
+    fn parse(t: &str) -> Result<Self, String> {
+        match t {
+            "unset" => return Ok(Self::Unset),
+            "set" => return Ok(Self::Set),
+            _ => {}
+        }
+        let (field, rest) = if let Some(r) = t.strip_prefix("block") {
+            (0, r)
+        } else if let Some(r) = t.strip_prefix("sky") {
+            (1, r)
+        } else {
+            return Err(format!("bad light condition '{t}'"));
+        };
+        let split = rest.find(|c: char| c.is_ascii_digit()).ok_or(format!("bad light condition '{t}'"))?;
+        let (op, k) = rest.split_at(split);
+        let cmp = Cmp::parse(op)?;
+        let k: i32 = k.parse().map_err(|_| format!("bad light level in '{t}'"))?;
+        Ok(if field == 0 { Self::Block(cmp, k) } else { Self::Sky(cmp, k) })
+    }
+
+    fn holds(&self, light: Option<(i32, i32)>) -> bool {
+        let as_usize = |v: i32| usize::try_from(v.max(0)).unwrap_or(0);
+        match (self, light) {
+            (Self::Unset, l) => l.is_none(),
+            (Self::Set, l) => l.is_some(),
+            (Self::Block(c, k), Some((b, _))) => c.holds(as_usize(b), as_usize(*k)),
+            (Self::Sky(c, k), Some((_, s))) => c.holds(as_usize(s), as_usize(*k)),
+            (_, None) => false,
+        }
+    }
 }
 
 fn displays_with_scale(s: &State, ty: i32, v: f32, tol: f32) -> usize {

@@ -29,6 +29,9 @@ pub struct TrackedEntity {
     pub no_gravity: Option<bool>,
     /// Block display: view range (index 17).
     pub view_range: Option<f32>,
+    /// Block display: brightness override (index 16, `block << 4 | sky << 20`; `-1` or absent =
+    /// none: the client lights the display from the light at its own position).
+    pub brightness: Option<i32>,
     /// Number of metadata packets applied.
     pub meta_updates: u32,
     /// `minecraft:scale` attribute base value the server sent for this entity (Update Attributes).
@@ -52,6 +55,7 @@ impl TrackedEntity {
             scale: None,
             no_gravity: None,
             view_range: None,
+            brightness: None,
             meta_updates: 0,
             scale_attr: None,
             profile: None,
@@ -62,6 +66,11 @@ impl TrackedEntity {
     /// Effective scale (vanilla default `1,1,1`).
     pub fn scale_or_default(&self) -> [f32; 3] {
         self.scale.unwrap_or([1.0; 3])
+    }
+
+    /// `(block, sky)` of the brightness override, `None` without one (absent or `-1`).
+    pub fn light(&self) -> Option<(i32, i32)> {
+        self.brightness.filter(|v| *v >= 0).map(|v| ((v >> 4) & 15, (v >> 20) & 15))
     }
 
     /// Minimum corner of the drawn box: `pos + translation` (block models start at the origin).
@@ -412,6 +421,7 @@ pub fn apply(entity: &mut TrackedEntity, meta: &BTreeMap<u8, Value>) {
             (i, Value::Vec3(v)) if i == bd::DATA_SCALE_ID.id.0 => entity.scale = Some(*v),
             (i, Value::Bool(b)) if i == bd::DATA_NO_GRAVITY.id.0 => entity.no_gravity = Some(*b),
             (i, Value::Float(f)) if i == bd::DATA_VIEW_RANGE_ID.id.0 => entity.view_range = Some(*f),
+            (i, Value::Int(v)) if i == bd::DATA_BRIGHTNESS_OVERRIDE_ID.id.0 => entity.brightness = Some(*v),
             _ => {}
         }
     }
@@ -435,6 +445,19 @@ mod tests {
         assert_eq!(m.get(&12), Some(&Value::Vec3([0.5, 0.5, 0.5])));
         assert_eq!(m.get(&17), Some(&Value::Float(128.0)));
         assert_eq!(m.get(&23), Some(&Value::BlockState(1)));
+    }
+
+    #[test]
+    fn decodes_the_brightness_override() {
+        let m = decode_block_display(&[0x10, 0x01, 0xF0, 0x81, 0xC0, 0x07, 0xFF]).unwrap();
+        assert_eq!(m.get(&16), Some(&Value::Int(15_728_880)));
+        let mut e = TrackedEntity::new(1, block_display_type(), Vector3::new(0.0, 0.0, 0.0));
+        assert_eq!(e.light(), None);
+        apply(&mut e, &m);
+        assert_eq!(e.light(), Some((15, 15)));
+        apply(&mut e, &decode_block_display(&[0x10, 0x01, 0x40, 0xFF]).unwrap());
+        assert_eq!(e.light(), Some((4, 0)));
+        assert!(decode_block_display(&[0x10, 0x03, 0, 0, 0, 0, 0xFF]).is_err()); // brightness as float
     }
 
     #[test]

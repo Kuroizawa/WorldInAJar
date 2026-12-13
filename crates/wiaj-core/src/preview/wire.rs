@@ -18,6 +18,15 @@
 //! | [`index::SCALE`] | 12 (vector3) | `tracked_data.rs:3968` |
 //! | [`index::VIEW_RANGE`] | 17 (float) | `tracked_data.rs:4004` |
 //! | [`index::BLOCK_STATE`] | 23 (block_state) | `tracked_data.rs:3924` |
+//! | [`index::BRIGHTNESS`] | 16 (int) | `tracked_data.rs:3928-3931` (`block_display::DATA_BRIGHTNESS_OVERRIDE_ID`) |
+//! | [`ty::INT`] | 1 | `meta_data_type.rs:25` |
+//!
+//! The brightness override is the vanilla packed light `block << 4 | sky << 20`
+//! (`net.minecraft.util.LightCoordsUtil.pack(int, int)` of the 26.x server, which
+//! `net.minecraft.util.Brightness.pack()` calls; `-1` = no override, the client then lights the
+//! display from the light at its own position). Pumpkin writes the same field as a `VarInt`
+//! (`pumpkin-core/src/entity/decoration/display.rs:229-235`, `MetadataSerializer for i32` at
+//! `entity_metadata.rs:262-273`).
 //!
 //! The entry format (`u8 index`, `VarInt type id`, value, ..., `0xFF`) and the value encodings
 //! (booleans one byte, floats big-endian, `Vector3<f32>` three floats, block state a `VarInt`)
@@ -57,6 +66,8 @@ pub mod ty {
     pub const RESOLVABLE_PROFILE: i32 = 41;
     /// 1 byte.
     pub const BYTE: i32 = 0;
+    /// `VarInt`.
+    pub const INT: i32 = 1;
     /// `f32` big-endian.
     pub const FLOAT: i32 = 3;
     /// 1 byte, 0 or 1.
@@ -75,6 +86,8 @@ pub mod index {
     pub const TRANSLATION: u8 = 11;
     /// Display: scale (vector3, default `1,1,1`).
     pub const SCALE: u8 = 12;
+    /// Display: brightness override (int, default `-1` = none), see [`pack_brightness`].
+    pub const BRIGHTNESS: u8 = 16;
     /// Display: view range multiplier (float, default `1.0`).
     pub const VIEW_RANGE: u8 = 17;
     /// Block display: block state (block_state).
@@ -130,6 +143,14 @@ impl MetaWriter {
     pub fn boolean(mut self, index: u8, v: bool) -> Self {
         self.head(index, ty::BOOLEAN);
         self.0.push(u8::from(v));
+        self
+    }
+
+    /// Appends an int (`VarInt`) entry.
+    #[must_use]
+    pub fn int(mut self, index: u8, v: i32) -> Self {
+        self.head(index, ty::INT);
+        self.varint(v);
         self
     }
 
@@ -266,6 +287,77 @@ pub fn mannequin_skin_metadata(profile: &ProfileSpec<'_>) -> Vec<u8> {
         .profile(mannequin::PROFILE, profile)
         .no_component(mannequin::DESCRIPTION)
         .finish()
+}
+
+/// A light level pair for the brightness override of a display (each `0..=15`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct Light {
+    /// Block light (`0..=15`).
+    pub block: u8,
+    /// Sky light (`0..=15`); the client still applies the time of day and the weather to it.
+    pub sky: u8,
+}
+
+impl Light {
+    /// Full light (`15, 15`).
+    pub const FULL: Self = Self { block: 15, sky: 15 };
+
+    /// Both levels clamped to `0..=15`.
+    #[must_use]
+    pub const fn new(block: u8, sky: u8) -> Self {
+        Self {
+            block: if block > 15 { 15 } else { block },
+            sky: if sky > 15 { 15 } else { sky },
+        }
+    }
+
+    /// The vanilla packed value `block << 4 | sky << 20` of this pair.
+    #[must_use]
+    pub const fn packed(self) -> i32 {
+        pack_brightness(self.block, self.sky)
+    }
+
+    /// Component-wise maximum.
+    #[must_use]
+    pub fn max(self, other: Self) -> Self {
+        Self::new(self.block.max(other.block), self.sky.max(other.sky))
+    }
+
+    /// The block component raised to at least `floor`.
+    #[must_use]
+    pub fn with_block_floor(self, floor: u8) -> Self {
+        Self::new(self.block.max(floor), self.sky)
+    }
+
+    /// One byte: `block | sky << 4` (storage form).
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        (self.block & 15) | ((self.sky & 15) << 4)
+    }
+
+    /// Inverse of [`Light::to_byte`].
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Self {
+        Self {
+            block: b & 15,
+            sky: b >> 4,
+        }
+    }
+}
+
+/// Vanilla `LightCoordsUtil.pack(block, sky)` = `block << 4 | sky << 20`; levels above 15 are
+/// clamped (the client masks them with `& 15` anyway).
+#[must_use]
+pub const fn pack_brightness(block: u8, sky: u8) -> i32 {
+    let b = if block > 15 { 15 } else { block } as i32;
+    let s = if sky > 15 { 15 } else { sky } as i32;
+    (b << 4) | (s << 20)
+}
+
+/// Metadata of an in-place brightness change (light-only update of a display).
+#[must_use]
+pub fn brightness_metadata(light: Light) -> Vec<u8> {
+    MetaWriter::new().int(index::BRIGHTNESS, light.packed()).finish()
 }
 
 /// One miniature (or portal) block display.
@@ -466,6 +558,40 @@ mod tests {
         let v = "y".repeat(200);
         let bytes = mannequin_skin_metadata(&ProfileSpec::new("A", (1, 2), &v, None).unwrap());
         assert!(bytes.windows(2).any(|w| w == [0xC8, 0x01]));
+    }
+
+    /// The packed values of vanilla `LightCoordsUtil.pack` (26.x server jar): full bright is
+    /// `15728880` (`0x00F000F0`, the constant the client uses for `FULL_BRIGHT`).
+    #[test]
+    fn brightness_packs_like_vanilla() {
+        assert_eq!(pack_brightness(15, 15), 15_728_880);
+        assert_eq!(pack_brightness(0, 0), 0);
+        assert_eq!(pack_brightness(4, 0), 64);
+        assert_eq!(pack_brightness(0, 15), 15 << 20);
+        assert_eq!(pack_brightness(7, 3), (7 << 4) | (3 << 20));
+        // Over-range levels clamp to 15 instead of spilling into the other component.
+        assert_eq!(pack_brightness(200, 99), 15_728_880);
+        // Unpack like vanilla `LightCoordsUtil.block` / `.sky`: `(v >> 4) & 15`, `(v >> 20) & 15`.
+        for b in 0..=15u8 {
+            for s in 0..=15u8 {
+                let v = pack_brightness(b, s);
+                assert_eq!(((v >> 4) & 15, (v >> 20) & 15), (i32::from(b), i32::from(s)));
+                assert!(v >= 0, "never the -1 'no override' value");
+                assert_eq!(Light::from_byte(Light::new(b, s).to_byte()), Light::new(b, s));
+            }
+        }
+    }
+
+    /// `10 01 F0 81 C0 07 FF`: index 16, serializer 1 (int), `VarInt(15728880)`, terminator; the
+    /// bytes Pumpkin's own `DisplayEntity::set_brightness` writes for the same value.
+    #[test]
+    fn golden_brightness_metadata() {
+        assert_eq!(brightness_metadata(Light::FULL), vec![0x10, 0x01, 0xF0, 0x81, 0xC0, 0x07, 0xFF]);
+        assert_eq!(brightness_metadata(Light::new(4, 0)), vec![0x10, 0x01, 0x40, 0xFF]);
+        assert_eq!(MetaWriter::new().int(index::BRIGHTNESS, -1).finish(), vec![0x10, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0xFF]);
+        let l = Light::new(3, 9).max(Light::new(5, 2)).with_block_floor(4);
+        assert_eq!(l, Light::new(5, 9));
+        assert_eq!(Light::new(1, 9).with_block_floor(4), Light::new(4, 9));
     }
 
     #[test]
