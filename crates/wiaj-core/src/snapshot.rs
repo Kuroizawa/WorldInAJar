@@ -153,6 +153,9 @@ pub struct StateFacts {
     /// `block-state` record, recorded with the preview facts. Unknown states read as `0` (no light,
     /// transparent).
     pub light: Vec<u8>,
+    /// How each state is drawn (plan 18): pair links, fluids, block-entity contents. Recorded with
+    /// the preview facts; unknown states read as ordinary blocks.
+    pub forms: crate::preview::form::FormTable,
 }
 
 impl StateFacts {

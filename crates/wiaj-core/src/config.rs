@@ -153,6 +153,13 @@ min-block-light = 4
 fixed-block-light = 15
 fixed-sky-light = 15
 
+# How block states are drawn in both previews (plan 18).
+[preview.blocks]
+# Never draw half of a pair (double chest, door, bed, tall plant, extended piston): when the
+# other half is cut by a block cap, the edge of the sampled area or (inside a jar) occlusion
+# culling, a hidden half is drawn after all or the cut one is drawn as a single block.
+keep-pairs = true
+
 [preview.exterior]
 enabled = true
 # Only players in the jar's outside world and within this distance receive virtual entity packets.
@@ -466,6 +473,22 @@ pub struct PreviewConfig {
     pub markers: MarkerPreviewConfig,
     /// `[preview.lighting]` subsection (Plan 17, port-only).
     pub lighting: LightingConfig,
+    /// `[preview.blocks]` subsection (Plan 18, port-only).
+    pub blocks: BlocksConfig,
+}
+
+/// `[preview.blocks]` configuration section (Plan 18, port-only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlocksConfig {
+    /// `keep-pairs`, default `true`: a pair (double chest, door, bed, ...) is never drawn as a
+    /// lone half.
+    pub keep_pairs: bool,
+}
+
+impl Default for BlocksConfig {
+    fn default() -> Self {
+        Self { keep_pairs: true }
+    }
 }
 
 /// `preview.lighting.mode` (Plan 17).
@@ -514,6 +537,7 @@ impl Default for PreviewConfig {
             interior: InteriorPreviewConfig::default(),
             markers: MarkerPreviewConfig::default(),
             lighting: LightingConfig::default(),
+            blocks: BlocksConfig::default(),
         }
     }
 }
@@ -1097,6 +1121,18 @@ fn parse_preview(
             "lighting" => {
                 if let Some(sub) = expect_table(v, "preview.lighting", warnings) {
                     parse_preview_lighting(sub, &mut out.lighting, warnings);
+                }
+            }
+            "blocks" => {
+                if let Some(sub) = expect_table(v, "preview.blocks", warnings) {
+                    for (k, v) in sub {
+                        match k.as_str() {
+                            "keep-pairs" => {
+                                out.blocks.keep_pairs = parse_bool(v, "preview.blocks.keep-pairs", true, warnings);
+                            }
+                            other => warnings.push(format!("Unknown config key 'preview.blocks.{other}'; ignoring.")),
+                        }
+                    }
                 }
             }
             other => warnings.push(format!("Unknown config key 'preview.{other}'; ignoring.")),
@@ -1812,6 +1848,16 @@ viewer-scan-ticks = 99
         let (cfg, w) = Config::from_toml(DEFAULT_CONFIG_TOML).unwrap();
         assert!(w.is_empty(), "{w:?}");
         assert!(!cfg.preview.markers.names);
+    }
+
+    #[test]
+    fn blocks_keep_pairs_default_and_off() {
+        let (cfg, w) = Config::from_toml("").unwrap();
+        assert!(cfg.preview.blocks.keep_pairs);
+        assert!(w.is_empty(), "{w:?}");
+        let (cfg, w) = Config::from_toml("[preview.blocks]\nkeep-pairs = false\nnope = 1\n").unwrap();
+        assert!(!cfg.preview.blocks.keep_pairs);
+        assert_eq!(w.len(), 1, "{w:?}");
     }
 
     #[test]

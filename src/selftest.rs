@@ -421,6 +421,8 @@ pub async fn run(server: &Server) {
     record_check(&mut ok, &mut fail, "sample_job_budget", selftest_preview::check_sample_job_budget());
     record_check(&mut ok, &mut fail, "viewer_index", selftest_preview::check_viewer_index());
     record_check(&mut ok, &mut fail, "preview_incremental", selftest_preview::check_incremental());
+    record_check(&mut ok, &mut fail, "preview_forms", crate::selftest_forms::check_forms());
+    record_check(&mut ok, &mut fail, "preview_forms_registry", crate::selftest_forms::check_forms_registry());
     // Plan 10 checks.
     record_check(&mut ok, &mut fail, "pane_states_resolved", selftest_mirrors::check_pane_states());
     record_check(&mut ok, &mut fail, "interior_idle", selftest_mirrors::check_interior_idle(server));

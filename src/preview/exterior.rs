@@ -42,7 +42,7 @@ pub const TRANSITION_QUIET_TICKS: u64 = 10;
 /// What the sampling phase does with one scene.
 enum Work {
     /// Continue a running job.
-    Resume(SampleJob, i32, i32),
+    Resume(Box<SampleJob>, i32, i32),
     /// Start a new job over the snapshot of `cell`.
     Start {
         cell: i32,
@@ -648,7 +648,7 @@ pub fn tick_sample(_server: &Server, budget: &mut Budget) {
         let work = state::with_preview(|p| {
             let scene = p.scenes.get_mut(&jid)?;
             if let Some(job) = scene.job.take() {
-                return Some(Work::Resume(job, scene.cell, scene.scale));
+                return Some(Work::Resume(Box::new(job), scene.cell, scene.scale));
             }
             scene.dirty = false;
             scene.last_start = now;
@@ -662,7 +662,7 @@ pub fn tick_sample(_server: &Server, budget: &mut Budget) {
         .flatten();
         let (mut job, cell, scale) = match work {
             None => continue,
-            Some(Work::Resume(job, cell, scale)) => (job, cell, scale),
+            Some(Work::Resume(job, cell, scale)) => (*job, cell, scale),
             Some(Work::Start {
                 cell,
                 scale,
@@ -682,7 +682,11 @@ pub fn tick_sample(_server: &Server, budget: &mut Budget) {
                     let calls = palette::ensure_preview_facts(&unknown);
                     note_host_calls(u64::from(calls));
                 }
-                (SampleJob::with_light(&assembly, scale, maximum, version, light), cell, scale)
+                (
+                    SampleJob::with_light(&assembly, scale, maximum, version, light).with_pairs(cfg.preview.blocks.keep_pairs),
+                    cell,
+                    scale,
+                )
             }
         };
 

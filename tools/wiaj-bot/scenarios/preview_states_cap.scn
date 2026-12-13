@@ -36,5 +36,6 @@ expect_world_change
 expect_near $outside 3 5s
 move $outside:0,0,0
 expect_display_block chest == 1 5s
-expect_display_state chest[facing=north,type=left] == 1
+expect_display_state chest[facing=north,type=single] == 1
+expect_display_state chest[type=left] == 0
 expect_display_state chest[type=right] == 0

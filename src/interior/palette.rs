@@ -12,6 +12,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use pumpkin_plugin_api::world;
+use wiaj_core::preview::form::{self, Form, Liquid};
 use wiaj_core::snapshot_codec::{format_block_state, parse_block_state};
 
 use crate::state;
@@ -187,10 +188,14 @@ fn query_state_facts_host(state_id: u16) -> (bool, bool) {
 /// `renderable(.., includeGlass = false)`: plain glass, barrier, structure void; air is excluded by
 /// the `is-air` flag). The host's `block-state.block-name` is the bare registry name (`glass`),
 /// not `minecraft:glass`; both spellings are accepted.
-const UNDRAWN_BLOCKS: [&str; 3] = ["glass", "barrier", "structure_void"];
+const UNDRAWN_BLOCKS: [&str; 5] = ["glass", "barrier", "structure_void", "light", "moving_piston"];
 /// Blocks that are never drawn in the interior view of the outside world (`includeGlass = true`:
 /// glass **is** drawn).
-const UNDRAWN_INTERIOR_BLOCKS: [&str; 2] = ["barrier", "structure_void"];
+const UNDRAWN_INTERIOR_BLOCKS: [&str; 4] = ["barrier", "structure_void", "light", "moving_piston"];
+/// Plan 18 §3.1: blocks whose block display draws nothing on a 26.4 client (an empty model and no
+/// special model, from the client's blockstate and model files; see `tools/preview-audit/`), on
+/// top of air, barrier and structure void. They are not drawn at all (each would cost an entity).
+pub const INVISIBLE_BLOCKS: [&str; 2] = ["light", "moving_piston"];
 
 /// Records the exterior-preview facts of every state in `states` that is not known yet, one host
 /// lookup per distinct state (Plan 09 A1). Returns the number of host calls made.
@@ -216,27 +221,77 @@ pub fn ensure_preview_facts(states: &[u16]) -> u32 {
             continue;
         }
         // Host lookup strictly outside any lock.
-        let (occluding, renderable, renderable_interior, luminance, opacity) = match world::get_block_state_by_id(state_id) {
+        let (occluding, renderable, renderable_interior, luminance, opacity, liquid) = match world::get_block_state_by_id(state_id) {
             Some(bs) => {
                 let name = bs.block_name.strip_prefix("minecraft:").unwrap_or(&bs.block_name);
+                // `is-liquid` without an outline shape: water, lava and bubble columns (kelp,
+                // seagrass and waterlogged blocks have one).
+                let liquid = match (bs.is_liquid, bs.outline_shapes.is_empty()) {
+                    (false, _) => Liquid::No,
+                    (true, true) => Liquid::Only,
+                    (true, false) => Liquid::Wet,
+                };
                 (
                     bs.is_full_cube && bs.opacity >= 15,
                     !bs.is_air && !UNDRAWN_BLOCKS.contains(&name),
                     !bs.is_air && !UNDRAWN_INTERIOR_BLOCKS.contains(&name),
                     bs.luminance,
                     bs.opacity,
+                    liquid,
                 )
             }
-            None => (false, false, false, 0, 0),
+            None => (false, false, false, 0, 0, Liquid::No),
         };
         calls = calls.saturating_add(1);
+        // Plan 18 §3.1: how the state is drawn (pair link, fluid, content), from its name and
+        // properties (cached string, else one more host call) and the host's liquid facts.
+        let (form, form_calls) = derive_form(state_id, liquid);
+        calls = calls.saturating_add(form_calls);
         state::with_palette(|p| {
             p.facts.record_preview(state_id, occluding, renderable);
             p.facts.record_renderable_interior(state_id, renderable_interior);
             p.facts.record_light(state_id, luminance, opacity);
+            p.facts.forms.record(state_id, form, occluding);
         });
     }
     calls
+}
+
+/// The form of `state_id` (plan 18 §3.1) and the host calls it took: the properties come from the
+/// cached state string (one `block-state-to-info` the first time), the stand-alone state of a
+/// pair from the safe resolver (cached per string).
+fn derive_form(state_id: u16, liquid: Liquid) -> (Form, u32) {
+    let cached = state::with_palette(|p| p.id_to_str.contains_key(&state_id)).unwrap_or(false);
+    let mut calls = u32::from(!cached);
+    let Some(text) = state_to_string(state_id) else {
+        return (Form::default(), calls);
+    };
+    let Ok((name, props)) = parse_block_state(&text) else {
+        return (Form::default(), calls);
+    };
+    let props: Vec<(String, String)> = props.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+    let derived = form::derive(name, &props, liquid);
+    let link = derived.link.map(|l| {
+        let alone = l.alone.and_then(|alone| {
+            let raw = format_block_state(name, &alone);
+            if !state::with_palette(|p| p.str_to_id.contains_key(&raw)).unwrap_or(false) {
+                calls = calls.saturating_add(2);
+            }
+            string_to_state(&raw)
+        });
+        (l.offset, alone)
+    });
+    if liquid == Liquid::Only && derived.fluid.is_none() {
+        tracing::warn!("preview: '{text}' is a fluid the previews do not know; it is not drawn");
+    }
+    (
+        Form {
+            link,
+            fluid: derived.fluid,
+            content: derived.content,
+        },
+        calls,
+    )
 }
 
 /// Returns the recorded `(occluding, renderable_exterior)` facts of `state_id` (selftest).

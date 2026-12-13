@@ -158,6 +158,10 @@ pub struct SampleJob {
     policy: LightPolicy,
     grid: Option<LightGrid>,
     lit: bool,
+    /// Plan 18 §3.2: a pair is never drawn as a cut half (`preview.blocks.keep-pairs`).
+    keep_pairs: bool,
+    /// The pair pass ran (after sampling, before the light stage).
+    paired: bool,
 }
 
 impl SampleJob {
@@ -198,7 +202,17 @@ impl SampleJob {
             policy,
             grid: None,
             lit: false,
+            keep_pairs: true,
+            paired: false,
         }
+    }
+
+    /// Sets whether a pair cut by the cap is drawn as its stand-alone state (plan 18 §3.2,
+    /// `preview.blocks.keep-pairs`, default on).
+    #[must_use]
+    pub const fn with_pairs(mut self, keep: bool) -> Self {
+        self.keep_pairs = keep;
+        self
     }
 
     /// Whether the job has produced its final result (samples and their light).
@@ -246,6 +260,7 @@ impl SampleJob {
             if !self.done {
                 return false;
             }
+            self.pair_pass(snapshot, facts);
             if self.last_work >= max_work {
                 return self.is_done() || self.light_trivially(); // the light stage starts next call
             }
@@ -255,6 +270,51 @@ impl SampleJob {
             self.light_step(snapshot, facts, left);
         }
         self.is_done()
+    }
+
+    /// Plan 18 §3.2, miniature: exposure never splits a pair (each half has a non-occluding
+    /// neighbour, the other half), only the cap does. A sample whose partner exists in the
+    /// snapshot (the link is mutual) but was not sampled is drawn as its stand-alone state when it
+    /// has one (`chest[type=single]`, `piston[extended=false]`); a door, bed or tall-plant half
+    /// stays as it is (no such state exists). A half whose partner does not exist (a lone
+    /// `type=left` chest made with `/setblock`) is left as the world has it. One unit per linked
+    /// sample, no host call.
+    fn pair_pass(&mut self, snapshot: &Snapshot, facts: &StateFacts) {
+        if self.paired {
+            return;
+        }
+        self.paired = true;
+        if !self.keep_pairs || facts.forms.is_empty() {
+            return;
+        }
+        let linked: Vec<usize> = self
+            .out
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| facts.forms.link(s.state).is_some())
+            .map(|(i, _)| i)
+            .collect();
+        if linked.is_empty() {
+            return;
+        }
+        let positions: std::collections::HashSet<[i32; 3]> =
+            linked.iter().filter_map(|&i| self.out.get(i)).map(|s| s.local).collect();
+        self.last_work = self.last_work.saturating_add(u32::try_from(linked.len()).unwrap_or(u32::MAX));
+        for i in linked {
+            let Some(sample) = self.out.get_mut(i) else {
+                continue;
+            };
+            let Some((offset, alone)) = facts.forms.link(sample.state) else {
+                continue;
+            };
+            let partner = crate::preview::form::add(sample.local, offset);
+            if !facts.forms.mutual(offset, snapshot.get(partner)) || positions.contains(&partner) {
+                continue; // no partner in the world, or the pair is whole
+            }
+            if let Some(alone) = alone {
+                sample.state = alone;
+            }
+        }
     }
 
     /// Finishes the light stage at once when it needs no flood fill (`fixed`, `client`, nothing
@@ -486,6 +546,54 @@ mod tests {
 
     fn locals(v: &[Sample]) -> Vec<[i32; 3]> {
         v.iter().map(|s| s.local).collect()
+    }
+
+    fn pair_facts() -> StateFacts {
+        use crate::preview::form::Form;
+        let mut f = facts();
+        // 10 = chest left (partner +x), 11 = chest right (partner -x), 12 = single;
+        // 20 = door lower (partner +y), 21 = door upper (partner -y)
+        for (st, link) in [(10, ([1, 0, 0], Some(12))), (11, ([-1, 0, 0], Some(12))), (20, ([0, 1, 0], None)), (21, ([0, -1, 0], None))] {
+            f.record_preview(st, false, true);
+            f.forms.record(st, Form { link: Some(link), ..Form::default() }, false);
+        }
+        f.record_preview(12, false, true);
+        f
+    }
+
+    #[test]
+    fn a_pair_cut_by_the_cap_is_drawn_alone() {
+        let a = JarAssembly::single();
+        // sampling order y, x, z: the left half (x = 1) comes first, the right half (x = 2) is cut
+        let snap = snap_with(4, &[([1, 0, 1], 10), ([2, 0, 1], 11)]);
+        let f = pair_facts();
+        let mut job = SampleJob::new(&a, 4, 1, snap.version());
+        while !job.step(&snap, &f, u32::MAX) {}
+        assert_eq!(job.samples().iter().map(|s| (s.local, s.state)).collect::<Vec<_>>(), vec![([1, 0, 1], 12)]);
+        // the whole pair fits: both halves keep their states
+        let got = sample_interior(&snap, &a, 4, &f, 10);
+        assert_eq!(got.iter().map(|s| s.state).collect::<Vec<_>>(), vec![10, 11]);
+        // keep-pairs off: the cut half stays a lone left half (the behaviour before plan 18)
+        let mut job = SampleJob::new(&a, 4, 1, snap.version()).with_pairs(false);
+        while !job.step(&snap, &f, u32::MAX) {}
+        assert_eq!(job.samples().first().map(|s| s.state), Some(10));
+        // a door cut by the cap has no stand-alone state: the lower half stays as it is
+        let snap = snap_with(4, &[([1, 0, 1], 20), ([1, 1, 1], 21)]);
+        let mut job = SampleJob::new(&a, 4, 1, snap.version());
+        while !job.step(&snap, &f, u32::MAX) {}
+        assert_eq!(job.samples().first().map(|s| s.state), Some(20));
+    }
+
+    #[test]
+    fn a_lone_half_without_its_partner_is_drawn_as_the_world_has_it() {
+        let a = JarAssembly::single();
+        let f = pair_facts();
+        // left half alone, nothing at +x
+        let snap = snap_with(4, &[([1, 0, 1], 10)]);
+        assert_eq!(sample_interior(&snap, &a, 4, &f, 1).first().map(|s| s.state), Some(10));
+        // two left halves side by side do not point at each other: no pair, no rewrite
+        let snap = snap_with(4, &[([1, 0, 1], 10), ([2, 0, 1], 10)]);
+        assert_eq!(sample_interior(&snap, &a, 4, &f, 1).first().map(|s| s.state), Some(10));
     }
 
     #[test]
