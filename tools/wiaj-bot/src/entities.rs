@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::tracked_data::block_display as bd;
+use pumpkin_data::tracked_data::text_display as td;
 use pumpkin_util::math::vector3::Vector3;
 
 /// A live (or removed) entity the server spawned for this client.
@@ -43,6 +44,14 @@ pub struct TrackedEntity {
     pub moves: u32,
     /// What the metadata packets said about name, label, pose and flags (plan 17 phase 5).
     pub seen: MetaSeen,
+    /// Display: left rotation (index 13, `x, y, z, w`), default identity.
+    pub rotation: Option<[f32; 4]>,
+    /// Text display: the text component's network NBT (index 23).
+    pub text: Option<Vec<u8>>,
+    /// Text display: background colour ARGB (index 25), default `0x40000000`.
+    pub background: Option<i32>,
+    /// Text display: style flags (index 27), default 0.
+    pub style_flags: Option<u8>,
 }
 
 impl TrackedEntity {
@@ -63,7 +72,41 @@ impl TrackedEntity {
             profile: None,
             moves: 0,
             seen: MetaSeen::default(),
+            rotation: None,
+            text: None,
+            background: None,
+            style_flags: None,
         }
+    }
+
+    /// Effective left rotation (identity by default).
+    pub fn rotation_or_default(&self) -> [f32; 4] {
+        self.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0])
+    }
+
+    /// A text display's background rectangle in the world: `(lower-left corner, right axis
+    /// (width), up axis (height), normal)` (the rectangle of the text `" "` spans local
+    /// `x in [-0.05, 0.075]`, `y in [0, 0.25]` and faces local `+z`, `TextDisplayRenderer`).
+    pub fn quad_rect(&self) -> ([f64; 3], [f64; 3], [f64; 3], [f64; 3]) {
+        let q = self.rotation_or_default();
+        let s = self.scale_or_default();
+        let t = self.translation.unwrap_or([0.0; 3]);
+        let rot = |v: [f32; 3]| rotate(q, v);
+        let ll = rot([-0.05 * s[0], 0.0, 0.0]);
+        let right = rot([0.125 * s[0], 0.0, 0.0]);
+        let up = rot([0.0, 0.25 * s[1], 0.0]);
+        let n = rot([0.0, 0.0, 1.0]);
+        let f = |v: [f32; 3]| [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])];
+        (
+            [
+                self.pos.x + f64::from(t[0]) + f64::from(ll[0]),
+                self.pos.y + f64::from(t[1]) + f64::from(ll[1]),
+                self.pos.z + f64::from(t[2]) + f64::from(ll[2]),
+            ],
+            f(right),
+            f(up),
+            f(n),
+        )
     }
 
     /// Effective scale (vanilla default `1,1,1`).
@@ -87,6 +130,39 @@ impl TrackedEntity {
     }
 }
 
+/// Rotates `v` by the unit quaternion `q = (x, y, z, w)`.
+pub fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let [x, y, z, w] = q;
+    let u = [x, y, z];
+    let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let t = cross(u, v).map(|c| 2.0 * c);
+    let ut = cross(u, t);
+    [v[0] + w * t[0] + ut[0], v[1] + w * t[1] + ut[1], v[2] + w * t[2] + ut[2]]
+}
+
+/// Which display an entity type is (the ones the plugin sends).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DisplayKind {
+    Block,
+    Text,
+}
+
+/// The display kind of protocol entity type `ty`.
+pub fn display_kind(ty: i32) -> Option<DisplayKind> {
+    if ty == block_display_type() {
+        Some(DisplayKind::Block)
+    } else if ty == text_display_type() {
+        Some(DisplayKind::Text)
+    } else {
+        None
+    }
+}
+
+/// Protocol id of `text_display`.
+pub fn text_display_type() -> i32 {
+    i32::from(EntityType::TEXT_DISPLAY.id)
+}
+
 /// Protocol id of an entity type name (`block_display`, `item`, ...).
 pub fn type_id(name: &str) -> Option<i32> {
     let name = name.strip_prefix("minecraft:").unwrap_or(name);
@@ -108,6 +184,8 @@ pub enum Value {
     BlockState(i32),
     Vec3([f32; 3]),
     Quat([f32; 4]),
+    /// A text component: its network NBT (tag type byte, payload).
+    Text(Vec<u8>),
 }
 
 struct Reader<'a> {
@@ -221,6 +299,29 @@ impl Reader<'_> {
     }
 }
 
+/// `(index, serializer type id)` of a display of `kind`: the shared entity and display fields of
+/// [`expected_type`], then the kind's own fields, straight from the server's generated tables.
+fn expected_type_of(kind: DisplayKind, index: u8) -> Option<i32> {
+    match kind {
+        DisplayKind::Block => expected_type(index),
+        DisplayKind::Text => {
+            let own = [
+                (td::DATA_TEXT_ID.id.0, td::DATA_TEXT_ID.r#type.id),
+                (td::DATA_LINE_WIDTH_ID.id.0, td::DATA_LINE_WIDTH_ID.r#type.id),
+                (td::DATA_BACKGROUND_COLOR_ID.id.0, td::DATA_BACKGROUND_COLOR_ID.r#type.id),
+                (td::DATA_TEXT_OPACITY_ID.id.0, td::DATA_TEXT_OPACITY_ID.r#type.id),
+                (td::DATA_STYLE_FLAGS_ID.id.0, td::DATA_STYLE_FLAGS_ID.r#type.id),
+            ];
+            match own.iter().find(|(i, _)| *i == index) {
+                Some((_, t)) => Some(*t),
+                // shared fields only (index 23 of a block display is its block state)
+                None if index < bd::DATA_BLOCK_STATE_ID.id.0 => expected_type(index),
+                None => None,
+            }
+        }
+    }
+}
+
 /// `(index, serializer type id)` pairs of a block display (the base entity and display fields
 /// plus the block state), straight from the server's generated tables.
 fn expected_type(index: u8) -> Option<i32> {
@@ -268,7 +369,13 @@ fn expected_type(index: u8) -> Option<i32> {
 /// Decodes the raw metadata of a block display (`entries..., 0xFF`), strictly: every entry must
 /// be a known index of a block display with its exact serializer id, values must parse, the
 /// terminator must be the last byte.
+#[cfg(test)]
 pub fn decode_block_display(bytes: &[u8]) -> Result<BTreeMap<u8, Value>, String> {
+    decode_display(bytes, DisplayKind::Block)
+}
+
+/// [`decode_block_display`] for any display kind the plugin sends.
+pub fn decode_display(bytes: &[u8], kind: DisplayKind) -> Result<BTreeMap<u8, Value>, String> {
     let mut r = Reader { b: bytes };
     let mut out = BTreeMap::new();
     loop {
@@ -280,9 +387,9 @@ pub fn decode_block_display(bytes: &[u8]) -> Result<BTreeMap<u8, Value>, String>
             return Ok(out);
         }
         let ty = r.varint()?;
-        let want = expected_type(index).ok_or_else(|| format!("index {index} is not a block display field"))?;
+        let want = expected_type_of(kind, index).ok_or_else(|| format!("index {index} is not a {kind:?} display field"))?;
         if ty != want {
-            return Err(format!("index {index}: serializer {ty}, a block display uses {want}"));
+            return Err(format!("index {index}: serializer {ty}, a {kind:?} display uses {want}"));
         }
         let value = match ty {
             0 => Value::Byte(r.u8()?),
@@ -296,6 +403,13 @@ pub fn decode_block_display(bytes: &[u8]) -> Result<BTreeMap<u8, Value>, String>
             14 => Value::BlockState(r.varint()?),
             39 => Value::Vec3([r.f32()?, r.f32()?, r.f32()?]),
             40 => Value::Quat([r.f32()?, r.f32()?, r.f32()?, r.f32()?]),
+            5 => {
+                let before = r.b;
+                let t = r.u8()?;
+                r.skip_nbt(t, 0)?;
+                let used = before.len().saturating_sub(r.b.len());
+                Value::Text(before.get(..used).unwrap_or_default().to_vec())
+            }
             other => return Err(format!("index {index}: serializer {other} not supported by the bot")),
         };
         if out.insert(index, value).is_some() {
@@ -484,6 +598,14 @@ pub fn apply(entity: &mut TrackedEntity, meta: &BTreeMap<u8, Value>) {
             (i, Value::Bool(b)) if i == bd::DATA_NO_GRAVITY.id.0 => entity.no_gravity = Some(*b),
             (i, Value::Float(f)) if i == bd::DATA_VIEW_RANGE_ID.id.0 => entity.view_range = Some(*f),
             (i, Value::Int(v)) if i == bd::DATA_BRIGHTNESS_OVERRIDE_ID.id.0 => entity.brightness = Some(*v),
+            (i, Value::Quat(q)) if i == bd::DATA_LEFT_ROTATION_ID.id.0 => entity.rotation = Some(*q),
+            (i, Value::Text(t)) if i == td::DATA_TEXT_ID.id.0 => entity.text = Some(t.clone()),
+            (i, Value::Int(v)) if i == td::DATA_BACKGROUND_COLOR_ID.id.0 && entity.ty == text_display_type() => {
+                entity.background = Some(*v);
+            }
+            (i, Value::Byte(b)) if i == td::DATA_STYLE_FLAGS_ID.id.0 && entity.ty == text_display_type() => {
+                entity.style_flags = Some(*b);
+            }
             _ => {}
         }
     }
@@ -543,6 +665,35 @@ mod tests {
         assert!(matches!(scan_mannequin_profile(&empty), ProfileScan::Found(_)));
         assert_eq!(scan_mannequin_profile(&[0x00, 0x00, 0x00, 0xFF]), ProfileScan::Absent);
         assert!(matches!(scan_mannequin_profile(&[0x11, 0x29, 0x00]), ProfileScan::Unknown(_)));
+    }
+
+    /// The golden quad bytes of the plugin (`wire.rs`, `golden_quad_metadata`).
+    #[test]
+    fn decodes_the_golden_quad_bytes_of_the_plugin() {
+        let bytes: Vec<u8> = vec![
+            0x05, 0x08, 0x01, //
+            0x0B, 0x27, 0x3F, 0x80, 0, 0, 0x3F, 0x00, 0, 0, 0xC0, 0x00, 0, 0, //
+            0x0C, 0x27, 0x41, 0x00, 0, 0, 0x40, 0x80, 0, 0, 0x3F, 0x80, 0, 0, //
+            0x0D, 0x28, 0, 0, 0, 0, 0x3F, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
+            0x10, 0x01, 0xC0, 0x80, 0xC0, 0x07, //
+            0x11, 0x03, 0x43, 0, 0, 0, //
+            0x17, 0x05, 0x08, 0x00, 0x01, 0x20, //
+            0x19, 0x01, 0x9E, 0xA5, 0xB1, 0xA1, 0x0B, //
+            0xFF,
+        ];
+        let m = decode_display(&bytes, DisplayKind::Text).unwrap();
+        assert_eq!(m.get(&13), Some(&Value::Quat([0.0, 1.0, 0.0, 0.0])));
+        assert_eq!(m.get(&23), Some(&Value::Text(vec![0x08, 0x00, 0x01, 0x20])));
+        assert_eq!(m.get(&25), Some(&Value::Int(i32::from_ne_bytes(0xB42C_529Eu32.to_ne_bytes()))));
+        // the same bytes are not a block display (index 23 is a block state there)
+        assert!(decode_block_display(&bytes).is_err());
+        let mut e = TrackedEntity::new(1, text_display_type(), Vector3::new(10.0, 64.0, 20.0));
+        apply(&mut e, &m);
+        // R_y(180), scale (8, 4): a 1 x 1 rectangle facing north; lower-left = pos + t + R(-0.4, 0, 0)
+        let (ll, right, up, n) = e.quad_rect();
+        let close = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+        assert!(close(ll, [10.0 + 1.0 + 0.4, 64.5, 20.0 - 2.0]), "{ll:?}");
+        assert!(close(right, [-1.0, 0.0, 0.0]) && close(up, [0.0, 1.0, 0.0]) && close(n, [0.0, 0.0, -1.0]));
     }
 
     #[test]

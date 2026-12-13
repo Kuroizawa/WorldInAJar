@@ -281,6 +281,9 @@ pub struct Form {
     pub fluid: Option<(FluidKind, u8)>,
     /// Content kind.
     pub content: Option<ContentForm>,
+    /// The state is a fluid and nothing else (`water`, `lava`, `bubble_column`, or an unknown
+    /// fluid-only block): its block model is empty, the previews never draw it as a block.
+    pub fluid_only: bool,
 }
 
 /// Forms by state id (sparse: only states with a link, a fluid or a content are stored).
@@ -319,6 +322,12 @@ impl FormTable {
     #[must_use]
     pub fn fluid(&self, state: u16) -> Option<(FluidKind, u8)> {
         self.map.get(&state).and_then(|f| f.fluid)
+    }
+
+    /// Whether `state` is a fluid and nothing else ([`Form::fluid_only`]).
+    #[must_use]
+    pub fn fluid_only(&self, state: u16) -> bool {
+        self.map.get(&state).is_some_and(|f| f.fluid_only)
     }
 
     /// The content form of `state`.

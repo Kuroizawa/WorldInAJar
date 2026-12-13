@@ -4,6 +4,7 @@
 //! calls and can be sliced across ticks by a [`SampleJob`].
 
 use crate::assembly::{Cell, JarAssembly};
+use crate::preview::fluid_mesh::{self, FluidCell, FluidMode, FluidStyle, Quad};
 use crate::preview::light::LightGrid;
 use crate::preview::wire::Light;
 use crate::snapshot::{AIR_STATE, Section, Snapshot, StateFacts, local_to_section};
@@ -19,13 +20,16 @@ pub struct Sample {
     pub state: u16,
     /// Brightness override of the display (Plan 17); `None` = no override (`client` mode).
     pub light: Option<Light>,
+    /// `0` = an ordinary block; `1..=9` = a fluid stand-in block of height `shape / 9` (plan 18,
+    /// `preview.fluids.mode = "blocks"`).
+    pub shape: u8,
 }
 
 impl Sample {
     /// A sample without a light value (set by the job's light stage).
     #[must_use]
     pub const fn new(local: [i32; 3], state: u16) -> Self {
-        Self { local, state, light: None }
+        Self { local, state, light: None, shape: 0 }
     }
 }
 
@@ -162,6 +166,14 @@ pub struct SampleJob {
     keep_pairs: bool,
     /// The pair pass ran (after sampling, before the light stage).
     paired: bool,
+    /// How fluids are drawn (plan 18 §3.3).
+    fluids: FluidStyle,
+    /// Fluid cells met while sampling (mode `quads`).
+    fluid_cells: Vec<FluidCell>,
+    /// The fluid quads (final once done).
+    quads: Vec<Quad>,
+    /// The mesh stage ran (after the light stage).
+    meshed: bool,
 }
 
 impl SampleJob {
@@ -204,7 +216,18 @@ impl SampleJob {
             lit: false,
             keep_pairs: true,
             paired: false,
+            fluids: FluidStyle::default(),
+            fluid_cells: Vec::new(),
+            quads: Vec::new(),
+            meshed: false,
         }
+    }
+
+    /// Sets how fluids are drawn (plan 18 §3.3, `[preview.fluids]`; default: quads).
+    #[must_use]
+    pub const fn with_fluids(mut self, style: FluidStyle) -> Self {
+        self.fluids = style;
+        self
     }
 
     /// Sets whether a pair cut by the cap is drawn as its stand-alone state (plan 18 §3.2,
@@ -218,7 +241,7 @@ impl SampleJob {
     /// Whether the job has produced its final result (samples and their light).
     #[must_use]
     pub const fn is_done(&self) -> bool {
-        self.done && self.lit
+        self.done && self.lit && self.meshed
     }
 
     /// Snapshot version the job was created for.
@@ -252,24 +275,91 @@ impl SampleJob {
         self.out
     }
 
+    /// The fluid quads (final once [`SampleJob::is_done`]).
+    #[must_use]
+    pub fn quads(&self) -> &[Quad] {
+        &self.quads
+    }
+
+    /// Consumes the job and returns its samples and its fluid quads.
+    #[must_use]
+    pub fn finish_all(self) -> (Vec<Sample>, Vec<Quad>) {
+        (self.out, self.quads)
+    }
+
     /// Advances the job by at most `max_work` units (sampling, then the light stage). Returns
     /// `true` when it is done.
     pub fn step(&mut self, snapshot: &Snapshot, facts: &StateFacts, max_work: u32) -> bool {
-        if !self.done {
+        if self.done {
+            self.last_work = 0;
+        } else {
             self.sample_step(snapshot, facts, max_work);
             if !self.done {
                 return false;
             }
             self.pair_pass(snapshot, facts);
             if self.last_work >= max_work {
-                return self.is_done() || self.light_trivially(); // the light stage starts next call
+                // The light stage starts next call (at once when it needs no flood fill).
+                self.light_trivially();
+                return self.is_done();
             }
         }
         if !self.lit {
             let left = max_work.saturating_sub(self.last_work).max(1);
             self.light_step(snapshot, facts, left);
+            if !self.lit {
+                return false;
+            }
+            if self.grid.is_some() {
+                // A flood fill ran in this call: the mesh stage runs on the next one.
+                self.last_work = max_work;
+            }
+        }
+        if !self.meshed {
+            let cost = u32::try_from(self.fluid_cells.len()).unwrap_or(u32::MAX);
+            if self.last_work > 0 && self.last_work.saturating_add(cost) > max_work {
+                return false; // the mesh stage runs on the next call
+            }
+            self.mesh_stage(snapshot, facts);
+            self.last_work = self.last_work.saturating_add(cost);
         }
         self.is_done()
+    }
+
+    /// Plan 18 §3.3: the fluid quads (mode `quads`) from the fluid cells and the light of the
+    /// light stage; then the cap: quads count against `max-blocks` like blocks and are kept
+    /// first, the last samples make room (a pair cut by that is drawn stand-alone again).
+    fn mesh_stage(&mut self, snapshot: &Snapshot, facts: &StateFacts) {
+        self.meshed = true;
+        if self.fluid_cells.is_empty() {
+            self.grid = None;
+            return;
+        }
+        let cells = std::mem::take(&mut self.fluid_cells);
+        let policy = self.policy;
+        let grid = self.grid.take();
+        let quads = fluid_mesh::mesh(
+            &cells,
+            &|p| facts.is_occluding(snapshot.get(p)),
+            &|p, kind| {
+                let base = match policy.mode {
+                    LightMode::Real => grid.as_ref().and_then(|g| g.light_at(p)),
+                    LightMode::Fixed(_) | LightMode::Client => None,
+                };
+                fluid_mesh::fluid_light(policy.finish(base), kind)
+            },
+            &|_| true,
+        );
+        self.quads = quads;
+        if self.out.len().saturating_add(self.quads.len()) > self.maximum {
+            if self.quads.len() >= self.maximum {
+                self.quads.truncate(self.maximum);
+                self.out.clear();
+            } else {
+                self.out.truncate(self.maximum.saturating_sub(self.quads.len()));
+            }
+            self.pair_fix(snapshot, facts);
+        }
     }
 
     /// Plan 18 §3.2, miniature: exposure never splits a pair (each half has a non-occluding
@@ -284,6 +374,12 @@ impl SampleJob {
             return;
         }
         self.paired = true;
+        self.pair_fix(snapshot, facts);
+    }
+
+    /// The pair rule over the current samples (see [`Self::pair_pass`]); a state already drawn
+    /// stand-alone has no link, so running it again changes nothing more.
+    fn pair_fix(&mut self, snapshot: &Snapshot, facts: &StateFacts) {
         if !self.keep_pairs || facts.forms.is_empty() {
             return;
         }
@@ -318,16 +414,18 @@ impl SampleJob {
     }
 
     /// Finishes the light stage at once when it needs no flood fill (`fixed`, `client`, nothing
-    /// sampled). Returns whether the job is done.
+    /// sampled). Returns whether the light stage is done.
     fn light_trivially(&mut self) -> bool {
-        if !self.lit && (self.policy.mode != LightMode::Real || self.out.is_empty()) {
+        if !self.lit
+            && (self.policy.mode != LightMode::Real || (self.out.is_empty() && self.fluid_cells.is_empty()))
+        {
             let policy = self.policy;
             for s in &mut self.out {
                 s.light = policy.finish(None);
             }
             self.lit = true;
         }
-        self.is_done()
+        self.lit
     }
 
     fn light_step(&mut self, snapshot: &Snapshot, facts: &StateFacts, max_work: u32) {
@@ -342,7 +440,10 @@ impl SampleJob {
         for s in &mut self.out {
             s.light = policy.finish(grid.face_light(s.local));
         }
-        self.grid = None;
+        // The grid is kept for the mesh stage (the light of the fluid faces), then dropped.
+        if self.fluid_cells.is_empty() {
+            self.grid = None;
+        }
         self.lit = true;
     }
 
@@ -382,7 +483,7 @@ impl SampleJob {
                 Some((section, idx)) => {
                     if let Section::Uniform(state) = section {
                         let state = *state;
-                        if !self.renderable(facts, state) {
+                        if !self.visits(facts, state) {
                             // Uniform section whose state is not drawn: skip the run.
                             self.pos[2] = run_end;
                         } else {
@@ -413,7 +514,21 @@ impl SampleJob {
         self.last_work = work;
     }
 
-    /// Notes a missing-facts state and returns whether `state` is drawn.
+    /// Whether a block of `state` is looked at: drawn, or a fluid the fluid mode draws.
+    fn visits(&mut self, facts: &StateFacts, state: u16) -> bool {
+        if self.renderable(facts, state) {
+            return true;
+        }
+        facts.forms.fluid(state).is_some()
+            && match self.fluids.mode {
+                FluidMode::Quads => true,
+                FluidMode::Blocks => facts.forms.fluid_only(state),
+                FluidMode::Off => false,
+            }
+    }
+
+    /// Notes a missing-facts state and returns whether `state` is drawn as a block (a fluid-only
+    /// state never is: its model is empty).
     fn renderable(&mut self, facts: &StateFacts, state: u16) -> bool {
         if state == AIR_STATE {
             return false;
@@ -422,7 +537,7 @@ impl SampleJob {
             self.missing = true;
             return false;
         }
-        facts.is_renderable_exterior(state)
+        facts.is_renderable_exterior(state) && !facts.forms.fluid_only(state)
     }
 
     /// Tests one block and pushes it when it is drawn and exposed.
@@ -438,6 +553,30 @@ impl SampleJob {
         work: &mut u32,
         uniform_section: bool,
     ) {
+        if let Some((kind, level)) = facts.forms.fluid(state) {
+            match self.fluids.mode {
+                FluidMode::Quads => {
+                    *work = work.saturating_add(1);
+                    self.fluid_cells.push(FluidCell { pos: [x, y, z], kind, level });
+                }
+                FluidMode::Blocks if facts.forms.fluid_only(state) => {
+                    *work = work.saturating_add(1);
+                    // Surface blocks only: nothing of the same fluid above.
+                    let above = snapshot.get([x, y.saturating_add(1), z]);
+                    let covered = facts.forms.fluid(above).is_some_and(|(k, _)| k == kind);
+                    if !covered && let Some(stand_in) = self.fluids.block(kind) {
+                        let mut sample = Sample::new([x, y, z], stand_in);
+                        sample.shape = fluid_mesh::surface_height(level);
+                        self.out.push(sample);
+                        if self.out.len() >= self.maximum {
+                            self.done = true;
+                        }
+                    }
+                    return;
+                }
+                FluidMode::Blocks | FluidMode::Off => {}
+            }
+        }
         if !self.renderable(facts, state) {
             return;
         }
@@ -559,6 +698,109 @@ mod tests {
         }
         f.record_preview(12, false, true);
         f
+    }
+
+    const WATER: u16 = 30;
+    const LAVA: u16 = 31;
+    const WET_SLAB: u16 = 32;
+    const STAND_IN: u16 = 40;
+
+    fn fluid_facts() -> StateFacts {
+        use crate::preview::form::{FluidKind, Form};
+        let mut f = facts();
+        for (st, kind, only) in [(WATER, FluidKind::Water, true), (LAVA, FluidKind::Lava, true), (WET_SLAB, FluidKind::Water, false)] {
+            f.record_preview(st, false, true);
+            f.forms.record(st, Form { fluid: Some((kind, 0)), fluid_only: only, ..Form::default() }, false);
+        }
+        f.record_preview(STAND_IN, false, true);
+        f
+    }
+
+    fn run_style(snap: &Snapshot, f: &StateFacts, style: FluidStyle, max: usize, policy: LightPolicy) -> (Vec<Sample>, Vec<Quad>) {
+        let a = JarAssembly::single();
+        let mut job = SampleJob::with_light(&a, 4, max, snap.version(), policy).with_fluids(style);
+        let mut guard = 0;
+        while !job.step(snap, f, 64) {
+            guard += 1;
+            assert!(guard < 10_000);
+        }
+        job.finish_all()
+    }
+
+    fn quads_style() -> FluidStyle {
+        FluidStyle { mode: FluidMode::Quads, water_block: Some(STAND_IN), lava_block: None }
+    }
+
+    #[test]
+    fn fluids_are_quads_not_blocks() {
+        use crate::preview::fluid_mesh::QuadFace;
+        // A 2x1 pool of water (one of them a waterlogged slab) on stone, a lava cell apart.
+        let snap = snap_with(4, &[([0, 0, 0], STONE), ([1, 0, 0], STONE), ([3, 0, 0], STONE),
+            ([0, 1, 0], WATER), ([1, 1, 0], WET_SLAB), ([3, 1, 0], LAVA)]);
+        let f = fluid_facts();
+        let fixed = LightPolicy { mode: LightMode::Fixed(Light::new(2, 9)), ..LightPolicy::default() };
+        let (samples, quads) = run_style(&snap, &f, quads_style(), 100, fixed);
+        let states: Vec<u16> = samples.iter().map(|s| s.state).collect();
+        assert!(!states.contains(&WATER) && !states.contains(&LAVA), "{states:?}");
+        assert!(states.contains(&WET_SLAB), "a waterlogged block keeps its display");
+        let water_tops: Vec<&Quad> = quads.iter().filter(|q| q.face == QuadFace::Up && q.fluid == crate::preview::form::FluidKind::Water).collect();
+        assert_eq!(water_tops.len(), 1);
+        assert_eq!(water_tops[0].size, [2.0, 1.0]);
+        assert!((water_tops[0].corner[1] - (1.0 + 8.0 / 9.0)).abs() < 1e-5);
+        assert_eq!(water_tops[0].light, Some(Light::new(2, 9)));
+        let lava: Vec<&Quad> = quads.iter().filter(|q| q.fluid == crate::preview::form::FluidKind::Lava).collect();
+        assert_eq!(lava.len(), 5);
+        assert!(lava.iter().all(|q| q.light == Some(Light::new(15, 9))), "lava glows");
+        // The real light stage gives the quads a light as well (the open room: sky 15).
+        let (_, quads) = run_style(&snap, &f, quads_style(), 100, LightPolicy::default());
+        assert!(quads.iter().all(|q| q.light.is_some_and(|l| l.sky == 15)), "{quads:?}");
+    }
+
+    #[test]
+    fn blocks_mode_draws_a_squashed_stand_in_at_the_surface_only() {
+        let snap = snap_with(4, &[([0, 0, 0], WATER), ([0, 1, 0], WATER), ([2, 0, 0], LAVA)]);
+        let f = fluid_facts();
+        let style = FluidStyle { mode: FluidMode::Blocks, water_block: Some(STAND_IN), lava_block: None };
+        let (samples, quads) = run_style(&snap, &f, style, 100, LightPolicy::default());
+        assert!(quads.is_empty());
+        assert_eq!(samples.iter().map(|s| (s.local, s.state, s.shape)).collect::<Vec<_>>(), vec![([0, 1, 0], STAND_IN, 8)]);
+        // off: nothing at all
+        let off = FluidStyle { mode: FluidMode::Off, ..style };
+        let (samples, quads) = run_style(&snap, &f, off, 100, LightPolicy::default());
+        assert!(samples.is_empty() && quads.is_empty());
+    }
+
+    #[test]
+    fn quads_count_against_the_cap_and_come_first() {
+        let snap = snap_with(4, &[([0, 0, 0], STONE), ([1, 0, 0], STONE), ([2, 0, 0], STONE), ([3, 3, 3], WATER)]);
+        let f = fluid_facts();
+        // 1 water cell in the open: 5 quads; cap 6 leaves one stone.
+        let (samples, quads) = run_style(&snap, &f, quads_style(), 6, LightPolicy::default());
+        assert_eq!(quads.len(), 5);
+        assert_eq!(samples.len(), 1);
+        let (samples, quads) = run_style(&snap, &f, quads_style(), 4, LightPolicy::default());
+        assert_eq!((samples.len(), quads.len()), (0, 4));
+    }
+
+    #[test]
+    fn a_whole_section_of_water_is_one_body() {
+        // A uniform section of water (scale 16: the whole cell): 1 top and 4 sides of 16x16.
+        let mut snap = Snapshot::new(16);
+        for x in 0..16 {
+            for y in 0..16 {
+                for z in 0..16 {
+                    snap.set([x, y, z], WATER);
+                }
+            }
+        }
+        let a = JarAssembly::single();
+        let f = fluid_facts();
+        let mut job = SampleJob::new(&a, 16, 4096, snap.version()).with_fluids(quads_style());
+        while !job.step(&snap, &f, 256) {}
+        let (samples, quads) = job.finish_all();
+        assert!(samples.is_empty());
+        assert_eq!(quads.len(), 5, "{quads:#?}");
+        assert!(quads.iter().all(|q| q.size[0] == 16.0));
     }
 
     #[test]

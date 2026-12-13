@@ -1,0 +1,72 @@
+# config: preview.fluids.mode="off"
+# Plan 18 phase 4: preview.fluids.mode = "off": fluids are not drawn at all (no quad, no stand-in,
+# no display of water or lava); a waterlogged slab keeps its block display. The layout of
+# preview_fluids.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-6 ~-2 ~-6 ~6 ~-1 ~6 minecraft:stone
+wait 5t
+cmd fill ~-6 ~ ~-6 ~6 ~4 ~6 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+# the outside pond: J + (2..4, -1, 0..2), the gold block at J + (1, -1, 0)
+cmd fill ~2 ~-1 ~-2 ~4 ~-1 ~ minecraft:water
+wait 3t
+cmd setblock ~1 ~-1 ~-2 minecraft:gold_block
+wait 10t
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 10t
+
+# --- in: the outside pond seen from inside
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+expect_display_block gold_block == 1 5s
+expect_display_block stone >= 20 5s
+expect_entities text_display == 0
+expect_display_block water == 0
+expect_display_block blue_stained_glass == 0
+
+# --- build the miniature's fluids
+wait 5t
+# the pond ring (x -6..-1, z -7..-2) with gold in its west side, then 4x4 water inside
+cmd fill ~-6 ~ ~-7 ~-1 ~ ~-2 minecraft:stone
+wait 5t
+cmd setblock ~-6 ~ ~-6 minecraft:gold_block
+wait 3t
+cmd fill ~-5 ~ ~-6 ~-2 ~ ~-3 minecraft:water
+wait 3t
+# lava in a ring, far from the pond (its light would give every pond cell another light level:
+# cells of different light are separate quads)
+cmd fill ~9 ~ ~-21 ~11 ~ ~-19 minecraft:stone
+wait 5t
+cmd setblock ~10 ~ ~-20 minecraft:lava
+wait 3t
+# a waterlogged slab in a ring
+cmd fill ~1 ~ ~-7 ~3 ~ ~-5 minecraft:stone
+wait 5t
+cmd setblock ~2 ~ ~-6 minecraft:oak_slab[type=bottom,waterlogged=true]
+wait 40t
+
+# --- out: the miniature
+cmd jar exit
+expect_world_change
+expect_near $outside 3 5s
+move $outside:0,0,0
+expect_display_block gold_block == 1 5s
+expect_display_state oak_slab[waterlogged=true] == 1 5s
+expect_entities text_display == 0
+expect_display_block water == 0
+expect_display_block lava == 0
+expect_display_block blue_stained_glass == 0
+expect_display_block magma_block == 0

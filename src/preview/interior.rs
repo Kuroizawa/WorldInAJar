@@ -249,13 +249,15 @@ fn center_of(s: &InScene) -> [f64; 3] {
 
 fn entity_of(s: &InScene, item: &InteriorItem) -> EntityData {
     EntityData {
-        kind: EntityKind::Block,
+        kind: if item.is_quad() { EntityKind::Quad } else { EntityKind::Block },
         pos: center_of(s),
         state: item.state,
         translation: item.translation,
         inset_translation: item.translation,
         scale: item.scale,
         light: item.light,
+        rotation: item.rotation,
+        argb: item.argb,
     }
 }
 
@@ -265,7 +267,7 @@ fn box_center(s: &InScene, item: &InteriorItem) -> [f64; 3] {
     let at = |i: usize| -> f64 {
         c.get(i).copied().unwrap_or(0.0)
             + f64::from(item.translation.get(i).copied().unwrap_or(0.0))
-            + f64::from(item.scale.get(i).copied().unwrap_or(0.0)) * 0.5
+            + if item.is_quad() { 0.0 } else { f64::from(item.scale.get(i).copied().unwrap_or(0.0)) * 0.5 }
     };
     [at(0), at(1), at(2)]
 }
@@ -432,6 +434,7 @@ pub fn apply_items(p: &mut PreviewState, jar: JarId, new: Vec<InteriorItem>, int
         if let Some(data) = layer.data_mut(id) {
             data.state = item.state;
             data.light = item.light;
+            data.argb = item.argb;
         }
         for v in &viewers {
             layer.meta(*v, SceneId::Interior(jar), id, 0);
@@ -806,10 +809,12 @@ pub(super) fn make_params(
     min_y: i32,
 ) -> JobParams {
     let radius = cfg.preview.interior.outside_radius;
+    // Host calls (the stand-in blocks, cached after the first time) before the preview lock.
+    let fluids = crate::interior::palette::fluid_style(&cfg.preview.fluids);
     let (offsets, index, key) = state::with_preview(|p| {
         let (w, h, d) = (assembly.width(), assembly.height(), assembly.depth());
         let offsets = p.interior.offsets.get(radius, w, h, d);
-        let index = cfg.preview.blocks.keep_pairs.then(|| p.interior.offsets.index(radius, w, h, d));
+        let index = Some(p.interior.offsets.index(radius, w, h, d));
         (offsets, index, occlusion_key(world_name, origin, radius, scale, assembly))
     })
     .unwrap_or_else(|| (Arc::from(Vec::new()), None, 0));
@@ -828,6 +833,7 @@ pub(super) fn make_params(
         light: cfg.preview.lighting.mode == LightingMode::Real,
         keep_pairs: cfg.preview.blocks.keep_pairs,
         index,
+        fluids,
     }
 }
 
@@ -1308,10 +1314,13 @@ pub fn tick_sample(server: &Server, budget: &mut Budget) {
             let items = if out.unchanged {
                 None
             } else {
+                let fl = &cfg.preview.fluids;
                 let sampled = SampledScene {
                     blocks: out.blocks,
                     floor: out.floor,
                     light: out.outside_light,
+                    quads: out.quads,
+                    fluid_colors: [fl.water_color, fl.lava_color],
                 };
                 state::with_palette(|pl| Some(sampled.items(ctx.scale, ctx.size, &ctx.surfaces, &pl.facts, &ctx.light)))
                     .flatten()

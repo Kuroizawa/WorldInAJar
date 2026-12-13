@@ -15,7 +15,9 @@ use tracing::warn;
 use wiaj_core::assembly::JarAssembly;
 use wiaj_core::face::Face;
 use wiaj_core::ids::{JarId, PlayerId};
-use wiaj_core::preview::transform::portal_transform;
+use wiaj_core::preview::fluid_mesh::{Quad, QuadKey, fluid_light, shaded_argb};
+use wiaj_core::preview::form::FluidKind;
+use wiaj_core::preview::transform::{exterior_quad_transform, portal_transform};
 use wiaj_core::preview::viewer::chunk_of;
 use wiaj_core::preview::wire::Light;
 use wiaj_core::preview::{
@@ -83,6 +85,8 @@ pub struct Scene {
     samples: Vec<Sample>,
     /// `local position -> entity id` of the drawn blocks.
     blocks: HashMap<[i32; 3], i32>,
+    /// `quad -> (entity id, colour, light)` of the drawn fluid quads (plan 18).
+    quads: HashMap<QuadKey, (i32, u32, Option<Light>)>,
     portal: Option<i32>,
     job: Option<SampleJob>,
     dirty: bool,
@@ -114,6 +118,7 @@ impl Scene {
             viewer_pos: HashMap::new(),
             samples: Vec::new(),
             blocks: HashMap::new(),
+            quads: HashMap::new(),
             portal: None,
             job: None,
             dirty: true,
@@ -162,7 +167,7 @@ pub fn drop_scene(p: &mut PreviewState, jar: JarId) {
     for v in &scene.viewers {
         p.layer.hide_scene(*v, SceneId::Exterior(jar));
     }
-    for id in scene.blocks.values().copied().chain(scene.portal) {
+    for id in scene.blocks.values().copied().chain(scene.quads.values().map(|q| q.0)).chain(scene.portal) {
         p.layer.retire(id);
     }
 }
@@ -200,6 +205,8 @@ pub fn create_scene(p: &mut PreviewState, record: &JarRecord, portal_state: Opti
             inset_translation: front,
             scale: [1.0; 3],
             light: portal_light(&policy),
+            rotation: crate::preview::virtual_::NO_ROTATION,
+            argb: 0,
         });
     }
     p.scenes.insert(record.id(), scene);
@@ -258,6 +265,8 @@ pub fn apply_samples(p: &mut PreviewState, jar: JarId, new: Vec<Sample>) {
             inset_translation: translation,
             scale,
             light: s.light,
+            rotation: crate::preview::virtual_::NO_ROTATION,
+            argb: 0,
         }) else {
             warn!("preview: ran out of virtual entity ids");
             break;
@@ -288,6 +297,90 @@ pub fn apply_samples(p: &mut PreviewState, jar: JarId, new: Vec<Sample>) {
     scene.ready = true;
 }
 
+/// Applies the fluid quads of a finished job to `jar`'s scene (plan 18 §3.3): quads whose key is
+/// gone are removed, new keys spawned, a changed colour or light is one metadata packet.
+/// `colors` = `[water, lava]` ARGB.
+pub fn apply_quads(p: &mut PreviewState, jar: JarId, quads: &[Quad], colors: [u32; 2]) {
+    let PreviewState { layer, scenes, .. } = p;
+    let Some(scene) = scenes.get_mut(&jar) else {
+        return;
+    };
+    if quads.is_empty() && scene.quads.is_empty() {
+        return;
+    }
+    let origin = exterior_origin(&scene.jar);
+    let viewers: Vec<PlayerId> = scene.viewers.iter().copied().collect();
+    let new: HashMap<QuadKey, (&Quad, u32, Option<Light>)> = quads
+        .iter()
+        .map(|q| {
+            let colour = match q.fluid {
+                FluidKind::Water => colors[0],
+                FluidKind::Lava => colors[1],
+            };
+            // The light of the miniature's quads already went through the scene's policy.
+            (q.key(), (q, shaded_argb(colour, q.face), fluid_light(q.light, q.fluid)))
+        })
+        .collect();
+    let gone: Vec<QuadKey> = scene.quads.keys().filter(|k| !new.contains_key(k)).copied().collect();
+    let mut removed: Vec<i32> = Vec::with_capacity(gone.len());
+    for k in gone {
+        if let Some((id, _, _)) = scene.quads.remove(&k) {
+            removed.push(id);
+        }
+    }
+    if !removed.is_empty() {
+        for v in &viewers {
+            layer.hide(*v, SceneId::Exterior(jar), &removed);
+        }
+        for id in removed {
+            layer.retire(id);
+        }
+    }
+    let mut added: Vec<i32> = Vec::new();
+    for q in quads {
+        let key = q.key();
+        let Some(&(_, argb, light)) = new.get(&key) else {
+            continue;
+        };
+        if let Some(entry) = scene.quads.get_mut(&key) {
+            if (entry.1, entry.2) != (argb, light) {
+                *entry = (entry.0, argb, light);
+                let id = entry.0;
+                if let Some(data) = layer.data_mut(id) {
+                    data.argb = argb;
+                    data.light = light;
+                }
+                for v in &viewers {
+                    layer.meta(*v, SceneId::Exterior(jar), id, 0);
+                }
+            }
+            continue;
+        }
+        let (translation, rotation, scale) = exterior_quad_transform(q, scene.scale);
+        let Some(id) = layer.alloc(EntityData {
+            kind: EntityKind::Quad,
+            pos: origin,
+            state: 0,
+            translation,
+            inset_translation: translation,
+            scale,
+            light,
+            rotation,
+            argb,
+        }) else {
+            warn!("preview: ran out of virtual entity ids");
+            break;
+        };
+        scene.quads.insert(key, (id, argb, light));
+        added.push(id);
+    }
+    if !added.is_empty() {
+        for v in &viewers {
+            layer.show(*v, &scene.world, SceneId::Exterior(jar), added.iter().map(|&id| (id, 0u8)));
+        }
+    }
+}
+
 /// Adds `viewer` (standing at `pos`) to `jar`'s scene and queues the whole current scene for it:
 /// the portal face first, then the blocks nearest to the viewer first. A viewer already in the
 /// scene is left alone.
@@ -304,8 +397,8 @@ pub fn enter_viewer(p: &mut PreviewState, jar: JarId, viewer: PlayerId, pos: [f6
     if inset {
         scene.inset.insert(viewer);
     }
-    let mut list: Vec<(f64, i32)> = Vec::with_capacity(scene.blocks.len());
-    for &id in scene.blocks.values() {
+    let mut list: Vec<(f64, i32)> = Vec::with_capacity(scene.blocks.len().saturating_add(scene.quads.len()));
+    for id in scene.blocks.values().copied().chain(scene.quads.values().map(|q| q.0)) {
         let d = layer.data(id).map_or(f64::MAX, |data| {
             let c = data.center();
             (c[0] - pos[0]).powi(2) + (c[1] - pos[1]).powi(2) + (c[2] - pos[2]).powi(2)
@@ -683,7 +776,9 @@ pub fn tick_sample(_server: &Server, budget: &mut Budget) {
                     note_host_calls(u64::from(calls));
                 }
                 (
-                    SampleJob::with_light(&assembly, scale, maximum, version, light).with_pairs(cfg.preview.blocks.keep_pairs),
+                    SampleJob::with_light(&assembly, scale, maximum, version, light)
+                        .with_pairs(cfg.preview.blocks.keep_pairs)
+                        .with_fluids(palette::fluid_style(&cfg.preview.fluids)),
                     cell,
                     scale,
                 )
@@ -712,11 +807,13 @@ pub fn tick_sample(_server: &Server, budget: &mut Budget) {
 
         if done {
             let missing = job.missing_facts();
-            let samples = job.finish();
-            let capped = maximum > 0 && samples.len() >= maximum;
+            let (samples, quads) = job.finish_all();
+            let capped = maximum > 0 && samples.len().saturating_add(quads.len()) >= maximum;
+            let colors = [cfg.preview.fluids.water_color, cfg.preview.fluids.lava_color];
             let warn_now = state::with_preview(|p| {
                 let warn_now = capped && p.scenes.get(&jid).is_some_and(|s| !s.cap_warned);
                 apply_samples(p, jid, samples);
+                apply_quads(p, jid, &quads, colors);
                 if let Some(scene) = p.scenes.get_mut(&jid) {
                     if warn_now {
                         scene.cap_warned = true;

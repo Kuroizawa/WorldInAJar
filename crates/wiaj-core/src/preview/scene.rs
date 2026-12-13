@@ -14,7 +14,10 @@ use crate::preview::interior::{
     FloorSample, OutsideLight, OutsideSample, SEALED_BACKING_OUTWARD, Side, face_transform, floor_transform,
     inner_faces, interior_block_transform,
 };
+use crate::preview::fluid_mesh::{Quad, QuadKey, fluid_light, shaded_argb};
+use crate::preview::form::FluidKind;
 use crate::preview::sample::LightPolicy;
+use crate::preview::transform::quad_transform;
 use crate::preview::wire::Light;
 use crate::snapshot::StateFacts;
 
@@ -35,6 +38,8 @@ pub enum InteriorKey {
         /// `2 * n` for the `n`-th rectangle of this cell and side, `+ 1` = the sealed door portal.
         layer: u8,
     },
+    /// A fluid quad (plan 18 §3.3): a text display showing its background rectangle.
+    Quad(QuadKey),
 }
 
 /// One interior display: block state plus its transform relative to the cell centre.
@@ -50,6 +55,24 @@ pub struct InteriorItem {
     pub scale: [f32; 3],
     /// Brightness override (plan 17), `None` = the client's own light at the entity.
     pub light: Option<Light>,
+    /// Left rotation `(x, y, z, w)` (identity for blocks; a quad's facing).
+    pub rotation: [f32; 4],
+    /// Background colour of a quad (ARGB, side faces shaded); `0` for blocks.
+    pub argb: u32,
+}
+
+impl InteriorItem {
+    /// A block display item (identity rotation, no colour).
+    #[must_use]
+    pub const fn block(key: InteriorKey, state: u16, translation: [f32; 3], scale: [f32; 3], light: Option<Light>) -> Self {
+        Self { key, state, translation, scale, light, rotation: [0.0, 0.0, 0.0, 1.0], argb: 0 }
+    }
+
+    /// Whether the item is a fluid quad (a text display).
+    #[must_use]
+    pub const fn is_quad(&self) -> bool {
+        matches!(self.key, InteriorKey::Quad(_))
+    }
 }
 
 /// Block states the surfaces are made of (resolved by the plugin once).
@@ -118,17 +141,17 @@ pub fn build_surfaces(
         let portal = if face.door { door.and_then(|d| states.portal_for(d.face)) } else { None };
         let mut push = |state: u16, is_portal: bool, outward: f32, layer: u8| {
             let (translation, sc) = face_transform(&face, size, is_portal, outward);
-            out.push(InteriorItem {
-                key: InteriorKey::Surface {
+            out.push(InteriorItem::block(
+                InteriorKey::Surface {
                     cell: face.cell,
                     side: face.side,
                     layer,
                 },
                 state,
                 translation,
-                scale: sc,
-                light: None,
-            });
+                sc,
+                None,
+            ));
         };
         if sealed {
             push(states.black, false, if face.door { SEALED_BACKING_OUTWARD } else { 0.0 }, layer);
@@ -145,7 +168,7 @@ pub fn build_surfaces(
 }
 
 /// The sampled part of a normal interior scene.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct InteriorScene {
     /// Outside blocks, nearest first.
     pub blocks: Vec<OutsideSample>,
@@ -153,6 +176,10 @@ pub struct InteriorScene {
     pub floor: Vec<FloorSample>,
     /// The light of the outside (empty when it was not read).
     pub light: OutsideLight,
+    /// Fluid quads (plan 18), raw light.
+    pub quads: Vec<Quad>,
+    /// `[water, lava]` ARGB colours of the quads (`preview.fluids.*-color`).
+    pub fluid_colors: [u32; 2],
 }
 
 /// The brightness of a surface (wall, floor glass, ceiling, portal) of the jar: the light of the
@@ -161,7 +188,7 @@ pub struct InteriorScene {
 pub fn surface_light(key: InteriorKey, light: &OutsideLight, policy: &LightPolicy) -> Option<Light> {
     let cell = match key {
         InteriorKey::Surface { cell, .. } | InteriorKey::Floor(cell) => Some(cell),
-        InteriorKey::Block(_) => None,
+        InteriorKey::Block(_) | InteriorKey::Quad(_) => None,
     };
     policy.finish(cell.and_then(|c| light.at(c)))
 }
@@ -185,26 +212,49 @@ impl InteriorScene {
             }
             let (translation, sc) = floor_transform(f.cell, scale, size);
             // The floor block's visible face is its top: the light of the jar cell above it.
-            out.push(InteriorItem {
-                key: InteriorKey::Floor(f.cell),
-                state: f.state,
+            out.push(InteriorItem::block(
+                InteriorKey::Floor(f.cell),
+                f.state,
                 translation,
-                scale: sc,
-                light: surface_light(InteriorKey::Floor(f.cell), &self.light, policy),
-            });
+                sc,
+                surface_light(InteriorKey::Floor(f.cell), &self.light, policy),
+            ));
         }
         out.extend(surfaces.iter().map(|s| InteriorItem {
             light: surface_light(s.key, &self.light, policy),
             ..*s
         }));
         for b in &self.blocks {
-            let (translation, sc) = interior_block_transform(b.d, scale, size);
+            let (translation, mut sc) = interior_block_transform(b.d, scale, size);
+            if b.shape != 0 {
+                // A fluid stand-in (plan 18, mode `blocks`): squashed to the fluid height.
+                sc[1] = sc[1] * f32::from(b.shape.min(9)) / 9.0;
+            }
+            out.push(InteriorItem::block(
+                InteriorKey::Block(b.d),
+                b.state,
+                translation,
+                sc,
+                policy.finish(self.light.face(b.d)),
+            ));
+        }
+        let h = super::interior::half_size(size);
+        let s = scale as f32;
+        let map = |p: [f32; 3]| [p[0] * s - h[0], p[1] * s - h[1], p[2] * s - h[2]];
+        for q in &self.quads {
+            let (translation, rotation, sc) = quad_transform(q, &map, s);
+            let colour = match q.fluid {
+                FluidKind::Water => self.fluid_colors[0],
+                FluidKind::Lava => self.fluid_colors[1],
+            };
             out.push(InteriorItem {
-                key: InteriorKey::Block(b.d),
-                state: b.state,
+                key: InteriorKey::Quad(q.key()),
+                state: 0,
                 translation,
                 scale: sc,
-                light: policy.finish(self.light.face(b.d)),
+                light: fluid_light(policy.finish(q.light), q.fluid),
+                rotation,
+                argb: shaded_argb(colour, q.face),
             });
         }
         out
@@ -241,11 +291,11 @@ pub fn diff_items(old: &[InteriorItem], new: &[InteriorItem]) -> SceneDiff {
     for n in new {
         match old_map.get(&n.key) {
             None => out.add.push(*n),
-            Some(o) if o.translation != n.translation || o.scale != n.scale => {
+            Some(o) if o.translation != n.translation || o.scale != n.scale || o.rotation != n.rotation => {
                 replaced.insert(n.key);
                 out.add.push(*n);
             }
-            Some(o) if o.state != n.state || o.light != n.light => out.change.push(*n),
+            Some(o) if o.state != n.state || o.light != n.light || o.argb != n.argb => out.change.push(*n),
             Some(_) => {}
         }
     }
@@ -274,13 +324,7 @@ mod tests {
     }
 
     fn item(key: InteriorKey, state: u16, t: f32) -> InteriorItem {
-        InteriorItem {
-            key,
-            state,
-            translation: [t, 0.0, 0.0],
-            scale: [1.0; 3],
-            light: None,
-        }
+        InteriorItem::block(key, state, [t, 0.0, 0.0], [1.0; 3], None)
     }
 
     #[test]
@@ -384,9 +428,10 @@ mod tests {
         light.insert([0, 0, 0], Light::new(2, 15)); // the jar cell
         light.insert([2, 0, 0], Light::new(12, 9)); // air next to the outside block
         let scene = InteriorScene {
-            blocks: vec![OutsideSample { d: [1, 0, 0], state: 5 }, OutsideSample { d: [5, 5, 5], state: 5 }],
+            blocks: vec![OutsideSample::new([1, 0, 0], 5), OutsideSample::new([5, 5, 5], 5)],
             floor: vec![FloorSample { cell: [0, 0, 0], state: 5 }],
             light,
+            ..InteriorScene::default()
         };
         let surfaces = vec![item(InteriorKey::Surface { cell: [0, 0, 0], side: Side::Up, layer: 0 }, 10, 0.0)];
         let policy = LightPolicy::default();
@@ -420,12 +465,13 @@ mod tests {
         let mut facts = StateFacts::new();
         facts.record_renderable_interior(5, true);
         let scene = InteriorScene {
-            blocks: vec![OutsideSample { d: [1, 0, 0], state: 5 }],
+            blocks: vec![OutsideSample::new([1, 0, 0], 5)],
             floor: vec![
                 FloorSample { cell: [0, 0, 0], state: 5 },
                 FloorSample { cell: [1, 0, 0], state: 0 },
             ],
             light: OutsideLight::default(),
+            ..InteriorScene::default()
         };
         let surfaces = vec![item(InteriorKey::Surface { cell: [0, 0, 0], side: Side::Up, layer: 0 }, 10, 0.0)];
         let items = scene.items(2, [4, 2, 2], &surfaces, &facts, &LightPolicy::default());

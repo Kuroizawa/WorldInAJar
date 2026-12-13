@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use crate::assembly::JarAssembly;
 use crate::occlusion::{OccluderGrid, OcclusionJob, PreviewOcclusion};
+use crate::preview::fluid_mesh::{self, FluidCell, FluidMode, FluidStyle, Quad};
 use crate::preview::wire::Light;
 use crate::snapshot::{AIR_STATE, StateFacts};
 
@@ -489,6 +490,17 @@ pub struct OutsideSample {
     pub d: [i32; 3],
     /// Runtime block state id.
     pub state: u16,
+    /// `0` = an ordinary block; `1..=9` = a fluid stand-in of height `shape / 9` (plan 18,
+    /// `preview.fluids.mode = "blocks"`).
+    pub shape: u8,
+}
+
+impl OutsideSample {
+    /// An ordinary block.
+    #[must_use]
+    pub const fn new(d: [i32; 3], state: u16) -> Self {
+        Self { d, state, shape: 0 }
+    }
 }
 
 /// The outside block under a bottom-exposed assembly cell (air included).
@@ -652,6 +664,8 @@ pub struct JobParams {
     pub keep_pairs: bool,
     /// The index of `offsets` ([`OffsetCache::index`]); built by the job when `None` and needed.
     pub index: Option<Arc<OffsetIndex>>,
+    /// How fluids are drawn (plan 18 §3.3, `[preview.fluids]`).
+    pub fluids: FluidStyle,
 }
 
 /// Stage of an [`InteriorJob`].
@@ -698,6 +712,9 @@ pub struct JobOutput {
     pub light: Option<Arc<Vec<u8>>>,
     /// The light by position for the scene ([`OutsideLight`]); empty when `light` is `None`.
     pub outside_light: OutsideLight,
+    /// Fluid quads (mode `quads`, plan 18), in offset blocks; their light is the **raw** light of
+    /// the place each face looks into (the scene applies the lighting policy).
+    pub quads: Vec<Quad>,
 }
 
 /// The light of the outside around a jar, by offset from the jar origin: only the non-occluding
@@ -795,6 +812,10 @@ pub struct InteriorJob {
     light_skip: bool,
     /// The floor states after the pair rule (`None`: as read).
     floor_states: Option<Vec<u16>>,
+    /// Fluid cells met by the selection and whether their faces are drawn (mode `quads`).
+    fluid_cells: Vec<(FluidCell, bool)>,
+    /// The fluid quads.
+    quads: Vec<Quad>,
 }
 
 impl InteriorJob {
@@ -831,6 +852,8 @@ impl InteriorJob {
             light_reads: 0,
             light_skip: false,
             floor_states: None,
+            fluid_cells: Vec::new(),
+            quads: Vec::new(),
             p: params,
         }
     }
@@ -1284,8 +1307,29 @@ impl InteriorJob {
                 Some(v) => v.get(i).copied().unwrap_or(false) || (pairs && self.promoted(facts, d, state, v)),
                 None => facts.is_renderable_interior(state) && self.exposed(d),
             };
+            let mut sample = OutsideSample::new(d, state);
+            if let Some((kind, level)) = facts.forms.fluid(state) {
+                match self.p.fluids.mode {
+                    FluidMode::Quads => self.fluid_cells.push((FluidCell { pos: d, kind, level }, shown)),
+                    FluidMode::Blocks if facts.forms.fluid_only(state) => {
+                        // A stand-in at the surface only: nothing of the same fluid above.
+                        let above = self.state_at([d[0], d[1].saturating_add(1), d[2]]);
+                        let covered = facts.forms.fluid(above).is_some_and(|(k, _)| k == kind);
+                        match self.p.fluids.block(kind) {
+                            Some(stand_in) if !covered => {
+                                sample = OutsideSample { d, state: stand_in, shape: fluid_mesh::surface_height(level) };
+                            }
+                            _ => continue,
+                        }
+                    }
+                    FluidMode::Blocks | FluidMode::Off => {}
+                }
+            }
+            if facts.forms.fluid_only(state) && sample.shape == 0 {
+                continue; // a fluid's own block draws nothing
+            }
             if shown {
-                self.blocks.push(OutsideSample { d, state });
+                self.blocks.push(sample);
                 if self.blocks.len() >= self.p.max_blocks {
                     self.truncated = true;
                     self.select_cursor = total;
@@ -1294,8 +1338,57 @@ impl InteriorJob {
             }
         }
         if self.select_cursor >= total {
+            self.mesh_fluids(facts);
             self.pair_rewrite(facts);
             self.stage = Stage::Done;
+        }
+    }
+
+    /// The state read at offset `d`, air when `d` was not sampled.
+    fn state_at(&mut self, d: [i32; 3]) -> u16 {
+        if self.p.index.is_none() {
+            self.p.index = Some(Arc::new(OffsetIndex::new(&self.p.offsets)));
+        }
+        self.p
+            .index
+            .as_ref()
+            .and_then(|ix| ix.get(d))
+            .map_or(AIR_STATE, |j| self.off_state(j))
+    }
+
+    /// Plan 18 §3.3: the quads of the fluid cells met by the selection (faces only for the cells
+    /// drawn; hidden cells still count as fluid for their neighbours). Quads count against
+    /// `max-blocks` like blocks and are kept first: the farthest blocks make room.
+    fn mesh_fluids(&mut self, facts: &StateFacts) {
+        if self.fluid_cells.is_empty() {
+            return;
+        }
+        if self.p.index.is_none() {
+            self.p.index = Some(Arc::new(OffsetIndex::new(&self.p.offsets)));
+        }
+        let cells: Vec<FluidCell> = self.fluid_cells.iter().map(|(c, _)| *c).collect();
+        let emit: Vec<bool> = self.fluid_cells.iter().map(|(_, e)| *e).collect();
+        let light = self.outside_light();
+        let index = self.p.index.clone();
+        let states = &self.states;
+        let occluding = |p: [i32; 3]| {
+            index
+                .as_ref()
+                .and_then(|ix| ix.get(p))
+                .and_then(|j| states.get(j))
+                .is_some_and(|&s| facts.is_occluding(s))
+        };
+        self.quads = fluid_mesh::mesh(&cells, &occluding, &|p, _| light.at(p), &|i| emit.get(i).copied().unwrap_or(false));
+        self.fluid_cells = Vec::new();
+        let max = self.p.max_blocks;
+        if self.blocks.len().saturating_add(self.quads.len()) > max {
+            self.truncated = true;
+            if self.quads.len() >= max {
+                self.quads.truncate(max);
+                self.blocks.clear();
+            } else {
+                self.blocks.truncate(max.saturating_sub(self.quads.len()));
+            }
         }
     }
 
@@ -1429,6 +1522,7 @@ impl InteriorJob {
             None
         };
         JobOutput {
+            quads: std::mem::take(&mut self.quads),
             light,
             outside_light,
             unchanged: self.unchanged,
@@ -1476,6 +1570,7 @@ mod tests {
             light: false,
             keep_pairs: true,
             index: None,
+            fluids: FluidStyle::default(),
         }
     }
 
@@ -1983,6 +2078,70 @@ mod tests {
     }
 
     #[test]
+    fn fluids_outside_are_quads_stand_ins_or_nothing() {
+        use crate::preview::fluid_mesh::QuadFace;
+        use crate::preview::form::{FluidKind, Form};
+        const WATER: u16 = 30;
+        const STAND_IN: u16 = 40;
+        let mut f = facts();
+        f.record_preview(WATER, false, true);
+        f.record_renderable_interior(WATER, true);
+        f.forms.record(WATER, Form { fluid: Some((FluidKind::Water, 0)), fluid_only: true, ..Form::default() }, false);
+        // A 2x2 pond at y = -1 in a stone ground, next to the jar.
+        let mut world = World::new();
+        for x in -4..=4 {
+            for z in -4..=4 {
+                world.insert(at([x, -1, z]), STONE);
+                world.insert(at([x, -2, z]), STONE);
+            }
+        }
+        for (x, z) in [(1, 0), (2, 0), (1, 1), (2, 1)] {
+            world.insert(at([x, -1, z]), WATER);
+        }
+        let run_mode = |mode: FluidMode, occlusion: bool| {
+            let mut p = params(4, 4096, occlusion);
+            p.fluids = FluidStyle { mode, water_block: Some(STAND_IN), lava_block: None };
+            let mut job = InteriorJob::new(p, None);
+            run_with(&mut job, &world, &f);
+            job.finish()
+        };
+        for occlusion in [false, true] {
+            let out = run_mode(FluidMode::Quads, occlusion);
+            assert!(!out.blocks.iter().any(|b| b.state == WATER), "occlusion={occlusion}");
+            let tops: Vec<&Quad> = out.quads.iter().filter(|q| q.face == QuadFace::Up).collect();
+            assert_eq!(tops.len(), 1, "occlusion={occlusion}: {:?}", out.quads);
+            assert_eq!(tops[0].size, [2.0, 2.0]);
+            assert!((tops[0].corner[1] - (-1.0 + 8.0 / 9.0)).abs() < 1e-5);
+            assert_eq!(out.quads.len(), 1, "sides against stone are not drawn");
+        }
+        let out = run_mode(FluidMode::Blocks, true);
+        assert!(out.quads.is_empty());
+        let stand: Vec<&OutsideSample> = out.blocks.iter().filter(|b| b.state == STAND_IN).collect();
+        assert_eq!(stand.len(), 4);
+        assert!(stand.iter().all(|b| b.shape == 8));
+        let out = run_mode(FluidMode::Off, true);
+        assert!(out.quads.is_empty());
+        assert!(!out.blocks.iter().any(|b| b.state == WATER || b.state == STAND_IN));
+        // The cap: quads count like blocks; a cap that reaches the pond keeps its quad and drops
+        // the farthest block for it.
+        let full = run_mode(FluidMode::Quads, false).blocks.len();
+        let mut met = false;
+        for cap in 1..=full + 1 {
+            let mut p = params(4, cap, false);
+            p.fluids = FluidStyle { mode: FluidMode::Quads, water_block: None, lava_block: None };
+            let mut job = InteriorJob::new(p, None);
+            run_with(&mut job, &world, &f);
+            let out = job.finish();
+            assert!(out.blocks.len() + out.quads.len() <= cap, "cap {cap}");
+            if out.quads.len() == 1 && out.truncated {
+                met = true;
+                assert_eq!(out.blocks.len(), cap - 1);
+            }
+        }
+        assert!(met);
+    }
+
+    #[test]
     fn a_pair_cut_by_the_interior_cap_is_drawn_alone() {
         let f = pair_facts();
         let (l, r) = ([1, 0, 0], [2, 0, 0]);
@@ -1991,7 +2150,7 @@ mod tests {
         run_with(&mut job, &world, &f);
         let out = job.finish();
         assert!(out.truncated);
-        assert_eq!(out.blocks, vec![OutsideSample { d: l, state: SINGLE }]);
+        assert_eq!(out.blocks, vec![OutsideSample::new(l, SINGLE)]);
         // Without the cap both are drawn as they are.
         let mut job = InteriorJob::new(params(4, 4096, false), None);
         run_with(&mut job, &world, &f);
@@ -2002,7 +2161,7 @@ mod tests {
         p.keep_pairs = false;
         let mut job = InteriorJob::new(p, None);
         run_with(&mut job, &world, &f);
-        assert_eq!(job.finish().blocks, vec![OutsideSample { d: l, state: LEFT }]);
+        assert_eq!(job.finish().blocks, vec![OutsideSample::new(l, LEFT)]);
     }
 
     #[test]

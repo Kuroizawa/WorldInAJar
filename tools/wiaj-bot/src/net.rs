@@ -1155,7 +1155,7 @@ async fn reader_loop(
                     tr.log(&format!("<< item entity {eid} spawned at {x:.2} {y:.2} {z:.2}"));
                     lock(&state).item_entities.push(ItemEntity { id: eid, pos: Vector3::new(x, y, z), removed: false });
                 }
-                if ty != block_display_type && ty != item_type {
+                if entities::display_kind(ty).is_none() && ty != item_type {
                     tr.log(&format!("<< entity {eid} (type {ty}) spawned at {x:.1} {y:.1} {z:.1}"));
                 }
                 {
@@ -1167,11 +1167,11 @@ async fn reader_loop(
                         st.duplicate_spawns.push(eid);
                         tr.log(&format!("!! duplicate spawn of block display {eid}"));
                     }
-                    if ty == block_display_type {
+                    if entities::display_kind(ty).is_some() {
                         // velocity (zero vector = 1 byte), pitch, yaw, head yaw, data (VarInt)
                         let rest = s.len();
                         if rest != 5 {
-                            st.packet_errors.push(format!("block display {eid}: spawn packet has {rest} trailing byte(s), expected 5"));
+                            st.packet_errors.push(format!("display {eid} (type {ty}): spawn packet has {rest} trailing byte(s), expected 5"));
                         }
                     }
                 }
@@ -1247,7 +1247,7 @@ async fn reader_loop(
                     }
                     st.remove_log.push(eid);
                     if let Some(e) = st.entities.remove(&eid)
-                        && e.ty != block_display_type
+                        && entities::display_kind(e.ty).is_none()
                         && e.ty != item_type
                     {
                         tr.log(&format!("<< entity {eid} (type {}) removed at {:.1} {:.1} {:.1}", e.ty, e.pos.x, e.pos.y, e.pos.z));
@@ -1257,7 +1257,7 @@ async fn reader_loop(
                 let eid = s.get_var_int().map_err(|e| e.to_string())?.0;
                 let mut st = lock(&state);
                 // Every entity but block displays: name, label, pose and flags (plan 17 phase 5).
-                if st.entities.get(&eid).is_some_and(|e| e.ty != block_display_type) {
+                if st.entities.get(&eid).is_some_and(|e| entities::display_kind(e.ty).is_none()) {
                     // (stops at the first serializer the bot does not know: item stacks, ...)
                     let (seen, _) = entities::scan_meta(s);
                     if let Some(e) = st.entities.get_mut(&eid) {
@@ -1279,16 +1279,17 @@ async fn reader_loop(
                         }
                     }
                 }
-                // Only block displays are decoded (strictly); everything else is the server's own.
-                if st.entities.get(&eid).is_some_and(|e| e.ty == block_display_type) {
-                    match entities::decode_block_display(s) {
+                // Only the displays the plugin sends are decoded (strictly); everything else is the
+                // server's own.
+                if let Some(kind) = st.entities.get(&eid).and_then(|e| entities::display_kind(e.ty)) {
+                    match entities::decode_display(s, kind) {
                         Ok(meta) => {
                             if let Some(e) = st.entities.get_mut(&eid) {
                                 entities::apply(e, &meta);
                             }
                         }
                         Err(err) => {
-                            let msg = format!("block display {eid}: malformed metadata: {err} (bytes {s:02x?})");
+                            let msg = format!("{kind:?} display {eid}: malformed metadata: {err} (bytes {s:02x?})");
                             tr.log(&format!("!! {msg}"));
                             st.packet_errors.push(msg);
                         }

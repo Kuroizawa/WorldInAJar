@@ -18,8 +18,8 @@ use tracing::debug;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::preview::Out;
 use wiaj_core::preview::wire::{
-    self, BlockDisplaySpec, Light, block_change_metadata, block_display_metadata, block_display_spawn,
-    translation_metadata,
+    self, BlockDisplaySpec, Light, QuadSpec, R_TEXT_DISPLAY, block_change_metadata, block_display_metadata,
+    block_display_spawn, display_spawn, quad_change_metadata, quad_metadata, translation_metadata,
 };
 
 use crate::state::{self, PreviewState};
@@ -45,6 +45,8 @@ pub enum EntityKind {
     Block,
     /// The portal face; its translation depends on the side the viewer stands on.
     Portal,
+    /// A fluid quad (plan 18 §3.3): a text display showing only its background rectangle.
+    Quad,
 }
 
 /// Payload of one virtual block display.
@@ -64,7 +66,14 @@ pub struct EntityData {
     pub scale: [f32; 3],
     /// Brightness override (Plan 17); `None` = the client's light at `pos`.
     pub light: Option<Light>,
+    /// Left rotation `(x, y, z, w)` (a quad's facing; identity for blocks).
+    pub rotation: [f32; 4],
+    /// Background colour of a quad (ARGB); unused for blocks.
+    pub argb: u32,
 }
+
+/// The identity rotation.
+pub const NO_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 impl EntityData {
     /// Wire spec for `variant` (only the portal has two).
@@ -84,13 +93,26 @@ impl EntityData {
         }
     }
 
+    /// Wire spec of a quad.
+    #[must_use]
+    pub const fn quad_spec(&self) -> QuadSpec {
+        QuadSpec {
+            pos: self.pos,
+            translation: self.translation,
+            rotation: self.rotation,
+            scale: self.scale,
+            argb: self.argb,
+            brightness: self.light,
+        }
+    }
+
     /// World-space centre of the drawn box (distance sorting only).
     #[must_use]
     pub fn center(&self) -> [f64; 3] {
         let c = |i: usize| -> f64 {
             let p = self.pos.get(i).copied().unwrap_or(0.0);
             let t = self.translation.get(i).copied().unwrap_or(0.0);
-            let s = self.scale.get(i).copied().unwrap_or(1.0);
+            let s = if self.kind == EntityKind::Quad { 0.0 } else { self.scale.get(i).copied().unwrap_or(1.0) };
             p + f64::from(t) + f64::from(s) * 0.5
         };
         [c(0), c(1), c(2)]
@@ -108,7 +130,10 @@ fn uuid_of(id: i32) -> Uuid {
 #[must_use]
 pub fn spawn_packets(id: i32, data: &EntityData, variant: u8) -> [ClientboundPacket; 2] {
     let spec = data.spec(variant);
-    let f = block_display_spawn(id, spec.pos);
+    let (f, metadata) = match data.kind {
+        EntityKind::Quad => (display_spawn(id, R_TEXT_DISPLAY, spec.pos), quad_metadata(&data.quad_spec())),
+        EntityKind::Block | EntityKind::Portal => (block_display_spawn(id, spec.pos), block_display_metadata(&spec)),
+    };
     [
         ClientboundPacket::CSpawnEntity(CSpawnEntity {
             entity_id: f.entity_id,
@@ -121,10 +146,7 @@ pub fn spawn_packets(id: i32, data: &EntityData, variant: u8) -> [ClientboundPac
             head_yaw: f.head_yaw,
             data: f.data,
         }),
-        ClientboundPacket::CSetEntityMetadata(CSetEntityMetadata {
-            entity_id: id,
-            metadata: block_display_metadata(&spec),
-        }),
+        ClientboundPacket::CSetEntityMetadata(CSetEntityMetadata { entity_id: id, metadata }),
     ]
 }
 
@@ -135,6 +157,7 @@ pub fn meta_packet(id: i32, data: &EntityData, variant: u8) -> ClientboundPacket
     let metadata = match data.kind {
         EntityKind::Block => block_change_metadata(data.state, data.light),
         EntityKind::Portal => translation_metadata(data.spec(variant).translation),
+        EntityKind::Quad => quad_change_metadata(data.argb, data.light),
     };
     ClientboundPacket::CSetEntityMetadata(CSetEntityMetadata {
         entity_id: id,

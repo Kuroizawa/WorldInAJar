@@ -116,11 +116,14 @@ expect_display_state oak_wall_sign[facing=south] == 1
 expect_display_state player_head[rotation=0] == 1
 # a miniature cube: edge (1 - 2 * 0.0005) / 32
 expect_display_box chest 0.0312188 0.0312188 0.0312188 tol=0.00002
-# today's defects (plan 18 phase 1, against the unchanged plugin): a display of water and of lava
-# that draws nothing, no sign text, no item display
-expect_display_block water == 1
-expect_display_block lava == 1
-expect_entities text_display == 0
+# fluids (plan 18 phase 4): no block display of water or lava (their model is empty); each is one
+# top quad (its sides face the stone ring); lava glows at block light 15
+expect_display_block water == 0
+expect_display_block lava == 0
+expect_quad water == 1
+expect_quad lava == 1 light:block==15
+expect_entities text_display == 2
+# no item display (the player head has no profile: a block display as before)
 expect_entities item_display == 0
 
 # --- materialization keeps every state: attach a second jar east of the first (new cell, built

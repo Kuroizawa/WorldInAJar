@@ -37,6 +37,11 @@
 
 /// `CSpawnEntity.r_type` of a `block_display` (protocol id, **not** the WIT enum index).
 pub const R_BLOCK_DISPLAY: i32 = 15;
+/// `CSpawnEntity.r_type` of a `text_display` (`pumpkin-data/src/generated/entity_type.rs`,
+/// `TEXT_DISPLAY`, `id: 137`; plan 18: fluid quads and sign text).
+pub const R_TEXT_DISPLAY: i32 = 137;
+/// `CSpawnEntity.r_type` of an `item_display` (`entity_type.rs`, `ITEM_DISPLAY`, `id: 75`).
+pub const R_ITEM_DISPLAY: i32 = 75;
 
 /// Plan 10 C3: the skin of a mannequin mirror is sent per viewer as a *Set Entity Data* packet for
 /// the mirror's **real** entity id. Every constant and layout below is the one the running server
@@ -76,6 +81,15 @@ pub mod ty {
     pub const BLOCK_STATE: i32 = 14;
     /// 3 x `f32` big-endian.
     pub const VECTOR3: i32 = 39;
+    /// Text component: the network NBT tag (type byte, payload, no name)
+    /// (`meta_data_type.rs`, `COMPONENT`; `entity_metadata.rs`, `impl MetadataSerializer for
+    /// TextComponent` -> `TextComponent::encode_for_version` -> `NbtTag::serialize`).
+    pub const COMPONENT: i32 = 5;
+    /// Item stack (`meta_data_type.rs`, `ITEM_STACK`).
+    pub const ITEM_STACK: i32 = 7;
+    /// 4 x `f32` big-endian, `x, y, z, w` (`meta_data_type.rs`, `QUATERNION`;
+    /// `impl MetadataSerializer for [f32; 4]`).
+    pub const QUATERNION: i32 = 40;
 }
 
 /// Metadata indices of a `block_display` (`tracked_data.rs`, module `block_display`).
@@ -92,6 +106,25 @@ pub mod index {
     pub const VIEW_RANGE: u8 = 17;
     /// Block display: block state (block_state).
     pub const BLOCK_STATE: u8 = 23;
+    /// Display: left rotation (quaternion, default identity) (`tracked_data.rs`, module
+    /// `text_display`, `DATA_LEFT_ROTATION_ID`, the same for every display).
+    pub const LEFT_ROTATION: u8 = 13;
+    /// Text display: text (component) (`text_display::DATA_TEXT_ID`).
+    pub const TEXT: u8 = 23;
+    /// Text display: line width (int, default 200) (`DATA_LINE_WIDTH_ID`).
+    pub const LINE_WIDTH: u8 = 24;
+    /// Text display: background colour (int ARGB, default `0x40000000`)
+    /// (`DATA_BACKGROUND_COLOR_ID`).
+    pub const BACKGROUND: u8 = 25;
+    /// Text display: text opacity (byte, default -1) (`DATA_TEXT_OPACITY_ID`).
+    pub const TEXT_OPACITY: u8 = 26;
+    /// Text display: style flags (byte: 1 shadow, 2 see-through, 4 default background, 8-16
+    /// alignment; default 0) (`DATA_STYLE_FLAGS_ID`).
+    pub const STYLE_FLAGS: u8 = 27;
+    /// Item display: item (item stack) (`item_display::DATA_ITEM_STACK_ID`).
+    pub const ITEM: u8 = 23;
+    /// Item display: display context (byte) (`item_display::DATA_ITEM_DISPLAY_ID`).
+    pub const ITEM_CONTEXT: u8 = 24;
 }
 
 /// Metadata indices of a `mannequin` (`tracked_data.rs`, module `mannequin`).
@@ -177,6 +210,32 @@ impl MetaWriter {
         for c in v {
             self.0.extend_from_slice(&c.to_be_bytes());
         }
+        self
+    }
+
+    /// Appends a quaternion entry (`x, y, z, w`).
+    #[must_use]
+    pub fn quaternion(mut self, index: u8, q: [f32; 4]) -> Self {
+        self.head(index, ty::QUATERNION);
+        for c in q {
+            self.0.extend_from_slice(&c.to_be_bytes());
+        }
+        self
+    }
+
+    /// Appends a byte entry.
+    #[must_use]
+    pub fn byte(mut self, index: u8, v: u8) -> Self {
+        self.head(index, ty::BYTE);
+        self.0.push(v);
+        self
+    }
+
+    /// Appends a text-component entry from its network NBT bytes (see [`nbt_string_tag`]).
+    #[must_use]
+    pub fn component(mut self, index: u8, nbt: &[u8]) -> Self {
+        self.head(index, ty::COMPONENT);
+        self.0.extend_from_slice(nbt);
         self
     }
 
@@ -471,6 +530,89 @@ pub fn block_change_metadata(state: u16, light: Option<Light>) -> Vec<u8> {
     w.block_state(index::BLOCK_STATE, state).finish()
 }
 
+/// The network NBT of a plain text component: a string tag (`0x08`, `u16` length, modified
+/// UTF-8). `None` when the text is too long for one tag or holds a NUL or a character outside the
+/// basic plane (their modified UTF-8 differs from UTF-8; the caller falls back to a compound).
+#[must_use]
+pub fn nbt_string_tag(text: &str) -> Option<Vec<u8>> {
+    if text.chars().any(|c| c == '\0' || u32::from(c) > 0xFFFF) {
+        return None;
+    }
+    let len = u16::try_from(text.len()).ok()?;
+    let mut v = Vec::with_capacity(text.len().saturating_add(3));
+    v.push(0x08);
+    v.extend_from_slice(&len.to_be_bytes());
+    v.extend_from_slice(text.as_bytes());
+    Some(v)
+}
+
+/// The text of a fluid quad: one space (width 4 in the default font), so the background is a
+/// rectangle of known size (plan 18 §3.3).
+pub const QUAD_TEXT: [u8; 4] = [0x08, 0x00, 0x01, 0x20];
+
+/// One fluid quad: a text display showing only its background rectangle.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct QuadSpec {
+    /// Entity position.
+    pub pos: [f64; 3],
+    /// Translation relative to `pos`.
+    pub translation: [f32; 3],
+    /// Left rotation `x, y, z, w`.
+    pub rotation: [f32; 4],
+    /// Scale.
+    pub scale: [f32; 3],
+    /// Background colour, ARGB.
+    pub argb: u32,
+    /// Brightness override.
+    pub brightness: Option<Light>,
+}
+
+/// The *Add Entity* fields of a display of protocol type `r_type` with id `id` at `pos`.
+#[must_use]
+pub fn display_spawn(id: i32, r_type: i32, pos: [f64; 3]) -> SpawnFields {
+    SpawnFields {
+        r_type,
+        ..block_display_spawn(id, pos)
+    }
+}
+
+/// `argb` as the signed int of the wire.
+const fn argb_int(argb: u32) -> i32 {
+    i32::from_ne_bytes(argb.to_ne_bytes())
+}
+
+/// Initial metadata of a fluid quad: no gravity, translation, scale, left rotation (when not
+/// identity), the brightness override, view range, the text [`QUAD_TEXT`] and the background
+/// colour. Style flags stay 0 (no shadow, not see-through, no default background), billboard
+/// stays fixed, line width and opacity keep their defaults.
+#[must_use]
+pub fn quad_metadata(spec: &QuadSpec) -> Vec<u8> {
+    let mut w = MetaWriter::new()
+        .boolean(index::NO_GRAVITY, true)
+        .vector3(index::TRANSLATION, spec.translation)
+        .vector3(index::SCALE, spec.scale);
+    if spec.rotation != [0.0, 0.0, 0.0, 1.0] {
+        w = w.quaternion(index::LEFT_ROTATION, spec.rotation);
+    }
+    if let Some(light) = spec.brightness {
+        w = w.int(index::BRIGHTNESS, light.packed());
+    }
+    w.float(index::VIEW_RANGE, VIEW_RANGE)
+        .component(index::TEXT, &QUAD_TEXT)
+        .int(index::BACKGROUND, argb_int(spec.argb))
+        .finish()
+}
+
+/// Metadata of an in-place change of a quad's colour and light.
+#[must_use]
+pub fn quad_change_metadata(argb: u32, light: Option<Light>) -> Vec<u8> {
+    let mut w = MetaWriter::new();
+    if let Some(l) = light {
+        w = w.int(index::BRIGHTNESS, l.packed());
+    }
+    w.int(index::BACKGROUND, argb_int(argb)).finish()
+}
+
 /// Metadata of an in-place translation change (the portal face flipping sides).
 #[must_use]
 pub fn translation_metadata(translation: [f32; 3]) -> Vec<u8> {
@@ -530,6 +672,50 @@ mod tests {
         );
         assert_eq!(block_change_metadata(1, Some(Light::FULL)), vec![0x10, 0x01, 0xF0, 0x81, 0xC0, 0x07, 0x17, 0x0E, 0x01, 0xFF]);
         assert_eq!(block_change_metadata(1, None), block_state_metadata(1));
+    }
+
+    /// Hand-computed bytes of one water quad: translation `(1, 0.5, -2)`, rotation `R_y(180)`
+    /// = `(0, 1, 0, 0)`, scale `(8, 4, 1)`, light (4, 15), colour `B42C529E`.
+    ///
+    /// `05 08 01`; `0B 27 3F800000 3F000000 C0000000`; `0C 27 41000000 40800000 3F800000`;
+    /// `0D 28 00000000 3F800000 00000000 00000000`; `10 01 VarInt(4 << 4 | 15 << 20 = 0xF00040)
+    /// = C0 80 C0 07`; `11 03 43000000`; `17 05 08 0001 20`; `19 01 VarInt(0xB42C529E as i32,
+    /// negative: 5 bytes) = 9E A5 B1 A1 0B`; `FF`.
+    #[test]
+    fn golden_quad_metadata() {
+        let spec = QuadSpec {
+            pos: [0.0; 3],
+            translation: [1.0, 0.5, -2.0],
+            rotation: [0.0, 1.0, 0.0, 0.0],
+            scale: [8.0, 4.0, 1.0],
+            argb: 0xB42C_529E,
+            brightness: Some(Light::new(4, 15)),
+        };
+        let want: Vec<u8> = vec![
+            0x05, 0x08, 0x01, //
+            0x0B, 0x27, 0x3F, 0x80, 0, 0, 0x3F, 0x00, 0, 0, 0xC0, 0x00, 0, 0, //
+            0x0C, 0x27, 0x41, 0x00, 0, 0, 0x40, 0x80, 0, 0, 0x3F, 0x80, 0, 0, //
+            0x0D, 0x28, 0, 0, 0, 0, 0x3F, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
+            0x10, 0x01, 0xC0, 0x80, 0xC0, 0x07, //
+            0x11, 0x03, 0x43, 0, 0, 0, //
+            0x17, 0x05, 0x08, 0x00, 0x01, 0x20, //
+            0x19, 0x01, 0x9E, 0xA5, 0xB1, 0xA1, 0x0B, //
+            0xFF,
+        ];
+        assert_eq!(quad_metadata(&spec), want);
+        // Identity rotation is omitted.
+        let plain = QuadSpec { rotation: [0.0, 0.0, 0.0, 1.0], brightness: None, ..spec };
+        assert!(!quad_metadata(&plain).windows(2).any(|w| w == [0x0D, 0x28]));
+        assert_eq!(quad_change_metadata(0xFF00_0000, None), vec![0x19, 0x01, 0x80, 0x80, 0x80, 0xF8, 0x0F, 0xFF]);
+        assert_eq!(display_spawn(7, R_TEXT_DISPLAY, [1.0, 2.0, 3.0]).r_type, 137);
+    }
+
+    #[test]
+    fn nbt_string_tags() {
+        assert_eq!(nbt_string_tag(" "), Some(QUAD_TEXT.to_vec()));
+        assert_eq!(nbt_string_tag("ab"), Some(vec![0x08, 0, 2, b'a', b'b']));
+        assert_eq!(nbt_string_tag("\u{1F600}"), None);
+        assert_eq!(nbt_string_tag("a\0b"), None);
     }
 
     #[test]

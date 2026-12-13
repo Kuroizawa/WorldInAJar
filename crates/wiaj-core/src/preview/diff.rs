@@ -4,7 +4,7 @@
 //! sample lists (both in sampling order) are compared by local position, so one changed block
 //! costs one packet instead of a respawn.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::preview::sample::Sample;
 use crate::preview::wire::Light;
@@ -34,18 +34,22 @@ impl Diff {
 /// `remove` (the cap follows from the sampling order, so the lists are directly comparable).
 #[must_use]
 pub fn diff(old: &[Sample], new: &[Sample]) -> Diff {
-    let old_map: HashMap<[i32; 3], (u16, Option<Light>)> = old.iter().map(|s| (s.local, (s.state, s.light))).collect();
-    let new_keys: HashSet<[i32; 3]> = new.iter().map(|s| s.local).collect();
+    let old_map: HashMap<[i32; 3], (u16, Option<Light>, u8)> =
+        old.iter().map(|s| (s.local, (s.state, s.light, s.shape))).collect();
+    // A changed shape (a fluid stand-in whose height changed) changes the transform: the display
+    // is removed and spawned again (plan 18).
+    let new_keys: HashMap<[i32; 3], u8> = new.iter().map(|s| (s.local, s.shape)).collect();
     let mut out = Diff::default();
     for s in old {
-        if !new_keys.contains(&s.local) {
+        if new_keys.get(&s.local).is_none_or(|&shape| shape != s.shape) {
             out.remove.push(s.local);
         }
     }
     for s in new {
         match old_map.get(&s.local) {
             None => out.add.push(*s),
-            Some(&(state, light)) if state != s.state || light != s.light => out.change.push(*s),
+            Some(&(_, _, shape)) if shape != s.shape => out.add.push(*s),
+            Some(&(state, light, _)) if state != s.state || light != s.light => out.change.push(*s),
             Some(_) => {}
         }
     }
@@ -70,6 +74,18 @@ mod tests {
         assert_eq!(d.change, vec![dark]);
         assert!(d.add.is_empty() && d.remove.is_empty());
         assert!(diff(&[lit], &[lit]).is_empty());
+    }
+
+    #[test]
+    fn a_shape_change_is_a_remove_and_an_add() {
+        let mut a = s(1, 0, 1, 7);
+        a.shape = 8;
+        let mut b = a;
+        b.shape = 4;
+        let d = diff(&[a], &[b]);
+        assert_eq!(d.remove, vec![[1, 0, 1]]);
+        assert_eq!(d.add, vec![b]);
+        assert!(d.change.is_empty());
     }
 
     #[test]

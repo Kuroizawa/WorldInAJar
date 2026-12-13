@@ -185,7 +185,7 @@ pub fn check_interior_incremental() -> Result<(), String> {
     let size = [32, 32, 32];
     let surfaces = build_surfaces(&assembly, 32, size, None, &states, false);
     let blocks = |n: i32, state: u16| -> Vec<OutsideSample> {
-        (0..n).map(|i| OutsideSample { d: [i + 1, 0, 0], state }).collect()
+        (0..n).map(|i| OutsideSample::new([i + 1, 0, 0], state)).collect()
     };
     let items_of = |b: Vec<OutsideSample>| {
         state::with_palette(|pl| {
@@ -193,6 +193,7 @@ pub fn check_interior_incremental() -> Result<(), String> {
                 blocks: b,
                 floor: Vec::new(),
                 light: wiaj_core::preview::interior::OutsideLight::default(),
+                ..InteriorScene::default()
             }
             .items(32, size, &surfaces, &pl.facts, &wiaj_core::preview::LightPolicy::default())
         })
@@ -237,7 +238,7 @@ pub fn check_interior_incremental() -> Result<(), String> {
         if let Some(b) = second.first_mut() {
             b.state = gold;
         }
-        second.push(OutsideSample { d: [101, 0, 0], state: stone });
+        second.push(OutsideSample::new([101, 0, 0], stone));
         let new_items = items_of(second);
         state::with_preview(|p| interior::apply_items(p, jar, new_items, "world_in_a_jar", [0.0; 3]));
         let (ticks, units, out) = drain()?;
@@ -327,6 +328,7 @@ pub fn check_scan_cost(server: &Server) -> Result<(), String> {
         light: false,
         keep_pairs: true,
         index: None,
+        fluids: wiaj_core::preview::fluid_mesh::FluidStyle::default(),
     };
     let mut job = InteriorJob::new(params, None);
     let started = Instant::now();

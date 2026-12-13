@@ -1544,6 +1544,115 @@ impl Ctx {
                     }
                 })
             }
+            "expect_quad" => {
+                // expect_quad <water|lava|AARRGGBB|*> <cmp> <n> [light:<cond>] [timeout] (plan 18):
+                // the number of live fluid quads (text displays showing " " with a background) of
+                // that colour. `water` / `lava` are the default colours with the client's face
+                // shading (x1, x0.8, x0.6 on RGB); <cond> as in expect_display_light.
+                let usage = "expect_quad <water|lava|AARRGGBB|*> <cmp> <n> [light:<cond>] [timeout]";
+                let which = a.first().ok_or(usage)?.clone();
+                let colours = QuadColours::parse(&which)?;
+                let cmp = Cmp::parse(a.get(1).ok_or(usage)?)?;
+                let n: usize = a.get(2).ok_or(usage)?.parse().map_err(|_| "bad count")?;
+                let light = a.iter().skip(3).find_map(|t| t.strip_prefix("light:")).map(LightCond::parse).transpose()?;
+                let t = a.iter().skip(3).find(|v| !v.starts_with("light:")).map_or(Ok(Duration::from_secs(3)), |v| parse_duration(v))?;
+                let count_of = |s: &State| -> usize {
+                    quads(s)
+                        .into_iter()
+                        .filter(|e| colours.holds(e.background))
+                        .filter(|e| light.as_ref().is_none_or(|c| c.holds(e.light())))
+                        .count()
+                };
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        let count = count_of(&s);
+                        (cmp.holds(count, n) && health(&s).is_none()).then_some(count)
+                    })
+                    .await;
+                let s = lock(&self.bot.state);
+                Ok(match (found, health(&s)) {
+                    (Some(c), _) => Outcome::Pass(format!("{c} quad(s) of {which}")),
+                    (None, Some(problem)) => Outcome::Fail(problem),
+                    (None, None) => {
+                        let all: Vec<String> = quads(&s)
+                            .iter()
+                            .map(|e| format!("{:08X}@{:?}", e.background.map_or(0, |b| u32::from_ne_bytes(b.to_ne_bytes())), e.light()))
+                            .collect();
+                        Outcome::Fail(format!("{} quad(s) of {which}, wanted {} {n}; all quads: {all:?}", count_of(&s), cmp.name()))
+                    }
+                })
+            }
+            "expect_quad_box" => {
+                // expect_quad_box <pos> <a> <b> <up|north|south|west|east> [tol=0.002] [timeout]
+                // (plan 18): a live fluid quad faces <face>, is <a> wide and <b> high and has its
+                // lower-left corner (seen from the side it faces) at <pos>.
+                // <pos> may also be `@<block>:dx,dy,dz`: the minimum corner of the single block
+                // display of <block> plus the offset (the miniature has no world coordinates of
+                // its own).
+                let usage = "expect_quad_box <pos|@block:dx,dy,dz> <a> <b> <face> [tol=0.002] [timeout]";
+                let (want, used) = match a.first().and_then(|t| t.strip_prefix('@')) {
+                    Some(spec) => {
+                        let (name, off) = spec.split_once(':').ok_or(usage)?;
+                        let o: Vec<f64> = off.split(',').filter_map(|t| t.parse().ok()).collect();
+                        let [dx, dy, dz] = o.as_slice() else {
+                            return Err(usage.into());
+                        };
+                        let s = lock(&self.bot.state);
+                        let found = displays_of_block(&s, entities::block_display_type(), name);
+                        let [e] = found.as_slice() else {
+                            return Ok(Outcome::Fail(format!("{} displays of {name}, expected one as the reference", found.len())));
+                        };
+                        let m = e.min_corner();
+                        (Vector3::new(m[0] + dx, m[1] + dy, m[2] + dz), 1)
+                    }
+                    None => self.pos_arg(&a, 0)?,
+                };
+                let wa: f64 = a.get(used).ok_or(usage)?.parse().map_err(|_| "bad width")?;
+                let wb: f64 = a.get(used + 1).ok_or(usage)?.parse().map_err(|_| "bad height")?;
+                let face = a.get(used + 2).ok_or(usage)?.clone();
+                let normal: [f64; 3] = match face.as_str() {
+                    "up" => [0.0, 1.0, 0.0],
+                    "north" => [0.0, 0.0, -1.0],
+                    "south" => [0.0, 0.0, 1.0],
+                    "west" => [-1.0, 0.0, 0.0],
+                    "east" => [1.0, 0.0, 0.0],
+                    _ => return Err(usage.into()),
+                };
+                let tol: f64 = a.iter().find_map(|t| t.strip_prefix("tol=")).map_or(Ok(0.002), |t| t.parse().map_err(|_| "bad tol"))?;
+                let t = a.iter().skip(used + 3).find(|v| !v.starts_with("tol=")).map_or(Ok(Duration::from_secs(3)), |v| parse_duration(v))?;
+                let len = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                let near = |x: f64, y: f64| (x - y).abs() <= tol;
+                let check = |s: &State| -> Result<String, String> {
+                    let mut seen = Vec::new();
+                    for e in quads(s) {
+                        let (ll, right, up, n) = e.quad_rect();
+                        let ok = n.iter().zip(normal).all(|(g, w)| (g - w).abs() < 1e-3)
+                            && near(ll[0], want.x)
+                            && near(ll[1], want.y)
+                            && near(ll[2], want.z)
+                            && near(len(right), wa)
+                            && near(len(up), wb);
+                        let desc = format!(
+                            "#{} corner {:.4} {:.4} {:.4} size {:.4} x {:.4} normal {:?}",
+                            e.id, ll[0], ll[1], ll[2], len(right), len(up), n.map(|c| (c * 1000.0).round() / 1000.0)
+                        );
+                        if ok {
+                            return Ok(desc);
+                        }
+                        seen.push(desc);
+                    }
+                    Err(format!(
+                        "no quad facing {face} at {:.4} {:.4} {:.4} of {wa} x {wb} (tol {tol}); quads: {seen:?}",
+                        want.x, want.y, want.z
+                    ))
+                };
+                let found = self.poll(t, |c| check(&lock(&c.bot.state)).ok()).await;
+                Ok(match found {
+                    Some(m) => Outcome::Pass(m),
+                    None => Outcome::Fail(check(&lock(&self.bot.state)).err().unwrap_or_default()),
+                })
+            }
             "expect_display_box" => {
                 // expect_display_box <block> <sx> <sy> <sz> [tol=0.001] [timeout] (plan 18): every
                 // live block display of <block> (at least one) has this scale (the size of its box).
@@ -1742,6 +1851,51 @@ fn health(s: &State) -> Option<String> {
         return Some(format!("block display {id} was spawned twice ({} duplicate spawn(s))", s.duplicate_spawns.len()));
     }
     None
+}
+
+/// The live fluid quads: text displays whose text is `" "` (plan 18).
+fn quads(s: &State) -> Vec<&TrackedEntity> {
+    let ty = entities::text_display_type();
+    s.entities
+        .values()
+        .filter(|e| e.ty == ty && !e.removed && e.text.as_deref() == Some(&[0x08, 0x00, 0x01, 0x20][..]))
+        .collect()
+}
+
+/// The colours `expect_quad` accepts.
+enum QuadColours {
+    Any,
+    OneOf(Vec<u32>),
+}
+
+impl QuadColours {
+    fn parse(t: &str) -> Result<Self, String> {
+        // The client's flat face shading (`CardinalLighting.DEFAULT`): up 1.0, north/south 0.8,
+        // west/east 0.6, applied by the plugin to the RGB of side quads.
+        let shades = |argb: u32| -> Vec<u32> {
+            [1.0f32, 0.8, 0.6]
+                .iter()
+                .map(|s| {
+                    let ch = |shift: u32| ((((argb >> shift) & 0xFF) as f32 * s).round() as u32).min(255) << shift;
+                    (argb & 0xFF00_0000) | ch(16) | ch(8) | ch(0)
+                })
+                .collect()
+        };
+        Ok(match t {
+            "*" => Self::Any,
+            "water" => Self::OneOf(shades(0xB42C_529E)),
+            "lava" => Self::OneOf(shades(0xFFD4_5A12)),
+            hex => Self::OneOf(vec![u32::from_str_radix(hex.trim_start_matches('#'), 16).map_err(|_| format!("bad colour '{hex}'"))?]),
+        })
+    }
+
+    fn holds(&self, background: Option<i32>) -> bool {
+        match (self, background) {
+            (Self::Any, _) => true,
+            (Self::OneOf(list), Some(b)) => list.contains(&u32::from_ne_bytes(b.to_ne_bytes())),
+            (Self::OneOf(_), None) => false,
+        }
+    }
 }
 
 /// Condition on a display's brightness override (`expect_display_light`).

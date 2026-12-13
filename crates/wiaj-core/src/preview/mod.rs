@@ -18,9 +18,11 @@
 //! * [`outside_cache`] - the persisted copy of the outside around a placed jar (`WJO1`), so the
 //!   interior view can be drawn while the outside chunks are unloaded;
 //! * [`viewer`]    - viewer geometry (spec04 §7.1);
-//! * [`form`]      - how a state is drawn: pairs, fluids, block-entity contents (plan 18).
+//! * [`form`]      - how a state is drawn: pairs, fluids, block-entity contents (plan 18);
+//! * [`fluid_mesh`] - fluids as merged translucent quads (plan 18).
 
 pub mod diff;
+pub mod fluid_mesh;
 pub mod form;
 pub mod ids;
 pub mod interior;

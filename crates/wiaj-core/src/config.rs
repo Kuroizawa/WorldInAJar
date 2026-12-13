@@ -160,6 +160,20 @@ fixed-sky-light = 15
 # culling, a hidden half is drawn after all or the cut one is drawn as a single block.
 keep-pairs = true
 
+# Water and lava (plan 18). The client draws a fluid only from its chunks, so the previews imitate
+# it: "quads" = flat translucent rectangles in the fluid's colour at the right height (no texture,
+# no animation, not seen from below); "blocks" = a stand-in block per surface block, squashed to
+# the fluid's height; "off" = fluids are not drawn.
+[preview.fluids]
+mode = "quads"
+# AARRGGBB colours of the quads (the mean colour of the vanilla still texture, water with the
+# default tint). Side faces are darkened like the client darkens block sides.
+water-color = "B42C529E"
+lava-color = "FFD45A12"
+# Stand-in blocks of mode "blocks"; "" hides that fluid.
+water-block = "minecraft:blue_stained_glass"
+lava-block = "minecraft:magma_block"
+
 [preview.exterior]
 enabled = true
 # Only players in the jar's outside world and within this distance receive virtual entity packets.
@@ -475,6 +489,46 @@ pub struct PreviewConfig {
     pub lighting: LightingConfig,
     /// `[preview.blocks]` subsection (Plan 18, port-only).
     pub blocks: BlocksConfig,
+    /// `[preview.fluids]` subsection (Plan 18, port-only).
+    pub fluids: FluidsConfig,
+}
+
+/// How the previews draw water and lava (`preview.fluids.mode`, plan 18 §3.3).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FluidMode {
+    /// Merged translucent quads (text-display backgrounds).
+    Quads,
+    /// A stand-in block per surface fluid block, y-scaled to the fluid height.
+    Blocks,
+    /// Not drawn.
+    Off,
+}
+
+/// `[preview.fluids]` configuration section (Plan 18, port-only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FluidsConfig {
+    /// `mode`, default [`FluidMode::Quads`].
+    pub mode: FluidMode,
+    /// `water-color`, ARGB, default `0xB42C529E`.
+    pub water_color: u32,
+    /// `lava-color`, ARGB, default `0xFFD45A12`.
+    pub lava_color: u32,
+    /// `water-block` (mode `blocks`), `""` hides water.
+    pub water_block: String,
+    /// `lava-block` (mode `blocks`), `""` hides lava.
+    pub lava_block: String,
+}
+
+impl Default for FluidsConfig {
+    fn default() -> Self {
+        Self {
+            mode: FluidMode::Quads,
+            water_color: 0xB42C_529E,
+            lava_color: 0xFFD4_5A12,
+            water_block: "minecraft:blue_stained_glass".to_owned(),
+            lava_block: "minecraft:magma_block".to_owned(),
+        }
+    }
 }
 
 /// `[preview.blocks]` configuration section (Plan 18, port-only).
@@ -538,6 +592,7 @@ impl Default for PreviewConfig {
             markers: MarkerPreviewConfig::default(),
             lighting: LightingConfig::default(),
             blocks: BlocksConfig::default(),
+            fluids: FluidsConfig::default(),
         }
     }
 }
@@ -1135,7 +1190,46 @@ fn parse_preview(
                     }
                 }
             }
+            "fluids" => {
+                if let Some(sub) = expect_table(v, "preview.fluids", warnings) {
+                    parse_preview_fluids(sub, &mut out.fluids, warnings);
+                }
+            }
             other => warnings.push(format!("Unknown config key 'preview.{other}'; ignoring.")),
+        }
+    }
+}
+
+fn parse_preview_fluids(tbl: &Table, out: &mut FluidsConfig, warnings: &mut Vec<String>) {
+    let def = FluidsConfig::default();
+    let colour = |v: &Value, path: &str, default: u32, warnings: &mut Vec<String>| -> u32 {
+        let raw = parse_string(v, path, "", warnings);
+        crate::preview::fluid_mesh::parse_argb(&raw).unwrap_or_else(|| {
+            warnings.push(format!("Config key '{path}' = '{raw}' is not an AARRGGBB colour; using {default:08X}."));
+            default
+        })
+    };
+    for (k, v) in tbl {
+        match k.as_str() {
+            "mode" => {
+                let raw = parse_string(v, "preview.fluids.mode", "quads", warnings);
+                out.mode = match raw.trim().to_ascii_lowercase().as_str() {
+                    "quads" => FluidMode::Quads,
+                    "blocks" => FluidMode::Blocks,
+                    "off" => FluidMode::Off,
+                    other => {
+                        warnings.push(format!(
+                            "Unknown preview.fluids.mode '{other}' (quads, blocks, off); using 'quads'."
+                        ));
+                        def.mode
+                    }
+                };
+            }
+            "water-color" => out.water_color = colour(v, "preview.fluids.water-color", def.water_color, warnings),
+            "lava-color" => out.lava_color = colour(v, "preview.fluids.lava-color", def.lava_color, warnings),
+            "water-block" => out.water_block = parse_string(v, "preview.fluids.water-block", &def.water_block, warnings),
+            "lava-block" => out.lava_block = parse_string(v, "preview.fluids.lava-block", &def.lava_block, warnings),
+            other => warnings.push(format!("Unknown config key 'preview.fluids.{other}'; ignoring.")),
         }
     }
 }
@@ -1858,6 +1952,29 @@ viewer-scan-ticks = 99
         let (cfg, w) = Config::from_toml("[preview.blocks]\nkeep-pairs = false\nnope = 1\n").unwrap();
         assert!(!cfg.preview.blocks.keep_pairs);
         assert_eq!(w.len(), 1, "{w:?}");
+    }
+
+    #[test]
+    fn fluids_defaults_modes_and_bad_colours() {
+        let (cfg, w) = Config::from_toml("").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(cfg.preview.fluids, FluidsConfig::default());
+        assert_eq!(cfg.preview.fluids.mode, FluidMode::Quads);
+        let (cfg, w) = Config::from_toml(
+            "[preview.fluids]\nmode = \"Blocks\"\nwater-color = \"#112233\"\nlava-color = \"zz\"\nwater-block = \"\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.preview.fluids.mode, FluidMode::Blocks);
+        assert_eq!(cfg.preview.fluids.water_color, 0xFF11_2233);
+        assert_eq!(cfg.preview.fluids.lava_color, 0xFFD4_5A12);
+        assert_eq!(cfg.preview.fluids.water_block, "");
+        assert_eq!(w.len(), 1, "{w:?}");
+        let (cfg, w) = Config::from_toml("[preview.fluids]\nmode = \"off\"\nmode2 = 1\n").unwrap();
+        assert_eq!(cfg.preview.fluids.mode, FluidMode::Off);
+        assert_eq!(w.len(), 1);
+        let (cfg, w) = Config::from_toml("[preview.fluids]\nmode = \"glass\"\n").unwrap();
+        assert_eq!(cfg.preview.fluids.mode, FluidMode::Quads);
+        assert_eq!(w.len(), 1);
     }
 
     #[test]

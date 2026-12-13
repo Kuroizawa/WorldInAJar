@@ -1,0 +1,84 @@
+# Plan 18 phase 4: water and lava as translucent quads (preview.fluids.mode = "quads", the
+# default).
+#
+#   * inside the jar's view of the outside (interior preview, scale 32): a 3x3 pond dug into the
+#     ground next to the jar is one top quad of 3 x 3 blocks (96 x 96) at 8/9 of its blocks,
+#     placed exactly against a gold block beside it;
+#   * the miniature: a 4x4 pond and a waterlogged slab, each in a stone ring, and a lava cell in a
+#     stone ring (far away: its light would split the pond) are drawn as one top quad each (their
+#     sides face stone); the pond quad is 4 x 4 miniature blocks at 8/9 of a block over the floor,
+#     placed exactly against a gold block of the ring; no display of water or lava; the slab keeps
+#     its block display; lava glows at block light 15.
+#
+# jar scale 32, door facing south, J = anchor + (0, 0, -2) (command position = J + (0, 0, 2)).
+# Miniature unit u' = (1 - 2 * 0.0005) / 32 = 0.03121875.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-6 ~-2 ~-6 ~6 ~-1 ~6 minecraft:stone
+wait 5t
+cmd fill ~-6 ~ ~-6 ~6 ~4 ~6 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+# the outside pond: J + (2..4, -1, 0..2), the gold block at J + (1, -1, 0)
+cmd fill ~2 ~-1 ~-2 ~4 ~-1 ~ minecraft:water
+wait 3t
+cmd setblock ~1 ~-1 ~-2 minecraft:gold_block
+wait 10t
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 10t
+
+# --- in: the outside pond seen from inside
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+expect_display_block gold_block == 1 5s
+expect_quad water == 1 5s
+expect_display_block water == 0
+# corner seen from the south = d (2, -1 + 8/9, 3); gold's corner = d (1, -1, 0): (1, 8/9, 3) x 32
+expect_quad_box @gold_block:32,28.44444,96 96 96 up tol=0.01
+
+# --- build the miniature's fluids
+wait 5t
+# the pond ring (x -6..-1, z -7..-2) with gold in its west side, then 4x4 water inside
+cmd fill ~-6 ~ ~-7 ~-1 ~ ~-2 minecraft:stone
+wait 5t
+cmd setblock ~-6 ~ ~-6 minecraft:gold_block
+wait 3t
+cmd fill ~-5 ~ ~-6 ~-2 ~ ~-3 minecraft:water
+wait 3t
+# lava in a ring, far from the pond (its light would give every pond cell another light level:
+# cells of different light are separate quads)
+cmd fill ~9 ~ ~-21 ~11 ~ ~-19 minecraft:stone
+wait 5t
+cmd setblock ~10 ~ ~-20 minecraft:lava
+wait 3t
+# a waterlogged slab in a ring
+cmd fill ~1 ~ ~-7 ~3 ~ ~-5 minecraft:stone
+wait 5t
+cmd setblock ~2 ~ ~-6 minecraft:oak_slab[type=bottom,waterlogged=true]
+wait 40t
+
+# --- out: the miniature
+cmd jar exit
+expect_world_change
+expect_near $outside 3 5s
+move $outside:0,0,0
+expect_display_block gold_block == 1 5s
+expect_quad water == 2 5s
+expect_quad lava == 1 light:block==15
+expect_entities text_display == 3
+expect_display_block water == 0
+expect_display_block lava == 0
+expect_display_state oak_slab[waterlogged=true] == 1
+# the pond: corner seen from the south = local (x0, 8/9, z0 + 4); gold = (x0 - 1, 0, z0)
+expect_quad_box @gold_block:0.03121875,0.02775,0.124875 0.124875 0.124875 up tol=0.0001

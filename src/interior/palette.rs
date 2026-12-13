@@ -77,6 +77,31 @@ pub fn string_to_state(raw: &str) -> Option<u16> {
     resolved
 }
 
+/// The fluid style of `[preview.fluids]` with the stand-in blocks of mode `blocks` resolved
+/// (plan 18 §3.3; cached by the resolver, so a host call only the first time). `""` hides that
+/// fluid; a name that does not resolve hides it too and is logged once.
+#[must_use]
+pub fn fluid_style(cfg: &wiaj_core::config::FluidsConfig) -> wiaj_core::preview::fluid_mesh::FluidStyle {
+    use wiaj_core::config::FluidMode;
+    let resolve = |raw: &str, key: &str| -> Option<u16> {
+        let raw = raw.trim();
+        if raw.is_empty() || cfg.mode != FluidMode::Blocks {
+            return None;
+        }
+        let first = !state::with_palette(|p| p.str_to_id.contains_key(raw)).unwrap_or(true);
+        let id = string_to_state(raw);
+        if id.is_none() && first {
+            tracing::warn!("preview.fluids.{key} = '{raw}' is not a block state; that fluid is not drawn");
+        }
+        id
+    };
+    wiaj_core::preview::fluid_mesh::FluidStyle {
+        mode: cfg.mode,
+        water_block: resolve(&cfg.water_block, "water-block"),
+        lava_block: resolve(&cfg.lava_block, "lava-block"),
+    }
+}
+
 fn resolve_safe_uncached(raw: &str) -> Option<u16> {
     let (name, props) = parse_block_state(raw).ok()?;
     if props.is_empty() {
@@ -299,6 +324,7 @@ fn derive_form(state_id: u16, liquid: Liquid) -> (Form, u32) {
             link,
             fluid: derived.fluid,
             content: derived.content,
+            fluid_only: liquid == Liquid::Only,
         },
         calls,
     )

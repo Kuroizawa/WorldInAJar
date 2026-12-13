@@ -766,6 +766,7 @@ mod tests {
             light: false,
             keep_pairs: true,
             index: None,
+            fluids: crate::preview::fluid_mesh::FluidStyle::default(),
         }
     }
 

@@ -5,6 +5,7 @@
 //! transform is just `(translation, scale)`; both rotations stay identity.
 
 use crate::face::Face;
+use crate::preview::fluid_mesh::{Quad, QuadFace};
 use crate::preview::sample::Sample;
 use crate::record::JarRecord;
 
@@ -68,7 +69,63 @@ pub fn exterior_block_transform(sample: &Sample, scale: i32) -> ([f32; 3], [f32;
         grid_line(z.saturating_add(1), scale),
     );
     let translation = [-0.5_f32 + x0, y0, -0.5_f32 + z0];
-    (translation, [x1 - x0, y1 - y0, z1 - z0])
+    // A fluid stand-in (plan 18, mode `blocks`) is squashed to the fluid height, bottom kept.
+    let sy = if sample.shape == 0 { y1 - y0 } else { (y1 - y0) * f32::from(sample.shape.min(9)) / 9.0 };
+    (translation, [x1 - x0, sy, z1 - z0])
+}
+
+/// `sin(pi/4)`.
+const S45: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+/// Left rotation `(x, y, z, w)` of a quad facing `face` (plan 18 §3.3): the background of a text
+/// display faces local `+z`, so South is the identity, North `R_y(180)`, East `R_y(90)`, West
+/// `R_y(-90)`, Up `R_x(-90)`.
+#[must_use]
+pub const fn quad_rotation(face: QuadFace) -> [f32; 4] {
+    match face {
+        QuadFace::South => [0.0, 0.0, 0.0, 1.0],
+        QuadFace::North => [0.0, 1.0, 0.0, 0.0],
+        QuadFace::East => [0.0, S45, 0.0, S45],
+        QuadFace::West => [0.0, -S45, 0.0, S45],
+        QuadFace::Up => [-S45, 0.0, 0.0, S45],
+    }
+}
+
+/// The rotated local `+x` axis of a quad facing `face` (the viewer's right).
+#[must_use]
+pub const fn quad_right(face: QuadFace) -> [f32; 3] {
+    match face {
+        QuadFace::South | QuadFace::Up => [1.0, 0.0, 0.0],
+        QuadFace::North => [-1.0, 0.0, 0.0],
+        QuadFace::East => [0.0, 0.0, -1.0],
+        QuadFace::West => [0.0, 0.0, 1.0],
+    }
+}
+
+/// `(translation, left rotation, scale)` of the text display of `quad`, for a preview whose
+/// block-to-display mapping is `map` (a point in blocks of the source frame to a point relative to
+/// the entity position) with `u` display units per source block. The background rectangle of the
+/// text `" "` spans local `x in [-0.05, 0.075]`, `y in [0, 0.25]` (`TextDisplayRenderer`), so the
+/// scale `(8a u, 4b u, 1)` makes it `a u` wide and `b u` high with its lower-left corner at local
+/// `(-0.4 a u, 0, 0)`: the translation moves that corner onto `map(quad.corner)`.
+#[must_use]
+pub fn quad_transform(quad: &Quad, map: &dyn Fn([f32; 3]) -> [f32; 3], u: f32) -> ([f32; 3], [f32; 4], [f32; 3]) {
+    let [a, b] = quad.size;
+    let corner = map(quad.corner);
+    let r = quad_right(quad.face);
+    let k = 0.4 * a * u;
+    let translation = [corner[0] + r[0] * k, corner[1] + r[1] * k, corner[2] + r[2] * k];
+    (translation, quad_rotation(quad.face), [8.0 * a * u, 4.0 * b * u, 1.0])
+}
+
+/// [`quad_transform`] of the miniature: the grid of [`exterior_block_transform`] (a point `p` in
+/// interior blocks maps to `(-0.5 + e + p.x u', e + p.y u', -0.5 + e + p.z u')`).
+#[must_use]
+pub fn exterior_quad_transform(quad: &Quad, scale: i32) -> ([f32; 3], [f32; 4], [f32; 3]) {
+    let e = EXTERIOR_EPSILON;
+    let unit = (1.0_f32 - 2.0 * e) / scale.max(1) as f32;
+    let map = |p: [f32; 3]| [-0.5 + e + p[0] * unit, e + p[1] * unit, -0.5 + e + p[2] * unit];
+    quad_transform(quad, &map, unit)
 }
 
 /// `axis` property of the exterior portal display: `x` for a north/south door, else `z`
@@ -122,6 +179,85 @@ pub fn on_portal_side(viewer_xz: [f64; 2], portal_xz: [i32; 2], face: Face) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rotates `v` by the unit quaternion `q = (x, y, z, w)`.
+    fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+        let [x, y, z, w] = q;
+        let u = [x, y, z];
+        let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let t = cross(u, v).map(|c| 2.0 * c);
+        let ut = cross(u, t);
+        [v[0] + w * t[0] + ut[0], v[1] + w * t[1] + ut[1], v[2] + w * t[2] + ut[2]]
+    }
+
+    fn close(a: [f32; 3], b: [f32; 3]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
+    }
+
+    #[test]
+    fn quad_rotations_face_the_right_way_and_their_right_axis_matches() {
+        for face in [QuadFace::Up, QuadFace::North, QuadFace::South, QuadFace::West, QuadFace::East] {
+            let q = quad_rotation(face);
+            let n = face.step().map(|c| c as f32);
+            assert!(close(rotate(q, [0.0, 0.0, 1.0]), n), "{face:?} normal");
+            assert!(close(rotate(q, [1.0, 0.0, 0.0]), quad_right(face)), "{face:?} right");
+            let up = rotate(q, [0.0, 1.0, 0.0]);
+            // the rectangle's up is world up for the sides, -z (away from a viewer south) on top
+            let want = if face == QuadFace::Up { [0.0, 0.0, -1.0] } else { [0.0, 1.0, 0.0] };
+            assert!(close(up, want), "{face:?} up");
+        }
+    }
+
+    /// The four corners of the drawn background (local `[-0.05, 0.075] x [0, 0.25]`) land on the
+    /// rectangle of the quad, for every face.
+    #[test]
+    fn the_background_rectangle_lands_on_the_quad() {
+        use crate::preview::form::FluidKind;
+        let identity = |p: [f32; 3]| p;
+        for face in [QuadFace::Up, QuadFace::North, QuadFace::South, QuadFace::West, QuadFace::East] {
+            let quad = Quad { face, corner: [2.0, 3.0, 4.0], size: [3.0, 2.0], fluid: FluidKind::Water, light: None };
+            let (t, r, s) = quad_transform(&quad, &identity, 1.0);
+            let world = |lx: f32, ly: f32| {
+                let v = rotate(r, [lx * s[0], ly * s[1], 0.0]);
+                [t[0] + v[0], t[1] + v[1], t[2] + v[2]]
+            };
+            let right = quad_right(face);
+            let up = rotate(r, [0.0, 1.0, 0.0]);
+            let at = |a: f32, b: f32| {
+                [2.0 + right[0] * a + up[0] * b, 3.0 + right[1] * a + up[1] * b, 4.0 + right[2] * a + up[2] * b]
+            };
+            assert!(close(world(-0.05, 0.0), at(0.0, 0.0)), "{face:?} lower-left");
+            assert!(close(world(0.075, 0.0), at(3.0, 0.0)), "{face:?} lower-right");
+            assert!(close(world(-0.05, 0.25), at(0.0, 2.0)), "{face:?} upper-left");
+            assert!(close(world(0.075, 0.25), at(3.0, 2.0)), "{face:?} upper-right");
+        }
+    }
+
+    #[test]
+    fn a_stand_in_is_squashed_from_the_bottom() {
+        let mut s = Sample::new([1, 2, 3], 5);
+        let (t0, s0) = exterior_block_transform(&s, 4);
+        s.shape = 8;
+        let (t1, s1) = exterior_block_transform(&s, 4);
+        assert_eq!(t0, t1);
+        assert!((s1[1] - s0[1] * 8.0 / 9.0).abs() < 1e-7);
+        assert_eq!((s1[0], s1[2]), (s0[0], s0[2]));
+    }
+
+    #[test]
+    fn an_exterior_quad_lies_on_the_miniature_grid() {
+        use crate::preview::form::FluidKind;
+        // A 1x1 top at height 8/9 over block (0, 0, 0) of a scale-4 miniature.
+        let quad = Quad { face: QuadFace::Up, corner: [0.0, 8.0 / 9.0, 1.0], size: [1.0, 1.0], fluid: FluidKind::Water, light: None };
+        let (t, r, s) = exterior_quad_transform(&quad, 4);
+        let (bt, bs) = exterior_block_transform(&Sample::new([0, 0, 0], 1), 4);
+        let u = bs[0];
+        assert!((s[0] - 8.0 * u).abs() < 1e-6 && (s[1] - 4.0 * u).abs() < 1e-6);
+        // lower-left of the background = the block's (x0, y0 + 8/9 u, z1)
+        let ll = rotate(r, [-0.05 * s[0], 0.0, 0.0]);
+        let got = [t[0] + ll[0], t[1] + ll[1], t[2] + ll[2]];
+        assert!(close(got, [bt[0], bt[1] + u * 8.0 / 9.0, bt[2] + u]), "{got:?}");
+    }
     use crate::assembly::JarAssembly;
     use crate::ids::JarId;
     use crate::record::JarRecord;
