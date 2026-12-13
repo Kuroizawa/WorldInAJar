@@ -32,6 +32,15 @@ pub enum Job {
     ComposeDone { target_cell: i32, token: u64 },
     /// Advance a multi-tick selftest step.
     SelftestStep(u32),
+    /// `/jar selftest park*` (plan 17): the second half of a parking round trip, a teleport that
+    /// is **not** plugin-authorized (the guard judges it like another plugin's).
+    SelftestParkBack {
+        player: PlayerId,
+        world: String,
+        /// Position and rotation as bits (`f64::to_bits`, `f32::to_bits`): jobs compare exactly.
+        pos: [u64; 3],
+        rot: [u32; 2],
+    },
     /// Next-tick part of a jar break: pickup (or detach) once vanilla removed the glass block
     /// (Plan 05 D2, spec03 §A.4 step 7).
     AfterBreak {
@@ -221,6 +230,7 @@ async fn run_phase(index: usize, server: &Server, budget: &mut Budget) {
         4 => {
             interior::sync_sessions_tick(server, budget).await;
             interior::environment::tick(server).await;
+            interior::trip::tick(server).await;
         }
         5 => transfer::items::tick(server, budget).await,
         6 => transfer::mobs::tick(server, budget).await,
@@ -529,6 +539,11 @@ async fn run_job(server: &Server, budget: &mut Budget, job: Job) {
             }
             Job::RespawnInsideJar { player, jar } => {
                 listener::isolation::run_respawn_inside_jar(server, player, jar).await;
+            }
+            Job::SelftestParkBack { player, world, pos, rot } => {
+                let p = pos.map(f64::from_bits);
+                let [yaw, pitch] = rot.map(f32::from_bits);
+                crate::commands::selftest::park_back(server, player, &world, p, yaw, pitch).await;
             }
             Job::AfterTransition { player, jars } => {
                 listener::isolation::run_after_transition(server, player, &jars);

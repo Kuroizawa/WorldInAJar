@@ -74,6 +74,13 @@ teleports = true
 # per-jar respawn point instead of setting a vanilla spawn. When disabled, vanilla respawn
 # rules apply everywhere.
 respawns = true
+# Teleport allowed worlds: worlds a plugin may move a player inside a jar to for a moment (some
+# plugins park a player in a world of their own for a tick, e.g. to refresh the skin). Such a
+# hop is not refused; the player stays an occupant of the jar (nothing of leaving a jar happens),
+# may only come back into the same jar, and is brought back after 10 seconds. A name that does
+# not exist does nothing. The interior world, and the world the player's jar stands in, never
+# count.
+teleport-allowed-worlds = ["pumpkinskins_limbo"]
 
 # Entities walking or flying through a jar's portal.
 [transfer]
@@ -339,13 +346,20 @@ pub struct IsolationConfig {
     pub teleports: bool,
     /// Keep respawns and bed spawns inside jars (`isolation.respawns`, default `true`).
     pub respawns: bool,
+    /// Teleport allowed worlds (`isolation.teleport-allowed-worlds`, default
+    /// `["pumpkinskins_limbo"]`): a hop of an occupant there is a trip, not an exit (plan 17).
+    pub teleport_allowed_worlds: Vec<String>,
 }
+
+/// Default of `isolation.teleport-allowed-worlds`.
+pub const DEFAULT_TELEPORT_ALLOWED_WORLDS: &[&str] = &["pumpkinskins_limbo"];
 
 impl Default for IsolationConfig {
     fn default() -> Self {
         Self {
             teleports: true,
             respawns: true,
+            teleport_allowed_worlds: DEFAULT_TELEPORT_ALLOWED_WORLDS.iter().map(|s| (*s).to_owned()).collect(),
         }
     }
 }
@@ -719,6 +733,13 @@ impl Config {
             }
         }
 
+        // The interior world is known only once `[interior]` is parsed (plan 17).
+        cfg.isolation.teleport_allowed_worlds = crate::trip::validate(
+            &cfg.isolation.teleport_allowed_worlds,
+            &cfg.interior.world,
+            &mut warnings,
+        );
+
         // If `preview.entity-preview` was parsed before `entity-preview` in the map iteration,
         // ensure top-level `entity-preview` takes precedence (already guaranteed because `Table`
         // iterates in BTreeMap order where `"entity-preview" < "preview"`).
@@ -914,6 +935,25 @@ fn parse_isolation(tbl: &Table, out: &mut IsolationConfig, warnings: &mut Vec<St
             "respawns" => {
                 out.respawns = parse_bool(v, "isolation.respawns", def.respawns, warnings);
             }
+            "teleport-allowed-worlds" => match v.as_array() {
+                Some(items) => {
+                    let mut list = Vec::new();
+                    for item in items {
+                        match item.as_str() {
+                            Some(s) => list.push(s.to_owned()),
+                            None => warnings.push(
+                                "Config key 'isolation.teleport-allowed-worlds' entries must be strings; ignoring entry."
+                                    .to_owned(),
+                            ),
+                        }
+                    }
+                    out.teleport_allowed_worlds = list;
+                }
+                None => warnings.push(
+                    "Config key 'isolation.teleport-allowed-worlds' expected an array of world names; using the default."
+                        .to_owned(),
+                ),
+            },
             other => warnings.push(format!("Unknown config key 'isolation.{other}'; ignoring.")),
         }
     }
@@ -1730,6 +1770,31 @@ viewer-scan-ticks = 99
         let (cfg, warnings) = Config::from_toml(DEFAULT_CONFIG_TOML).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(cfg.interior.environment, EnvironmentConfig::default());
+    }
+
+    #[test]
+    fn teleport_allowed_worlds_default_override_and_rejections() {
+        let (cfg, w) = Config::from_toml("").unwrap();
+        assert!(w.is_empty());
+        assert_eq!(cfg.isolation.teleport_allowed_worlds, vec!["pumpkinskins_limbo".to_owned()]);
+        // A file from 1.3.0 (no key) loads without a warning and gets the default.
+        let (cfg, w) = Config::from_toml("[isolation]\nteleports = true\nrespawns = false\n").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(cfg.isolation.teleport_allowed_worlds.len(), 1);
+        let (cfg, w) = Config::from_toml("[isolation]\nteleport-allowed-worlds = []\n").unwrap();
+        assert!(w.is_empty());
+        assert!(cfg.isolation.teleport_allowed_worlds.is_empty());
+        // The interior world is refused, also under a custom interior world name.
+        let (cfg, w) = Config::from_toml(
+            "[interior]\nworld = \"jars\"\n[isolation]\nteleport-allowed-worlds = [\"jars\", \"lobby_limbo\", 3]\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.isolation.teleport_allowed_worlds, vec!["lobby_limbo".to_owned()]);
+        assert_eq!(w.len(), 2, "{w:?}");
+        let (_, w) = Config::from_toml("[isolation]\nteleport-allowed-worlds = \"x\"\n").unwrap();
+        assert_eq!(w.len(), 1);
+        let (_, w) = Config::from_toml(DEFAULT_CONFIG_TOML).unwrap();
+        assert!(w.is_empty(), "{w:?}");
     }
 
     #[test]

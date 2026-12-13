@@ -6,6 +6,7 @@ use pumpkin_plugin_api::commands::CommandHandler;
 
 use crate::permissions::{self, perm};
 use crate::selftest;
+use crate::state;
 use crate::text::{self, msg};
 
 pub struct SelftestHandler;
@@ -294,6 +295,99 @@ impl CommandHandler for DhHandler {
 pub struct PlayerTimeHandler {
     /// Set the time (`ptime`) instead of logging it (`ptime_log`).
     pub set: bool,
+}
+
+/// What `/jar selftest park*` does (plan 17, teleport allowed worlds): moves the sender to a
+/// world like a parking plugin does, with the host's plain teleport (not plugin-authorized, so
+/// the isolation guard judges it), and two ticks later back where it stood (`Back`), to the
+/// overworld spawn (`Elsewhere`) or not at all (`Never`). `Unlisted` goes to the nether, which the
+/// scenario does not list.
+#[derive(Copy, Clone, Debug)]
+pub enum ParkMode {
+    /// There and back.
+    Back,
+    /// There, then into the overworld.
+    Elsewhere,
+    /// There, no way back.
+    Never,
+    /// To a world that is not listed.
+    Unlisted,
+}
+
+/// `/jar selftest park`, `park_elsewhere`, `park_never`, `park_unlisted`.
+pub struct ParkHandler {
+    /// What to do.
+    pub mode: ParkMode,
+}
+
+/// Where a parked player is put: high up, the scenario gives slow falling.
+const PARK_POS: [f64; 3] = [0.5, 120.0, 0.5];
+
+impl CommandHandler for ParkHandler {
+    async fn handle(
+        &self,
+        sender: CommandSender,
+        server: Server,
+        _args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
+            text::send_sender(&sender, msg::NO_PERMISSION);
+            return Ok(1);
+        }
+        let Some(player) = sender.as_player() else {
+            text::send_sender(&sender, msg::PLAYERS_ONLY);
+            return Ok(1);
+        };
+        let target = match self.mode {
+            ParkMode::Unlisted => "world|minecraft:the_nether".to_owned(),
+            _ => match state::config().isolation.teleport_allowed_worlds.first() {
+                Some(w) => w.clone(),
+                None => {
+                    tracing::info!("SELFTEST FAIL park: no teleport allowed world is configured");
+                    return Ok(1);
+                }
+            },
+        };
+        let Some(world) = crate::worlds::by_key(&server, &target) else {
+            tracing::info!("SELFTEST FAIL park: world '{target}' does not exist");
+            return Ok(1);
+        };
+        let from = crate::worlds::key_of(&player.get_world());
+        let p = player.get_position();
+        let (yaw, pitch) = (player.get_yaw(), player.get_pitch());
+        let pid = state::player_id_from_uuid(player.get_id());
+        tracing::info!("SELFTEST INFO park: {:?} from '{from}' at {:.2} {:.2} {:.2} to '{target}'", self.mode, p.0, p.1, p.2);
+        player.teleport((PARK_POS[0], PARK_POS[1], PARK_POS[2]), Some(yaw), Some(pitch), world).await;
+        let back = match self.mode {
+            ParkMode::Back => Some((from, [p.0, p.1, p.2])),
+            ParkMode::Elsewhere => Some(("world|minecraft:overworld".to_owned(), [0.5, 100.0, 0.5])),
+            ParkMode::Never | ParkMode::Unlisted => None,
+        };
+        if let Some((world, pos)) = back {
+            crate::tick::run_later(
+                2,
+                crate::tick::Job::SelftestParkBack {
+                    player: pid,
+                    world,
+                    pos: pos.map(f64::to_bits),
+                    rot: [yaw.to_bits(), pitch.to_bits()],
+                },
+            );
+        }
+        Ok(1)
+    }
+}
+
+/// The second half of a parking round trip (see [`ParkHandler`]).
+pub async fn park_back(server: &Server, pid: wiaj_core::ids::PlayerId, world: &str, pos: [f64; 3], yaw: f32, pitch: f32) {
+    let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(pid)) else {
+        return;
+    };
+    let Some(w) = crate::worlds::by_key(server, world) else {
+        return;
+    };
+    tracing::info!("SELFTEST INFO park: back to '{world}' at {:.2} {:.2} {:.2}", pos[0], pos[1], pos[2]);
+    player.teleport((pos[0], pos[1], pos[2]), Some(yaw), Some(pitch), w).await;
 }
 
 /// The time `ptime` sets.

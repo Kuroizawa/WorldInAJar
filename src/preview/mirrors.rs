@@ -569,13 +569,19 @@ fn player_sources(act: &Activity, players: &[PlayerSnapshot], by_id: &HashMap<Pl
                     continue;
                 }
                 let Some(snap) = by_id.get(&pid) else { continue };
-                if snap.world_name != interior_world {
+                let pose = if snap.world_name == interior_world {
+                    Pose {
+                        pos: snap.pos,
+                        yaw: snap.yaw,
+                        pitch: snap.pitch,
+                    }
+                } else if crate::interior::trip::suspended_jar(pid, &snap.world_name).is_some()
+                    && let Some((_, pos, yaw, pitch)) = crate::interior::trip::position(pid)
+                {
+                    // Plan 17: on a trip the miniature stays where the player left the room.
+                    Pose { pos, yaw, pitch }
+                } else {
                     continue;
-                }
-                let pose = Pose {
-                    pos: snap.pos,
-                    yaw: snap.yaw,
-                    pitch: snap.pitch,
                 };
                 let mapped = map_pose(act, pose);
                 let near = nearest_viewer_dist(mapped.pos, &viewer_pos);

@@ -9,6 +9,7 @@ pub mod palette;
 pub mod policy;
 pub mod scanner;
 pub mod service;
+pub mod trip;
 pub mod world;
 
 /// Hook points invoked when a scanned interior section changes (Plan 04 D6; Plan 09 binds the

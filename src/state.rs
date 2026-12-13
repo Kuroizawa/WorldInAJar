@@ -86,6 +86,8 @@ pub struct InteriorState {
     pub env_applied_tick: HashMap<PlayerId, u64>,
     /// Plan 17: the time and weather set for occupants.
     pub environment: crate::interior::environment::EnvState,
+    /// Trips of occupants to teleport allowed worlds (plan 17).
+    pub trips: wiaj_core::trip::Trips,
 }
 
 impl Default for InteriorState {
@@ -102,6 +104,7 @@ impl Default for InteriorState {
             in_flight_teleports: HashMap::new(),
             env_applied_tick: HashMap::new(),
             environment: crate::interior::environment::EnvState::default(),
+            trips: wiaj_core::trip::Trips::default(),
         }
     }
 }

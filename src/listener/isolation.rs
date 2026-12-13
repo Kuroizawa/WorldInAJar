@@ -22,6 +22,7 @@
 //!   check one tick later.
 
 use pumpkin_plugin_api::common::{ClickType, Hand};
+use wiaj_core::trip;
 use pumpkin_plugin_api::events::{
     EntityPickupItemEvent, EventHandler, EventPriority, InventoryClickEvent,
     PlayerChangeWorldEvent, PlayerChangedWorldEvent, PlayerDeathEvent, PlayerDropItemEvent,
@@ -100,7 +101,7 @@ impl EventHandler<PlayerChangeWorldEvent> for GuardHandler {
             return event;
         }
         let pid = pid_of(&event.player);
-        if policy::is_permitted(pid) || !state::config().isolation.teleports {
+        if policy::is_permitted(pid) {
             return event;
         }
         // Nothing to guard until a jar exists.
@@ -108,8 +109,19 @@ impl EventHandler<PlayerChangeWorldEvent> for GuardHandler {
             return event;
         }
         let interior_name = world::world_name();
-        let from_inside = crate::worlds::key_of(&event.previous_world) == interior_name;
-        let to_inside = crate::worlds::key_of(&event.new_world) == interior_name;
+        let from_key = crate::worlds::key_of(&event.previous_world);
+        let to_key = crate::worlds::key_of(&event.new_world);
+        let from_inside = from_key == interior_name;
+        let to_inside = to_key == interior_name;
+        if let Some(allow) = trip_verdict(&server, &event, pid, from_inside, to_inside, &to_key) {
+            if !allow {
+                event.cancelled = true;
+            }
+            return event;
+        }
+        if !state::config().isolation.teleports {
+            return event;
+        }
         if !from_inside && !to_inside {
             return event;
         }
@@ -141,6 +153,61 @@ impl EventHandler<PlayerChangeWorldEvent> for GuardHandler {
     }
         .await;
         let _ = wiaj_event.set(wiaj_out);
+    }
+}
+
+/// Plan 17, teleport allowed worlds: `Some(true)` lets the world change happen (a trip starts, a
+/// trip returns into its jar, a trip hops to another allowed world), `Some(false)` cancels it (a
+/// trip may not end outside its jar: the player is brought back next tick), `None` leaves the
+/// teleport to the usual guard.
+fn trip_verdict(
+    server: &Server,
+    event: &PlayerChangeWorldEvent,
+    pid: PlayerId,
+    from_inside: bool,
+    to_inside: bool,
+    to_key: &str,
+) -> Option<bool> {
+    let to_allowed = interior::trip::allowed(to_key);
+    if from_inside && !to_inside {
+        if !to_allowed {
+            return None;
+        }
+        let jar = interior::session_jar(pid)?;
+        let rec = state::with_repo(|r| r.by_id(jar).cloned()).flatten()?;
+        let jar_world = interior::environment::outside_world_of(server, &rec);
+        let dest_is_jar_world = jar_world.as_deref().is_some_and(|w| wiaj_core::world_key::canonical(w) == wiaj_core::world_key::canonical(to_key));
+        if trip::leave(true, true, dest_is_jar_world) != trip::Leave::Trip {
+            debug!("trip refused for {pid}: '{to_key}' is the world jar {jar} stands in");
+            return None;
+        }
+        let p = event.player.get_position();
+        interior::trip::start(pid, jar, [p.0, p.1, p.2], event.player.get_yaw(), event.player.get_pitch());
+        debug!("trip of {pid} out of jar {jar} to '{to_key}'");
+        return Some(true);
+    }
+    if from_inside {
+        return None;
+    }
+    let trip_jar = interior::trip::trip_jar(pid)?;
+    let dest = [event.position.0, event.position.1, event.position.2];
+    let to_jar = if to_inside { service::jar_id_at(dest) } else { None };
+    match trip::trip_move(Some(trip_jar), interior::session_jar(pid), to_inside, to_jar, to_allowed) {
+        trip::TripMove::NotOnTrip => {
+            interior::trip::arrived(pid);
+            None
+        }
+        trip::TripMove::Return | trip::TripMove::Hop => Some(true),
+        trip::TripMove::Bounce => {
+            if !state::config().isolation.teleports {
+                // No isolation: the trip simply ends where the player goes.
+                interior::trip::arrived(pid);
+                return None;
+            }
+            debug!("trip of {pid}: '{to_key}' is not the way back into jar {trip_jar}; cancelled");
+            interior::trip::schedule_bounce(pid);
+            Some(false)
+        }
     }
 }
 
@@ -187,6 +254,10 @@ impl EventHandler<PlayerChangedWorldEvent> for GuardHandler {
         let wiaj_out: PlayerChangedWorldEvent = async move {
         // §A.15: `syncSession(player, location)` plus the lore refresh of §A.28.
         let pid = pid_of(&event.player);
+        // Plan 17: back in the interior world, a trip is over (the session went on all along).
+        if crate::worlds::key_of(&event.player.get_world()) == world::world_name() {
+            interior::trip::arrived(pid);
+        }
         let before = interior::session_jar(pid);
         hooks::preview::prepare_player_transition(pid);
         let after = interior::sync_player_now(&server, &event.player).map(|j| j.id());
@@ -486,6 +557,9 @@ impl EventHandler<PlayerDeathEvent> for DeathHandler {
         let Ok(event) = wiaj_event.get() else { return };
         let wiaj_out: PlayerDeathEvent = async move {
         let pid = pid_of(&event.player);
+        // Plan 17: a death on a trip counts as a death inside the jar (the session is still
+        // there); the trip is over.
+        interior::trip::arrived(pid);
         // §A.17: the session id, else the jar containing the death position.
         let mut jar = interior::session_jar(pid);
         if jar.is_none() && crate::worlds::key_of(&event.player.get_world()) == world::world_name() {
@@ -657,6 +731,8 @@ impl EventHandler<PlayerLeaveEvent> for SessionHandler {
         hooks::spectator::on_quit(&server, pid).await;
         hooks::preview::forget(pid);
         crate::preview::mirrors::forget_player(pid);
+        // Plan 17: the session is kept for the rejoin restore, the trip is over.
+        interior::trip::arrived(pid);
         transfer::players::forget_player(pid);
         carrier::forget_player(pid);
         if let Some(jar) = previous {

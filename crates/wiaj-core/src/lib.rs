@@ -67,6 +67,7 @@ pub mod spectator_codec;
 pub mod spectator_logic;
 pub mod spectator_recovery;
 pub mod transfer;
+pub mod trip;
 pub mod voice_routes;
 pub mod voice_wire;
 pub mod workstation;

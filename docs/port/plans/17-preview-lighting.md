@@ -256,3 +256,73 @@ i.e. only with skins on and only for viewers of the jar. A player in spectator m
 | Names on, skins off | The name shows, the label is still removed by the label-only packet. | code (same path as skins on) |
 | Existing configs | A file without `names` loads without a warning and gets `false`; the comment of `heads` no longer says the custom name is the player's name. | run: unit test |
 | A mirror whose chunk was unloaded when its viewer left | Found while testing: the removal could not find it, the chunk saved it, and when the viewer came back the saved mirror reappeared next to the new one (with the host's label) until the 200-tick sweep. Such mirrors are now remembered and looked for at their last position every 5 ticks while a player is within 128 blocks (one box query each, 8 per call, 120 looks at most), and removed as soon as their chunk is back. | run: `mirrors_players` failed once on the duplicate before the fix (two mannequins after "away and back") and passes after it; code |
+
+### 8.7 Teleport allowed worlds (added phase)
+
+Some plugins park a player in another world for a moment and bring them back (a skin plugin
+reloading the player's skin is the case that started this: it moves the player to its own world and
+back to the same spot). Before this phase the isolation guard refused that hop for an occupant
+("You cannot teleport out of a jar."), so the other plugin failed. Now a hop from a jar into a
+**teleport allowed world** is a *trip*: the session is suspended, not ended, and the only way the
+trip may end is back into the jar (cell) it started from.
+
+Pure parts in `wiaj-core/src/trip.rs` (`Trips`, `world_allowed`, `leave`, `trip_move`, `validate`),
+glue in `src/interior/trip.rs`, the guard in `src/listener/isolation.rs` (`trip_verdict`).
+
+**Config.** `[isolation] teleport-allowed-worlds = ["pumpkinskins_limbo"]`. A file without the key
+loads without a warning and gets the default.
+
+**The form the guard sees.** The key of `crate::worlds::key_of(world)`: the bare world name when it
+is unique on the server (a plugin's own world such as `pumpkinskins_limbo`), `name|dimension` when
+several worlds share a name (the vanilla three: `world|minecraft:overworld`,
+`world|minecraft:the_nether`, `world|minecraft:the_end`). A bare shared name in the list means the
+overworld of that name (`world_key::canonical`). The guard logs the key at debug level on every trip
+start and refusal, so an admin can copy it from the log.
+
+**Default.** `["pumpkinskins_limbo"]`: the one plugin known to do this. The entry is inert where no
+such world exists, and even where it exists a trip can only end in the jar it left, so the default
+opens no way out.
+
+| Question | Decision | Proof |
+|---|---|---|
+| Other destinations from the allowed world | **Refused, not a complete exit.** A teleport from the allowed world to anywhere but the trip's jar (another cell, the main world, the jar's outside) is cancelled and the player is brought back to the session's spot on the next tick with "You cannot teleport out of a jar." An exit there would make every listed world a door out of every jar (items and the player out, isolation bypassed). A hop to another allowed world is a hop of the same trip. | run: bot `teleport_allowed` (park_elsewhere: refused, back in the jar, message once); unit `a_trip_only_ends_in_the_jar_it_started_from` |
+| An unlisted world | The old guard: refused with the denial message, no trip. | run: `teleport_allowed` (park_unlisted) |
+| The jar's own outside world listed | Not known at config load (each jar stands somewhere else), so refused at runtime: a hop from a jar into the world it stands in is no trip, the old guard refuses it. | unit `only_an_occupant_going_to_a_listed_world_other_than_its_jars_starts_a_trip`; code |
+| The interior world listed | Dropped at config load with a warning (a "trip" into the interior world would be a hop between jars). Blank entries likewise; duplicates collapse. | unit `teleport_allowed_worlds_default_override_and_rejections`, `the_interior_world_and_blanks_are_rejected` |
+| The return never comes | Each trip has a deadline of 200 ticks (10 s, `TRIP_TIMEOUT_TICKS`). A player still in an allowed world then is brought back to the session's spot with a warning in the log; if that teleport fails, the player is stranded like a session that cannot be restored (fallback position, "could not restore" message). | run: `teleport_allowed` (park_never: back after 10.1 s, log line) |
+| The other plugin fails or errors | Same as "never comes". | code (same path) |
+| Disconnect on a trip | The trip ends at quit; the session is kept (as for any occupant who quits) and the rejoin restore puts the player back into the jar, wherever the server put them on join. | code (`restore_session`, the same path `session_restore_*` scenarios run) |
+| Death in the allowed world | Counts as a death inside the jar (the session is still there: the respawn guard puts the player back into the jar as for any death inside); the trip ends. | code |
+| Server stop, crash | Trips are not persisted; the session is, and the rejoin restore brings the player back into the jar on the next join. | code |
+| Two trips in a row | Each is a trip of its own; a second start while one is running keeps the first spot. | run: `teleport_allowed` (two round trips); unit `trips_keep_the_first_spot_and_expire` |
+| The jar destroyed meanwhile | Destroy ends the session and moves the player out with its own permitted teleport; the trip has no session any more and is forgotten (`suspended_jar` needs the session). A later return of the other plugin into the old cell is a teleport of a non-occupant into the interior world and refused by the old guard. | code |
+| The jar picked up, placed elsewhere, recalled | The cell does not move: the return lands in the same cell. | code |
+| The jar combined meanwhile | The combination rewrites the session (new cell, new position). The other plugin returns the player to the old coordinates, which are no longer the jar's cell → refused, and the player is brought back to the session's (new) position. | code (`trip_move` Return only when the destination is the trip's jar; tick uses the session's position) |
+| Spectator (watching from inside) at trip start | A spectator recovery is not a session: no trip, the old guard (the spectate code ends the watching first). Vanilla spectator *game mode* inside a jar: an ordinary occupant, the trip works. | code |
+| Carried jar | Works the same: the cell is in the interior world wherever the item is. | code |
+| A non-occupant goes there and tries to enter a jar | No trip, nothing changes: the normal guard (no teleport into the interior world), entering only through a portal. | run: `teleport_allowed` (non-occupant: no trip line, no message) |
+| Items or oneself out | Nothing leaves: the trip only ends in the jar, and items the player carries come back with them. An item dropped in the allowed world stays there, as anywhere the player may drop items; the allowed world is the admin's choice. | run (player); code (items) |
+| A deferred action pending (entry pending window, delayed restore) | The trip is allowed; the session code sees the player as inside during the trip, so the pending window and the restore behave as if the player had not left. | code |
+| Transfer and portal logic on the hop | Transfer remembers previous positions per world, so a hop between worlds is never a portal crossing; portals are not touched. | code; run: no transfer line in `teleport_allowed` |
+| No denial message, no join/leave side effects | The allowed hop is let through before the denial; the leaving code (`sync_player_now`, the session loop) keeps the session while `suspended_jar` holds. No exit message, no time/weather reset, no lore change, no "left jar" log. | run: `teleport_allowed` (`expect_no_chat` of the denial, own time kept, `/jar exit` works after) |
+| `isolation.teleports = false` | No guard at all: a trip still starts (so the session survives the round trip), and a move elsewhere simply ends the trip there; the session code then handles the player as one who left. | code |
+
+**Each piece of session state on a trip.**
+
+| State | On a trip |
+|---|---|
+| Session record (jar, position, fallback, pending) | Kept unchanged; the session loop skips the player while suspended (no position update, so the position stays the spot left). |
+| Fallback position | Kept (used only if the return fails). |
+| Occupied mark of the jar | Kept (`currently_occupied` is filled from the trip), so the jar is not "empty" for combine, pick-up rules, mirrors and the lore. |
+| Lore of the jar item | Unchanged (it depends on the occupied mark). |
+| Time and weather of the outside (§8.5) | Not reset on the way out (the player is still an occupant). The client's own level change clears its weather; Pumpkin sends no time or weather on a world change (UPSTREAM W6). On the return `run_after_transition` invalidates the player's environment cache, so the jar's outside time and weather are sent again at once. |
+| Interior preview (the outside seen from inside) | Detached by the world change (its viewers must stand in the interior world) and sent again after the return. |
+| The occupant's miniature in the jar (Dir::Out mirror) | Kept at the spot the trip started (`trip::position`), not removed and re-created. |
+| Giant mirrors the player saw inside | Removed for the player by the world change, re-sent on return. |
+| Isolation bookkeeping (permits, last good positions) | Untouched. |
+| Game mode | Untouched. |
+| Spectator recovery | n/a (not a session; see the table). |
+| Voice routing | The zone of a player comes from the session (`topology::body_of`), so during the trip the player stays in the jar's voice zone; at most 10 s, and the alternative (dropping and re-adding the routes) would cost two route updates per hop. |
+| Distant Horizons | A world policy of the interior world, nothing per player: unaffected. |
+| Transfer previous positions | Per world: no false crossing. |
+| Deferred jobs of the player | Run as for an occupant (the player is one). |

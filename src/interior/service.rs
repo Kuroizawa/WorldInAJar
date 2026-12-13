@@ -261,6 +261,10 @@ pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
     let now = state::current_tick();
 
     if player_world != interior_world {
+        // Plan 17: a trip to a teleport allowed world suspends the session, it does not end it.
+        if super::trip::suspended_jar(player_id, &player_world).is_some() {
+            return None;
+        }
         // A restoring player (offline-marked or inside a pending window) keeps the session.
         let removed_jar = state::with_sessions(|sessions| match sessions.outside_verdict(player_id, now) {
             OutsideVerdict::Drop { .. } => sessions.remove(player_id).map(|s| s.jar),
@@ -445,6 +449,14 @@ pub async fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                 }
             }
         } else {
+            // Plan 17: on a trip to a teleport allowed world the player is still an occupant: the
+            // session, its environment and the occupied mark of the jar stay as they are.
+            if let Some(jar_id) = super::trip::suspended_jar(snap.id, &snap.world_name) {
+                if let Some(cell) = cell_of_jar(jar_id) {
+                    currently_occupied.insert(jar_id, cell);
+                }
+                continue;
+            }
             left_ids.push(snap.id);
             // Player is online outside the interior world: keep only if within pending window.
             // `outside_verdict` keeps the session of a restoring player: one whose join has not
@@ -795,6 +807,12 @@ impl EventHandler<PlayerLeaveEvent> for InteriorLeaveHandler {
         .await;
         let _ = wiaj_event.set(wiaj_out);
     }
+}
+
+/// [`strand_to_fallback`] with the "could not restore" message (a trip whose way back is gone,
+/// plan 17).
+pub async fn strand(server: &Server, player: &Player, player_id: PlayerId) {
+    strand_to_fallback(server, player, player_id, msg::RESTORE_FAILED).await;
 }
 
 /// Takes `player` out of a session that cannot be restored: their stored fallback (the jar's last

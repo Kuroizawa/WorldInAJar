@@ -1,0 +1,115 @@
+# config: isolation.teleport-allowed-worlds=["world|minecraft:the_end"]
+# Plan 17: teleport allowed worlds. `/jar selftest park*` moves the bot like a plugin that parks a
+# player in a world of its own for a moment, with the host's plain teleport (not authorized by
+# this plugin), so the isolation guard judges it like any other plugin's teleport. Here the End
+# stands in for the parking world.
+#
+#   * there and back in two ticks from inside a jar: no refusal, back on the same spot, the
+#     session went on (own time still the outside time, `/jar exit` works afterwards), no exit
+#     handling ran;
+#   * to an unlisted world (the nether): refused as before;
+#   * there, then into the overworld: the second hop is cancelled and the bot is brought back
+#     into the jar;
+#   * there and never back: brought back into the jar after 10 seconds.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+console gamerule spawn_mobs false
+console time set 6000
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 10t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 30t
+save_pos inside
+cmd effect give @s minecraft:slow_falling 600 0 true
+cmd effect give @s minecraft:resistance 600 4 true
+wait 5t
+
+# --- there and back
+mark trip
+cmd jar selftest park
+expect_log "park: Back from 'world_in_a_jar'"
+expect_world_change
+expect_dimension minecraft:the_end
+expect_world_change
+expect_dimension minecraft:overworld
+expect_near $inside:0,0,0 1.0
+expect_log "out of jar" 2s
+expect_log "ended (jar" 2s
+wait 20t
+expect_no_chat "You cannot teleport"
+expect_no_log "without a permitted teleport"
+expect_near $inside:0,0,0 1.0
+cmd jar selftest ptime_log
+expect_log "ptime: own time Some(6"
+mark trip_twice
+# Two trips in a row.
+cmd jar selftest park
+expect_world_change
+expect_world_change
+wait 10t
+cmd jar selftest park
+expect_world_change
+expect_world_change
+wait 20t
+expect_near $inside:0,0,0 1.0
+expect_no_chat "You cannot teleport"
+expect_no_log "without a permitted teleport"
+
+# --- an unlisted world is refused as before
+mark unlisted
+cmd jar selftest park_unlisted
+expect_chat "You cannot teleport out of a jar." 3s
+expect_no_world_change 1s
+expect_near $inside:0,0,0 1.0
+
+# --- there, then elsewhere: cancelled, back into the jar
+mark elsewhere
+cmd jar selftest park_elsewhere
+expect_world_change
+expect_dimension minecraft:the_end
+expect_chat "You cannot teleport out of a jar." 3s
+expect_world_change 3s
+expect_dimension minecraft:overworld
+wait 10t
+expect_near $inside:0,0,0 1.0
+expect_log "is not the way back into jar"
+
+# --- there and never back: brought back after 10 seconds
+mark never
+cmd jar selftest park_never
+expect_world_change
+expect_dimension minecraft:the_end
+expect_log "did not come back from the teleport allowed world" 14s
+expect_world_change 3s
+wait 10t
+expect_near $inside:0,0,0 1.0
+
+# --- still an occupant: the door works
+cmd jar exit
+expect_world_change
+expect_near $outside:0,0,0 2.5
+wait 10t
+# --- a player outside every jar is not judged at all (no trip): there and back, no message
+mark outside
+cmd jar selftest park
+expect_world_change
+expect_world_change
+wait 10t
+expect_no_chat "You cannot teleport"
+expect_no_log "out of jar"
+expect_near $outside:0,0,0 2.5
+expect_no_log "ERROR"
