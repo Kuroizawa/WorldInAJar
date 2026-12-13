@@ -1852,7 +1852,7 @@ applying to relayed voice, and that a Distant Horizons client stops drawing LODs
 Bot scenarios: `shell_margin` (new jar, all six sides, north and west exit walls) and
 `shell_migration` (a padding-era server fixture under `tools/wiaj-bot/scenarios/fixtures/padding-era`).
 
-## 1.4.0 — plan 17: preview lighting, outside time and weather, mirrors, teleport allowed worlds (manual, real client)
+## 1.4.0 — plan 17: preview lighting, outside time and weather, mirrors, teleport allowed worlds, safe arrival (manual, real client)
 
 1. **Miniature without gaps.** Build a checkerboard of two colours of concrete (and a wall of
    stone) in a jar of scale 8 and one of scale 32, leave and look at the jar from 1 to 3 blocks
@@ -1862,3 +1862,36 @@ Bot scenarios: `shell_margin` (new jar, all six sides, north and west exit walls
    Put a stained-glass block and a glass pane next to stone: the coloured glass looks as in 1.3.0
    (its inner faces show through it), no flicker. A combined 3x1x1 jar: the miniature is
    continuous across the joints between the parts.
+2. **Light of the miniature.** A jar of scale 8 with a build inside (a room with a roof, an open
+   courtyard, a torch in a dark corner), placed outdoors and then in a cave. Look at it at noon, at
+   night and in the rain. Expected: the open parts of the miniature are bright by day and dim at
+   night with the sky, the roofed parts are darker, the torch's surroundings glow; the cave does
+   not make the miniature black. Place a block directly on the jar's top and around it: nothing
+   changes in the miniature (before 1.4.0 it went black). `preview.lighting.mode = "fixed"` and
+   `/jar reload`: every block full bright; `"client"`: the old look (one light for all).
+3. **Light of the outside view.** Inside a jar placed next to a lit torch and a dark overhang:
+   the blocks by the torch are bright, the overhang dark, the open ground follows the sky. Build a
+   pillar on the cell centre inside the jar (where the old light point was): the outside view stays
+   lit. Leave, let the outside chunks unload (walk 200 blocks away, come back via `/jar admin
+   enter`): the view drawn from the cache is lit the same way.
+4. **Sun and weather inside.** Enter a jar at noon, `/time set night` outside (from the console):
+   the sky inside goes dark within a second. `/weather rain` and `/weather thunder`: it rains and
+   thunders inside (the interior world itself stays clear, see `/jar admin info` of a second
+   player). Leave by every way (portal, `/jar exit`, `/jar admin exit`, death inside, relog):
+   your own time and weather are back each time (`/time set day` while out: daylight).
+5. **Mirrors.** A second player near a jar: crouches, swims, crawls under a slab, flies with an
+   elytra, sleeps in a bed, sets themself on fire, drinks invisibility, swings a sword and
+   switches the held item. Expected: the small figure in the jar (and the giant one in the
+   outside view of an occupant) does the same at once; no name and no "Mannequin" text over any
+   figure; an invisible player's figure shows only armour and held item. Spectator mode: no
+   figure. `preview.markers.names = true`: the names come back (never over an invisible player),
+   the "Mannequin" text never.
+6. **A plugin that parks players.** With a plugin that moves players to its own world for a
+   moment (for example a skin plugin refreshing a skin): use it while inside a jar. Expected: no
+   "You cannot teleport out of a jar." message, you are back on the same spot inside the jar,
+   the jar's lore still lists you, the outside view and the sky are back within a second.
+7. **No arrival inside a block.** Build a 2-block-high wall over the spot behind a jar's door
+   (inside) and leave; enter again: you arrive next to it, no suffocation overlay or damage. Put a
+   block at head height in front of a jar's door and `/jar exit`: you arrive beside it on the
+   ground. Fill a small jar completely: the portal says `There is no free place to stand in this
+   jar.`; `/jar admin enter` still takes an admin in (into the stone; creative recommended).

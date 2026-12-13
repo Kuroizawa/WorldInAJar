@@ -8,14 +8,14 @@ through its portal to build, store items and share the space at full size, then 
 without losing anything inside. This is the Rust/WebAssembly port of the Paper plugin of the same
 name for [Pumpkin MC](https://github.com/Pumpkin-MC/Pumpkin).
 
-Version **1.3.0**.
+Version **1.4.0**.
 
 ## Requirements
 
 - Pumpkin **0.3.0** (`0.3.0+26.4-26.70`) or a newer build that still loads plugin API v0.2.
   The plugin is compiled against the plugin API of that tag (WIT `pumpkin:plugin@0.2.0`,
-  `wasm32-wasip3`). Pumpkin 0.3.0 no longer loads v0.1 plugins such as 1.2.0; 1.3.0 is built
-  and tested against 0.3.0 only, so keep 1.2.0 on an older server.
+  `wasm32-wasip3`). Pumpkin 0.3.0 no longer loads v0.1 plugins such as 1.2.0; 1.3.0 and 1.4.0
+  are built and tested against 0.3.0 only, so keep 1.2.0 on an older server.
 - Minecraft Java Edition 26.4 clients (protocol 778). Bedrock players can play, but see no
   previews (the previews are Java packets).
 - No other plugin is required. [GourdPerms](https://codeberg.org/stormyyy/GourdPerms) is
@@ -25,7 +25,7 @@ Version **1.3.0**.
 ## Install
 
 1. Stop the server.
-2. Copy `world_in_a_jar-1.3.0.wasm` into the server's `plugins/` folder.
+2. Copy `world_in_a_jar-1.4.0.wasm` into the server's `plugins/` folder.
 3. Start the server. The plugin approves its two file permissions (`fs.read.data`,
    `fs.write.data`) when `ask_permission_confirmation = false` in `pumpkin.toml` (the default
    setup), or asks once. On the first start it creates `plugins/data/WorldInAJar/config.toml`,
@@ -35,9 +35,15 @@ Version **1.3.0**.
 while the server is stopped. The cell numbers in `jars.json` say where each jar's interior lives,
 so never keep only one of the two. Do not edit `jars.json` while the server runs.
 
+## Upgrading from 1.3.0
+
+Replace `world_in_a_jar-1.3.0.wasm` with `world_in_a_jar-1.4.0.wasm` and restart. Nothing else:
+the data files are unchanged, and an existing `config.toml` loads as it is (the new keys below
+take their defaults; add them to the file to change them).
+
 ## Upgrading from 1.2.0
 
-1.2.0 ran on Pumpkin 0.2.2 (Minecraft 26.3), 1.3.0 needs Pumpkin 0.3.0 (Minecraft 26.4). The
+1.2.0 ran on Pumpkin 0.2.2 (Minecraft 26.3), 1.3.0 and later need Pumpkin 0.3.0 (Minecraft 26.4). The
 plugin's own data (`plugins/data/WorldInAJar/`: `jars.json`, the interior snapshots, the queues)
 is stored by name and loads unchanged. The **worlds** need one step: Pumpkin's default chunk
 format `pump` stores raw block-state ids, and Minecraft 26.4 changed them, so a `pump` world saved
@@ -50,7 +56,7 @@ the old server first:
 3. The interior world is not part of that: set `default_level_name = "world/world_in_a_jar"` in
    `pumpkin.toml`, run `./pumpkin --convert-world anvil` once more, and set it back to `"world"`.
 4. Install Pumpkin 0.3.0 and replace `world_in_a_jar-1.2.0.wasm` with
-   `world_in_a_jar-1.3.0.wasm` in `plugins/`.
+   `world_in_a_jar-1.4.0.wasm` in `plugins/`.
 5. Start the server. Pumpkin 0.3.0 converts the Anvil worlds back to its configured format as it
    loads them.
 
@@ -85,6 +91,22 @@ More things to do:
 
 Items and mobs that pass through a portal arrive on the other side, and so do players when
 `transfer.players` is on; a hopper touching the inside of a portal receives items first.
+
+## What you see
+
+- **Light.** Every block of a preview (the miniature in the glass, the outside world seen from
+  inside) carries its own light: the miniature is lit like the real room inside (open to the sky,
+  a torch inside glows), the outside view like the real outside. A block placed somewhere can no
+  longer turn a whole preview black. Dark places keep a minimum level (`preview.lighting`).
+- **Time and weather.** Inside a jar you see the time of day and the weather of the world the jar
+  stands in (it rains in the jar when it rains around it); leaving restores your own.
+- **Mirrors.** Players and mobs near a jar appear in it as small figures (and as giants in the
+  outside view): they crouch, swim, glide, sleep, burn, swing and hold what the real one does.
+  No names float over them unless `preview.markers.names` is on.
+- **Arrival.** Wherever the plugin puts you (entering, leaving, coming back after a relog, a
+  respawn, the end of watching), it checks that you fit; when the spot was built over you arrive
+  at the nearest free spot instead. A jar that is completely built full cannot be entered through
+  its portal (`There is no free place to stand in this jar.`).
 
 ## Commands
 
@@ -161,6 +183,7 @@ afterwards, *restart* needs a server restart.
 | `jar.last-holder-minutes` | `5` | live | Minutes a player must continuously hold a jar to become its recall holder (`/jar back`). |
 | `isolation.teleports` | `true` | live | Block teleports that cross the jar boundary (commands, pearls, other plugins); outside→inside is redirected to the real jar, inside→outside is cancelled. |
 | `isolation.respawns` | `true` | live | Deaths inside a jar respawn inside it; a bed inside sets a per-jar respawn point. |
+| `isolation.teleport-allowed-worlds` | `["pumpkinskins_limbo"]` | live | Worlds to which any plugin that parks players in another world for a moment may move a player who is inside a jar: the player stays an occupant, may only come back into the same jar, and is brought back after 10 seconds. Names are world names, or `name\|dimension` for the three vanilla worlds that share a name (`world\|minecraft:the_end`). The interior world is ignored with a warning; the world the jar stands in never counts. |
 | `transfer.players` | `false` | live | Players enter and leave a jar by walking into its portal. Off: only a right-click on the portal does. Inside a carried jar, walking into the portal watches the outside through the carrier; nobody is thrown out. |
 | `transfer.mobs` | `true` | live | Mobs that walk through a portal are re-created on the other side. |
 | `transfer.mob-blacklist` | villager, wandering trader, ender dragon, wither | live | Mob types that never go through. |
@@ -169,6 +192,7 @@ afterwards, *restart* needs a server restart.
 | `interior.cell-gap` | `528` | fixed | Spacing between cell squares (see the comment in the file). |
 | `interior.allocation-stride` | `320` | fixed | Fixed space reserved per cell; keep it ≥ `jar.scale × jar.max-combined-size`. |
 | `interior.mob-spawning` | `true` | new | `false` generates *new* interior chunks with the void biome (no natural spawns). |
+| `interior.environment.sync-time` / `sync-weather` | `true` / `true` | live | Occupants see the time of day / the rain and thunder of the world their jar stands in (per player). |
 | `interior.combination-blocks-per-tick`, `interior.combination-max-millis-per-tick` | `2048`, `2.0` | – | Accepted and ignored (combination work uses `performance.max-millis-per-tick`). |
 | `preview.update-ticks` | `5` | live | Interval of viewer visibility and entity reconciliation (movement is synced every tick). |
 | `preview.block-update-ticks` | `1` | live | Minimum ticks between two resamples of a miniature. |
@@ -183,6 +207,10 @@ afterwards, *restart* needs a server restart.
 | `preview.interior.occlusion.enabled` / `eye-spacing` / `max-eye-points` | `true` / `15` / `128` | live | Hide outside blocks nobody can see from inside the jar. |
 | `preview.markers.heads` | `true` | – | Accepted and ignored. |
 | `preview.markers.skins` | `true` | live | Send viewers the real skin of marked players. |
+| `preview.markers.names` | `false` | live | Names over player and mob mirrors (never over an invisible player). Off: no text over mirrors. |
+| `preview.lighting.mode` | `"real"` | live | `real`: every preview block carries the light of the block it shows; `fixed`: one level for all; `client`: no override (the client lights a whole preview from one point, the behaviour before 1.4.0). |
+| `preview.lighting.min-block-light` | `4` | live | Lowest block light of a preview block in `real` mode (0–15). |
+| `preview.lighting.fixed-block-light` / `fixed-sky-light` | `15` / `15` | live | Levels of `fixed` mode (0–15). |
 | `performance.max-millis-per-tick` | `2.0` | live | Wall-clock budget per server tick for all background work of the plugin. |
 | `performance.packets-per-tick` | `512` | live | Preview packets per tick across all viewers. |
 | `performance.snapshot-reads-per-tick` | `16384` | live | Upper cap of interior block reads per tick. |
@@ -270,9 +298,16 @@ What a player or admin will notice (details and the reasons are in
   instead of the live world; occupants and mobs are shown as scaled mannequins/mobs (real
   entities that the plugin manages and sweeps), not packet-only copies. Sleeping bodies of
   spectators are only marked. The outside view of an unloaded area is the last cached picture.
+  Every preview block carries its own light instead of the light at one point, the miniature's
+  cubes touch (no gaps between them), and mirrors carry no names by default.
 - **Interior weather and mob spawning**: Pumpkin shares game rules, spawn point and weather rules
-  between worlds, so the interior has per-player clear weather instead of a world rule, and
-  `interior.mob-spawning = false` applies to chunks generated afterwards.
+  between worlds, so the interior world itself stays clear; occupants see the time and weather of
+  the world their jar stands in, per player. `interior.mob-spawning = false` applies to chunks
+  generated afterwards.
+- **Arrival points** are checked: a player (or a mob, or an item) never arrives inside a block;
+  the nearest free spot is used. A completely built-full jar refuses entry through its portal.
+- **Teleport allowed worlds**: a short stay in a listed world (another plugin's parking world) is
+  not an exit from the jar.
 - **Teleport / respawn isolation** works by undoing a teleport on the next tick (and a corrective
   teleport after a respawn) instead of cancelling it before it happens.
 - **Walking through portals** is detected by polling positions once per tick (no move events).
@@ -291,8 +326,11 @@ What a player or admin will notice (details and the reasons are in
 ## Known limits
 
 - Things that need a real client were checked with a headless test client only: the look of the
-  miniature, the skins of mannequins, the camera lock of spectating, and every Distant Horizons
-  interaction. See `docs/TESTING.md` for the manual checklists.
+  miniature and its light, the sky and rain inside a jar, the poses and the arm swing of mirrors,
+  the skins of mannequins, the camera lock of spectating, and every Distant Horizons interaction.
+  See `docs/TESTING.md` for the manual checklists.
+- The arrival check outside a jar reads the outside world only where it is loaded, else the jar's
+  outside cache; a spot with neither is used as it is.
 - The lore of jar items lying in a chest is refreshed when the item enters an inventory (Pumpkin
   cannot list the containers of a world). Jar items on the ground are refreshed where they lie.
 - Work on a jar nobody is near (placing or clearing blocks, cleaning a chest, dropping a stack)
@@ -319,13 +357,13 @@ Needs Rust ≥ 1.100 with the `wasm32-wasip3` target. The plugin crate pins the 
 
 ## Testing
 
-- `scripts/dev.sh test` – 555 unit tests of the pure logic.
+- `scripts/dev.sh test` – 607 unit tests of the pure logic.
 - `SMOKE_COMMANDS=$'jar selftest' scripts/dev.sh smoke 25` – boots `run/pumpkin` headless, runs the
   console selftest (85 checks of host calls that need no player) and fails on any plugin error.
-- `scripts/bot-test.sh` – plays 57 in-game scenarios with a headless bot client against a
+- `scripts/bot-test.sh` – plays 63 in-game scenarios with a headless bot client against a
   throwaway server (join, place, enter, combine, break, walk through portals, spectate, recall,
   relog, GourdPerms…); see [`docs/BOT_TESTING.md`](docs/BOT_TESTING.md).
-  On Pumpkin 0.3.0, 47 run (1 250 checks); the 10 that need PumpkinVoice, the Distant Horizons
+  On Pumpkin 0.3.0, 53 run (1 506 checks); the 10 that need PumpkinVoice, the Distant Horizons
   plugins or GourdPerms are skipped loudly until those have builds for plugin API v0.2.
 - `docs/TESTING.md` – the manual checklists for what the bot cannot see.
 - `docs/PERFORMANCE.md` – measured per-tick cost of the plugin.

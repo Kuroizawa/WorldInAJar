@@ -538,7 +538,8 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // the server's own default mannequin metadata (empty profile) is found too
-        let empty = [0x11, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF];
+        // (full = false, no name, no UUID, no properties, four empty patches: 8 bytes)
+        let empty = [0x11, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF];
         assert!(matches!(scan_mannequin_profile(&empty), ProfileScan::Found(_)));
         assert_eq!(scan_mannequin_profile(&[0x00, 0x00, 0x00, 0xFF]), ProfileScan::Absent);
         assert!(matches!(scan_mannequin_profile(&[0x11, 0x29, 0x00]), ProfileScan::Unknown(_)));

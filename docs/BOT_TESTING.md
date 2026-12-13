@@ -157,6 +157,10 @@ Assertions (all poll until they hold or the timeout, default in brackets, runs o
 | `expect_entity_scale <type> <v> [tol=0.001] [count=<n>] [within <radius> of <pos>] [timeout]` | live entities of `<type>` whose `minecraft:scale` attribute (Update Attributes) is `<v>`: exactly n with `count=`, else at least one |
 | `expect_scale_seen <type> <v> [tol=0.001] [timeout]` | the server has sent scale `<v>` for some entity of `<type>` (also one that was removed again) |
 | `expect_entity_moves <type> <cmp> <n> [timeout]` | the live entity of `<type>` with the most position updates after its spawn has `n` of them |
+| `expect_display_light <block\|*> <unset\|set\|block<op>K\|sky<op>K> <cmp> <n> [timeout]` | the number of live block displays of `<block>` (any with `*`) whose brightness override (metadata 16) matches: no override, any, or a block / sky level compared with `>= <= == > < !=` (plan 17) |
+| `expect_daytime <ticks> [tolerance=200] [timeout]` | the day time the client shows (the last Set Time, advanced since it arrived, mod 24000) is within the tolerance of `<ticks>` (plan 17) |
+| `expect_weather <rain\|thunder> <cmp> <level> [timeout]` | the client's rain / thunder level from the game events (0–1; `==`/`!=` with a 0.05 tolerance) (plan 17) |
+| `expect_entity_meta <type> <field> <value> [all\|count=<n>] [timeout]` | live entities of `<type>` whose metadata says `<value>` for `<field>`: `name`, `name_visible`, `description` (`true`/`false`; never sent counts as false), `pose` (`standing crouching swimming fall_flying sleeping`), `flag:burning`, `flag:sneaking`, `flag:sprinting`, `flag:swimming`, `flag:invisible`, `flag:glowing`, `flag:gliding`; at least one, `all` of them, or exactly `n` (plan 17) |
 | `expect_entity_profile <type> [count=<n>] [timeout]` | mannequins whose metadata carried a resolvable profile (the server's own default profile counts: the bot cannot tell it from the plugin's skin packet) |
 
 **Scenario headers** (read by `scripts/bot-test.sh` before the server starts, comments for the bot):
@@ -281,6 +285,17 @@ iteration of the plugin API, the scenario is **SKIPPED, loudly** (a `SKIP` line,
 | `shell_migration` | plan 15 stage B: a server saved by the padding-era plugin (fixture `scenarios/fixtures/padding-era`: commit `26ba11f`, scale 8, made by `fixtures/padding-era/make_padding_fixture.scn`; its region files were moved to Minecraft 26.4 block ids for Pumpkin 0.3.0 by the upgrade path of the README: `--convert-world anvil` on the old server, then `--convert-world pump` on 0.3.0) is started with the margin version. A visited jar is migrated in place (frozen, `kind=Migrate` for the column with the old barriers, `kind=FullWithClear` for the void columns next to it, the old `.wjm` file deleted), the old floor/wall/ceiling layers are air, the margin shell stands, every build is unchanged, nothing comes back after leaving and entering again, a barrier placed into the room survives the next load (a `WJS2` snapshot is never stripped); a combined jar that nobody ever visited is generated from its stripped snapshot |
 
 Selftest commands used: `jar selftest voice`, `jar selftest dh` (the `SELFTEST VOICE …` / `SELFTEST DH …` lines), `jar selftest containment_ring_safe`.
+
+### Plan 17 scenarios (1.4.0)
+
+| Scenario | Covers |
+|---|---|
+| `preview_lighting` | every miniature block carries the light of its real block inside the jar (sky through the open room, a torch inside); every block of the outside view carries the real outside light (a torch beside the jar); a block on the cell centre (the old light point) changes nothing; `jar selftest light_probe` logs the light inside a jar |
+| `environment_sync` | inside a jar the client gets the outside world's time and weather (rain, thunder), per player; each way out restores the player's own; the interior world stays clear |
+| `mirrors_players` (+`.bot2`) | a player's mirror crouches, burns, turns invisible, has no name or description label; a viewer coming back sees the current pose at once; a player in spectator mode is not mirrored; no duplicate mirror after its chunk was unloaded |
+| `mirrors_names` (+`.bot2`) | `preview.markers.names = true`: the name over a player mirror (never over an invisible player), a named cow's name over its mirror, never the description label |
+| `teleport_allowed` | `isolation.teleport-allowed-worlds`: a round trip through a listed world (no refusal, back on the same spot, the outside time kept, `/jar exit` works after), two trips in a row, an unlisted world refused, a move elsewhere from the listed world bounced back, a trip that never returns brought back after 10 s, a non-occupant unaffected (selftest `jar selftest park`, `park_elsewhere`, `park_never`, `park_unlisted`) |
+| `safe_arrival` | free entry and exit points are kept exactly; an entry point built over → the nearest free spot, no damage; a block at head height in front of the door → `/jar exit` to the nearest free spot (the outside read from the outside cache: its chunks are not loaded while the bot is inside); a room filled completely → the portal refuses with a message, the admin entry lands on the entry point |
 
 ### Selftest commands for scenarios (cell materialization)
 

@@ -1,5 +1,58 @@
 # Changelog
 
+## 1.4.0
+
+Requires the same server as 1.3.0 (Pumpkin 0.3.0, Minecraft 26.4). Replace the wasm; existing
+`config.toml` files load unchanged and get the new keys with their defaults.
+
+### Fixed
+
+- **Previews are never black any more.** A client lights a whole block display from the light at
+  one point (the display's position: the jar block for the miniature, the cell centre for the
+  outside view). A block placed on that point, or a dark spot there, turned the whole preview
+  black. Every preview block now carries its own light (the brightness override of the display):
+  the miniature gets the light its real block has inside the jar (computed from the jar's
+  contents: the open room has sky light, a torch inside glows), the outside view gets the real
+  light of the outside world (also kept in the outside cache, so a view drawn while the outside is
+  not loaded is lit the same way). New `[preview.lighting]`: `mode = "real"` (default), `"fixed"`
+  (one level) or `"client"` (the old behaviour); `min-block-light = 4` keeps dark places readable.
+  Scenario `preview_lighting`.
+- **No gaps in the miniature.** Every miniature cube was shrunk on each side (as in the Paper
+  plugin), which drew thin dark lines between the cubes. The grid is now shrunk as a whole:
+  neighbouring cubes share their faces, the small inset stays only at the glass.
+- **Nobody arrives inside a block.** Entering a jar whose entry spot was built over, leaving
+  through a door with a block at head height in front, coming back after a relog, a respawn, the
+  end of watching: the arrival point is checked against the blocks' collision shapes (slabs,
+  fences, carpets, snow layers count by their shape), and when the body does not fit, or would
+  stand in lava, fire, a cactus or the like, or in the air, the nearest free spot is used
+  (searched outwards from the intended point, inside the same jar only). A jar with no free spot
+  at all refuses the entry with `There is no free place to stand in this jar.` (an admin entry
+  still goes in); a door with no free spot in front counts as clogged. Mobs and items going
+  through a portal get the same check with their own size. No block is ever changed. Scenario
+  `safe_arrival`.
+
+### Added
+
+- **The outside sun and weather inside a jar.** A player inside a jar sees the time of day and the
+  weather of the world the jar stands in (per player; the interior world keeps its own clock and
+  stays clear). Everything is restored on every way out of a jar. `[interior.environment]
+  sync-time` and `sync-weather` (both `true`). Scenario `environment_sync`.
+- **Mirrors show more of a player:** crouching, swimming and crawling, elytra flight and sleeping
+  (the pose), burning, invisibility, a swinging arm, a newly held item at once. A player in
+  spectator mode is never mirrored. Scenarios `mirrors_players`, `mirrors_names`.
+- **Teleport allowed worlds** (`isolation.teleport-allowed-worlds`, default
+  `["pumpkinskins_limbo"]`): some plugins park a player in a world of their own for a moment (for
+  example to refresh a skin). A player inside a jar may now be moved to a listed world and back
+  without being refused or thrown out: the stay counts as a trip, the player remains an occupant,
+  may only come back into the same jar, and is brought back after 10 seconds. Moves to other
+  places from there are refused as usual. Scenario `teleport_allowed`.
+
+### Changed
+
+- **No text over mirrors** by default: the player's name over a player mirror, a mob's name over
+  its mirror and the "Mannequin" label under them are gone (`preview.markers.names = true` brings
+  the names back; the label stays hidden). An invisible player's mirror never shows a name.
+
 ## 1.2.0
 
 ### Changed
