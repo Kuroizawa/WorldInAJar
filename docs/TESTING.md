@@ -1851,3 +1851,14 @@ applying to relayed voice, and that a Distant Horizons client stops drawing LODs
 
 Bot scenarios: `shell_margin` (new jar, all six sides, north and west exit walls) and
 `shell_migration` (a padding-era server fixture under `tools/wiaj-bot/scenarios/fixtures/padding-era`).
+
+## 1.4.0 — plan 17: preview lighting, outside time and weather, mirrors, teleport allowed worlds (manual, real client)
+
+1. **Miniature without gaps.** Build a checkerboard of two colours of concrete (and a wall of
+   stone) in a jar of scale 8 and one of scale 32, leave and look at the jar from 1 to 3 blocks
+   away, in daylight and at night, from straight on and at a grazing angle. Expected: the
+   miniature is a solid surface, no dark lines between the cubes (1.3.0 and Java show a thin dark
+   grid), no flicker where two cubes meet, and no flicker between the miniature and the glass.
+   Put a stained-glass block and a glass pane next to stone: the coloured glass looks as in 1.3.0
+   (its inner faces show through it), no flicker. A combined 3x1x1 jar: the miniature is
+   continuous across the joints between the parts.

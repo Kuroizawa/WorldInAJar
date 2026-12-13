@@ -326,3 +326,20 @@ opens no way out.
 | Distant Horizons | A world policy of the interior world, nothing per player: unaffected. |
 | Transfer previous positions | Per world: no false crossing. |
 | Deferred jobs of the player | Run as for an occupant (the player is one). |
+
+### 8.8 The miniature without gaps (added phase)
+
+Java (`PS:986`) shrank each cube by `e = 0.0005` on each side: `translation = -0.5 + x/S + e`,
+`edge = 1/S - 2e`, so two neighbours are `2e` apart and a real client shows a dark grid. Now
+(`wiaj-core/src/preview/transform.rs`, `exterior_block_transform`): grid line `i` at `e + i·(1-2e)/S`,
+cube `x` from line `x` to line `x+1`.
+
+| Question | Decision | Proof |
+|---|---|---|
+| Exact sharing or a tiny overlap | Exact sharing. Both ends of a cube come from the same function (`edge = line(x+1) - line(x)` in `f32`), so the client's `t + edge` differs from the neighbour's `t` by at most one ulp (~6e-8 block, far below a pixel). An overlap would put a neighbour's face inside the cube: invisible for opaque cubes, but visible through translucent ones and a source of z-fighting between two same-facing faces once rounding makes them coplanar; it buys nothing. | unit `neighbouring_cubes_share_faces_for_every_scale_and_size` (scales 1–32, 9·S cubes, |gap| < 1e-6) |
+| Coincident inner faces (block displays do not cull neighbours) | The two faces on a shared plane point in opposite directions; back-face culling draws only the one facing the viewer, so there is nothing to z-fight. Glass, stained glass, leaves (cutout) show their inner faces exactly as with the gap; fluids are not drawn by a block display. | code (render types cull back faces); real-client item in `docs/TESTING.md` |
+| The glass | The outermost cubes stay `e` inside the jar block, as in Java: no z-fighting with the glass. | unit `exterior_grid_is_shrunk_as_a_whole` |
+| Combined jars | The step is per jar block, so each further part adds `2e` of drift; the far end of the largest jar (9 parts) ends `17e` = 0.0085 block inside its glass. A step computed from the whole jar's size would remove the drift but make the cube size depend on the jar's size (a combine would resize every cube); not worth it at 0.14 texels. | unit (far inset between `e` and `17e`) |
+| Portal face display | Unchanged (its own transform, 0.2–0.6 from the door plane, scale 1). | run: `preview_exterior` (portal positions) |
+| Non-cubic scales | The scale is one integer per jar; all three axes use the same function. | code |
+| Proof on the wire | Edge `(1 - 0.001)/32` = 0.0312188 for all 28 cubes (tolerance 2e-5, Java's 0.03025 fails it), gold and emerald two cubes apart = exactly two edges (0.0624375, tolerance 3e-5; Java 0.0625). | run: `preview_exterior` 51/51 |

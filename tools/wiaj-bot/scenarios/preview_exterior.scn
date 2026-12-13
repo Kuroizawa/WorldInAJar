@@ -47,7 +47,7 @@ use_on ~0 ~ ~-2 south
 expect_world_change
 wait 15t
 # inside, the miniature is not drawn (plan 10 draws the outside world there, at scale 32)
-expect_display_scale ≈ 0.03025 tol=0.0002 count=0
+expect_display_scale ≈ 0.0312188 tol=0.00002 count=0
 cmd setblock ~-4 ~ ~ minecraft:gold_block
 wait 5t
 cmd setblock ~-2 ~ ~ minecraft:emerald_block
@@ -74,11 +74,13 @@ expect_display_block emerald_block == 1
 expect_display_block glass == 0
 expect_display_block barrier == 0
 expect_display_block nether_portal == 1
-# every miniature block is 1/32 - 0.001 wide (the portal face keeps scale 1)
-expect_display_scale ≈ 0.03025 tol=0.0002 count=28
+# every miniature block is (1 - 0.001)/32 wide: the grid is shrunk as a whole, not each cube
+# (plan 17; Java: 1/32 - 0.001, a gap between neighbours). The portal face keeps scale 1.
+expect_display_scale ≈ 0.0312188 tol=0.00002 count=28
 expect_display_scale ≈ 1 tol=0.0002 count=1
-# gold and emerald were two interior blocks apart on x: 2/32 outside
-expect_display_offset gold_block emerald_block 0.0625 0 0 tol=0.0015
+# gold and emerald were two interior blocks apart on x: exactly two cube edges outside (2 x
+# 0.0312188; Java 0.0625), so neighbouring cubes share their faces
+expect_display_offset gold_block emerald_block 0.0624375 0 0 tol=0.00003
 
 # --- a static jar costs nothing
 mark still_a
@@ -119,7 +121,7 @@ expect_entities block_display == 28 5s
 expect_display_block gold_block == 0
 expect_display_block stone == 26
 expect_display_block emerald_block == 1
-expect_display_scale ≈ 0.03025 tol=0.0002 count=27
+expect_display_scale ≈ 0.0312188 tol=0.00002 count=27
 mark again_a
 wait 3s
 mark again_b

@@ -8,8 +8,10 @@ use crate::face::Face;
 use crate::preview::sample::Sample;
 use crate::record::JarRecord;
 
-/// Sub-pixel shrink that keeps touching miniature cubes (and the glass) from z-fighting
-/// (`PS:986`, `epsilon = 0.0005f`).
+/// Inset of the miniature from the jar's glass (`PS:986`, `epsilon = 0.0005f`). Java shrank every
+/// cube by this on each side, which left a `2e` gap between neighbouring cubes (dark lines across
+/// the miniature); the port shrinks the grid as a whole instead (plan 17, see
+/// [`exterior_block_transform`]), so the inset stays only at the glass.
 pub const EXTERIOR_EPSILON: f32 = 0.0005;
 /// Distance of the portal plane from the door tile origin before the viewer-specific inset
 /// (`PS:1010`, `0.501f`).
@@ -37,21 +39,36 @@ pub fn portal_origin(jar: &JarRecord) -> [f64; 3] {
     [f64::from(o[0]), f64::from(o[1]), f64::from(o[2])]
 }
 
-/// `(translation, scale)` of one miniature block, relative to [`exterior_origin`]:
-/// `translation = (-0.5 + x*unit + e, y*unit + e, -0.5 + z*unit + e)`, `scale = unit - 2e` with
-/// `unit = 1 / interior scale`. Evaluated in `f32` in the same order as Java.
+/// Start of grid line `i` along one axis of the miniature, relative to the jar part's corner:
+/// `e + i * unit'` with `unit' = (1 - 2e) / scale`. One block of the jar holds `scale` cubes that
+/// span `[e, 1 - e]`; a combined jar keeps the same step, so each further part drifts by `2e`
+/// (at most `(2n - 1) e` = 0.0085 block short of the far glass for the largest jar, n = 9).
+fn grid_line(i: i32, scale: i32) -> f32 {
+    let e = EXTERIOR_EPSILON;
+    let unit = (1.0_f32 - 2.0 * e) / scale.max(1) as f32;
+    e + i as f32 * unit
+}
+
+/// `(translation, scale)` of one miniature block, relative to [`exterior_origin`].
+///
+/// The grid is shrunk as a whole, not each cube (plan 17, a deviation from Java `PS:986`):
+/// cube `x` spans grid lines `x .. x + 1` ([`grid_line`]), so neighbours share their faces exactly
+/// and the inset `e` stays only between the miniature and the jar's glass. Both ends of a cube
+/// come from the same expression (`edge = next line - this line`, in `f32`), so rounding cannot
+/// open a gap wider than one ulp (about `6e-8` block). Coincident faces of two neighbours point in
+/// opposite directions, so back-face culling draws one of them: no z-fighting (translucent cubes
+/// show their inner faces as before).
 #[must_use]
 pub fn exterior_block_transform(sample: &Sample, scale: i32) -> ([f32; 3], [f32; 3]) {
-    let unit = 1.0_f32 / scale.max(1) as f32;
-    let e = EXTERIOR_EPSILON;
     let [x, y, z] = sample.local;
-    let translation = [
-        -0.5_f32 + x as f32 * unit + e,
-        y as f32 * unit + e,
-        -0.5_f32 + z as f32 * unit + e,
-    ];
-    let edge = unit - 2.0 * e;
-    (translation, [edge, edge, edge])
+    let (x0, y0, z0) = (grid_line(x, scale), grid_line(y, scale), grid_line(z, scale));
+    let (x1, y1, z1) = (
+        grid_line(x.saturating_add(1), scale),
+        grid_line(y.saturating_add(1), scale),
+        grid_line(z.saturating_add(1), scale),
+    );
+    let translation = [-0.5_f32 + x0, y0, -0.5_f32 + z0];
+    (translation, [x1 - x0, y1 - y0, z1 - z0])
 }
 
 /// `axis` property of the exterior portal display: `x` for a north/south door, else `z`
@@ -168,20 +185,50 @@ mod tests {
     }
 
     #[test]
-    fn exterior_transform_matches_the_java_formula() {
-        // scale 4 -> unit 0.25; block (1, 2, 3): spec04 §11.1.
+    fn exterior_grid_is_shrunk_as_a_whole() {
+        let e = EXTERIOR_EPSILON;
+        // scale 4: unit' = (1 - 2e) / 4; block (1, 2, 3).
+        let unit = (1.0_f32 - 2.0 * e) / 4.0;
         let (t, s) = exterior_block_transform(&Sample::new([1, 2, 3], 1), 4);
-        let e = 0.0005_f32;
-        assert_eq!(t, [-0.5 + 0.25 + e, 0.5 + e, -0.5 + 0.75 + e]);
-        assert_eq!(s, [0.25 - 2.0 * e; 3]);
-        // The rendered box in the world, relative to the jar origin block: x/S + e .. +edge.
-        let origin_x = 0.5_f32; // exterior_origin x offset within the block
-        assert!((origin_x + t[0] - (1.0 / 4.0 + e)).abs() < 1e-6);
-        assert!((s[0] - (0.25 - 0.001)).abs() < 1e-6);
-        // scale 1: unit 1 -> a full-size block shrunk by 2e.
-        let (t1, s1) = exterior_block_transform(&Sample::new([1, 0, 1], 1), 1);
-        assert_eq!(t1, [0.5 + e, e, 0.5 + e]);
-        assert_eq!(s1, [1.0 - 2.0 * e; 3]);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        assert!(close(t[0], -0.5 + e + unit));
+        assert!(close(t[1], e + 2.0 * unit));
+        assert!(close(t[2], -0.5 + e + 3.0 * unit));
+        assert!(s.iter().all(|&v| close(v, unit)));
+        // The first cube starts e inside the glass, the last of a single jar ends e inside it.
+        let (t0, _) = exterior_block_transform(&Sample::new([0, 0, 0], 1), 4);
+        assert!(close(t0[0], -0.5 + e) && close(t0[1], e));
+        let (t3, s3) = exterior_block_transform(&Sample::new([3, 3, 3], 1), 4);
+        assert!(close(t3[0] + s3[0], 0.5 - e) && close(t3[1] + s3[1], 1.0 - e));
+        // scale 1: one cube per jar part, the whole block less e per side (Java's size); the cube
+        // of the next part of a combined jar starts where this one ends (Java: 2e further on).
+        let (t1, s1) = exterior_block_transform(&Sample::new([0, 0, 0], 1), 1);
+        assert!(close(t1[0], -0.5 + e) && close(t1[1], e) && close(t1[2], -0.5 + e));
+        assert!(s1.iter().all(|&v| close(v, 1.0 - 2.0 * e)));
+        let (t2, _) = exterior_block_transform(&Sample::new([1, 0, 1], 1), 1);
+        assert!(close(t2[0], 0.5 - e) && close(t2[2], 0.5 - e));
+    }
+
+    #[test]
+    fn neighbouring_cubes_share_faces_for_every_scale_and_size() {
+        let e = EXTERIOR_EPSILON;
+        for scale in [1, 2, 3, 4, 5, 8, 16, 32] {
+            // Up to the largest combined jar (9 parts) along each axis.
+            let n = 9 * scale;
+            for i in 0..n {
+                let (t, s) = exterior_block_transform(&Sample::new([i, i, i], 1), scale);
+                let (tn, _) = exterior_block_transform(&Sample::new([i + 1, i + 1, i + 1], 1), scale);
+                for a in 0..3 {
+                    // No gap and no overlap wider than f32 rounding.
+                    assert!((t[a] + s[a] - tn[a]).abs() < 1e-6, "scale {scale} cube {i} axis {a}");
+                    assert!(s[a] > 0.0);
+                }
+            }
+            // The far end of a 9-part jar stays inside its glass: inset between e and 17e.
+            let (tl, sl) = exterior_block_transform(&Sample::new([n - 1, n - 1, n - 1], 1), scale);
+            let far = 9.0 - (tl[1] + sl[1]);
+            assert!(far > e * 0.99 && far < 17.0 * e * 1.01, "scale {scale}: far inset {far}");
+        }
     }
 
     #[test]
