@@ -1,0 +1,100 @@
+# Plan 17 phase 5: what a mirror of a player shows. Two bots: this is the OUTSIDE viewer
+# (WiajBot); the occupant (WiajBot2) plays mirrors_players.bot2.
+#
+#   * B inside: A sees one mannequin (B's miniature) with no custom name, no visible name and no
+#     description label (the default "Mannequin" caption is hidden by the per-viewer packet);
+#   * B sneaks / stops: the mirror crouches / stands within a few ticks (sneak event);
+#   * B burns: the mirror burns; B invisible: the mirror is invisible and still has no name;
+#   * B in spectator mode: no mirror; back in survival: the mirror returns;
+#   * late viewer: A leaves (the mirror goes, no viewer), B sneaks meanwhile, A comes back: the new
+#     mirror is crouching at once;
+#   * a named mob inside the jar: its miniature carries no name.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+expect_chat "SYNC_B_READY" 30s
+console gamerule spawn_mobs false
+console kill @e[type=!player]
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+console tellraw @a "SYNC_A_PLACED"
+expect_chat "SYNC_B_INSIDE" 40s
+
+# --- the miniature of B: no text over it
+expect_entities mannequin == 1 10s
+expect_entity_meta mannequin name false all
+expect_entity_meta mannequin name_visible false all
+expect_entity_meta mannequin description false all 5s
+expect_entity_meta mannequin pose standing all
+console tellraw @a "SYNC_A_SEEN"
+
+# --- sneak and stand up
+expect_chat "SYNC_B_SNEAK" 20s
+expect_entity_meta mannequin pose crouching all 2s
+expect_entity_meta mannequin flag:sneaking true all 2s
+console tellraw @a "SYNC_A_CROUCH"
+expect_chat "SYNC_B_STAND" 20s
+expect_entity_meta mannequin pose standing all 2s
+expect_entity_meta mannequin flag:sneaking false all 2s
+console tellraw @a "SYNC_A_STAND"
+
+# --- fire
+expect_chat "SYNC_B_FIRE" 20s
+expect_entity_meta mannequin flag:burning true all 4s
+console tellraw @a "SYNC_A_FIRE"
+expect_chat "SYNC_B_FIRE_OUT" 30s
+expect_entity_meta mannequin flag:burning false all 15s
+console tellraw @a "SYNC_A_FIRE_OUT"
+
+# --- invisible: invisible mirror, still no name
+expect_chat "SYNC_B_INVISIBLE" 20s
+expect_entity_meta mannequin flag:invisible true all 4s
+expect_entity_meta mannequin name_visible false all
+expect_entity_meta mannequin name false all
+console tellraw @a "SYNC_A_INVISIBLE"
+expect_chat "SYNC_B_VISIBLE" 20s
+expect_entity_meta mannequin flag:invisible false all 4s
+console tellraw @a "SYNC_A_VISIBLE"
+
+# --- spectator mode: no mirror
+expect_chat "SYNC_B_SPECTATOR" 20s
+expect_entities mannequin == 0 5s
+console tellraw @a "SYNC_A_SPECTATOR"
+expect_chat "SYNC_B_SURVIVAL" 20s
+expect_entities mannequin == 1 5s
+expect_entity_meta mannequin description false all 5s
+console tellraw @a "SYNC_A_SURVIVAL"
+
+# --- late viewer: away (no viewer, the mirror goes), B sneaks meanwhile, back: crouching at once
+cmd tp ~300 ~ ~
+expect_entities mannequin == 0 8s
+console tellraw @a "SYNC_A_AWAY"
+expect_chat "SYNC_B_SNEAK_AWAY" 20s
+wait 10t
+cmd tp ~-300 ~ ~
+expect_entities mannequin == 1 10s
+expect_entity_meta mannequin pose crouching all 1s
+expect_entity_meta mannequin description false all 5s
+console tellraw @a "SYNC_A_BACK"
+
+# --- a named mob inside the jar: its miniature has no name either
+expect_chat "SYNC_B_COW" 20s
+expect_entities cow == 1 10s
+expect_entity_meta cow name false all 3s
+expect_entity_meta cow name_visible false all
+console tellraw @a "SYNC_A_DONE"
+wait 1s
+expect_no_log "ERROR"

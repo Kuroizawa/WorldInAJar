@@ -183,9 +183,12 @@ max-eye-points = 128
 
 # Pumpkin-specific player marker options.
 [preview.markers]
-# Accepted for compatibility and ignored: player markers are real scaled mannequins whose custom
-# name is the player's name, no extra head display is drawn.
+# Accepted for compatibility and ignored: player markers are real scaled mannequins showing the
+# player's skin, no extra head display is drawn.
 heads = true
+# Show the player's name over the mirror of a player (never over an invisible player) and a
+# named mob's name over its mirror. Off: no text at all over player and mob mirrors.
+names = false
 # Send each viewer the real skin of a marked player (a per-viewer entity-metadata packet with the
 # player's profile for the mannequin). Turn it off to show the default skin if a client ever
 # rejects the packet.
@@ -596,6 +599,9 @@ pub struct MarkerPreviewConfig {
     /// Send each viewer the marked player's skin as a per-viewer metadata packet (`skins`,
     /// default `true`, Plan 10 C3).
     pub skins: bool,
+    /// Names over player mirrors and their own names over mob mirrors (`names`, default `false`,
+    /// plan 17 phase 5).
+    pub names: bool,
 }
 
 impl Default for MarkerPreviewConfig {
@@ -603,6 +609,7 @@ impl Default for MarkerPreviewConfig {
         Self {
             heads: true,
             skins: true,
+            names: false,
         }
     }
 }
@@ -1243,6 +1250,9 @@ fn parse_preview_markers(tbl: &Table, out: &mut MarkerPreviewConfig, warnings: &
             "skins" => {
                 out.skins = parse_bool(v, "preview.markers.skins", def.skins, warnings);
             }
+            "names" => {
+                out.names = parse_bool(v, "preview.markers.names", def.names, warnings);
+            }
             other => warnings.push(format!(
                 "Unknown config key 'preview.markers.{other}'; ignoring."
             )),
@@ -1720,6 +1730,23 @@ viewer-scan-ticks = 99
         let (cfg, warnings) = Config::from_toml(DEFAULT_CONFIG_TOML).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(cfg.interior.environment, EnvironmentConfig::default());
+    }
+
+    #[test]
+    fn mirror_names_are_off_by_default_and_old_files_still_load() {
+        let (cfg, w) = Config::from_toml("").unwrap();
+        assert!(w.is_empty());
+        assert!(!cfg.preview.markers.names);
+        // A file from 1.3.0 (no `names` key) loads without a warning and gets the default.
+        let (cfg, w) = Config::from_toml("[preview.markers]\nheads = true\nskins = false\n").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!cfg.preview.markers.names && !cfg.preview.markers.skins);
+        let (cfg, w) = Config::from_toml("[preview.markers]\nnames = true\n").unwrap();
+        assert!(w.is_empty());
+        assert!(cfg.preview.markers.names);
+        let (cfg, w) = Config::from_toml(DEFAULT_CONFIG_TOML).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!cfg.preview.markers.names);
     }
 
     #[test]

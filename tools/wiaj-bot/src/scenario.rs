@@ -1162,6 +1162,99 @@ impl Ctx {
                     )),
                 })
             }
+            "expect_entity_meta" => {
+                // expect_entity_meta <type> <field> <value> [all|count=<n>] [timeout] (plan 17
+                // phase 5): live entities of <type> whose metadata says <value> for <field>:
+                // name|name_visible|description true|false (never sent counts as false),
+                // pose standing|crouching|swimming|fall_flying|sleeping, flag:<burning|sneaking|
+                // sprinting|swimming|invisible|glowing|gliding> true|false. At least one by
+                // default; `all`: every live one (and at least one); `count=<n>`: exactly n.
+                let usage = "expect_entity_meta <type> <field> <value> [all|count=<n>] [timeout]";
+                let ty_name = a.first().ok_or(usage)?.clone();
+                let ty = entities::type_id(&ty_name).ok_or(format!("unknown entity type '{ty_name}'"))?;
+                let field = a.get(1).ok_or(usage)?.clone();
+                let value = a.get(2).ok_or(usage)?.clone();
+                let truth = |v: &str| -> Result<bool, String> {
+                    match v {
+                        "true" => Ok(true),
+                        "false" => Ok(false),
+                        other => Err(format!("bad value '{other}'")),
+                    }
+                };
+                let test: Box<dyn Fn(&entities::TrackedEntity) -> bool + Send> = match field.as_str() {
+                    "name" => {
+                        let w = truth(&value)?;
+                        Box::new(move |e| e.seen.name.unwrap_or(false) == w)
+                    }
+                    "name_visible" => {
+                        let w = truth(&value)?;
+                        Box::new(move |e| e.seen.name_visible.unwrap_or(false) == w)
+                    }
+                    "description" => {
+                        let w = truth(&value)?;
+                        Box::new(move |e| e.seen.description.unwrap_or(false) == w)
+                    }
+                    "pose" => {
+                        let id = match value.as_str() {
+                            "standing" => 0,
+                            "fall_flying" => 1,
+                            "sleeping" => 2,
+                            "swimming" => 3,
+                            "crouching" => 5,
+                            other => return Err(format!("bad pose '{other}'")),
+                        };
+                        Box::new(move |e| e.seen.pose.unwrap_or(0) == id)
+                    }
+                    f => {
+                        let bit: u8 = match f.strip_prefix("flag:") {
+                            Some("burning") => 0x01,
+                            Some("sneaking") => 0x02,
+                            Some("sprinting") => 0x08,
+                            Some("swimming") => 0x10,
+                            Some("invisible") => 0x20,
+                            Some("glowing") => 0x40,
+                            Some("gliding") => 0x80,
+                            _ => return Err(format!("bad field '{f}'")),
+                        };
+                        let w = truth(&value)?;
+                        Box::new(move |e| (e.seen.flags.unwrap_or(0) & bit != 0) == w)
+                    }
+                };
+                let mut i = 3;
+                let mut all = false;
+                let mut want: Option<usize> = None;
+                if a.get(i).map(String::as_str) == Some("all") {
+                    all = true;
+                    i += 1;
+                } else if let Some(x) = a.get(i).and_then(|t| t.strip_prefix("count=")) {
+                    want = Some(x.parse().map_err(|_| "bad count")?);
+                    i += 1;
+                }
+                let t = Self::timeout_arg(&a, i, 5.0)?;
+                let check = |s: &State| -> Option<usize> {
+                    let live = live_entities(s, ty, None);
+                    let n = live.iter().filter(|e| test(e)).count();
+                    let ok = if all {
+                        !live.is_empty() && n == live.len()
+                    } else {
+                        want.map_or(n >= 1, |w| n == w)
+                    };
+                    ok.then_some(n)
+                };
+                let found = self.poll(t, |c| check(&lock(&c.bot.state))).await;
+                let s = lock(&self.bot.state);
+                Ok(match found {
+                    Some(n) => Outcome::Pass(format!("{n} {ty_name} with {field} {value}")),
+                    None => {
+                        let live: Vec<String> = live_entities(&s, ty, None).iter().take(6).map(|e| format!("#{}:{:?}", e.id, e.seen)).collect();
+                        Outcome::Fail(format!(
+                            "{ty_name} with {field} {value}: wanted {}; live: {}",
+                            if all { "all".to_string() } else { want.map_or("at least 1".into(), |w| w.to_string()) },
+                            live.join(" ")
+                        ))
+                    }
+                })
+            }
             "expect_entity_scale" => {
                 // expect_entity_scale <type> <v> [tol=0.001] [count=<n>] [within <radius> of <pos>] [timeout]:
                 // live entities of <type> whose `minecraft:scale` attribute (Update Attributes the

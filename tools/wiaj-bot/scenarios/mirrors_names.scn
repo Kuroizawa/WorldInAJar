@@ -1,0 +1,55 @@
+# config: preview.markers.names=true
+# Plan 17 phase 5, names turned back on (`preview.markers.names = true`). Two bots: this is the
+# OUTSIDE viewer; the occupant plays mirrors_names.bot2.
+#
+#   * B inside: A sees B's miniature with B's name, always visible, and still no description label;
+#   * B invisible: the name goes (a floating name would give an invisible player away); visible
+#     again: the name is back;
+#   * a named mob inside the jar keeps its own name on its miniature.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+expect_chat "SYNC_B_READY" 30s
+console gamerule spawn_mobs false
+console kill @e[type=!player]
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+console tellraw @a "SYNC_A_PLACED"
+expect_chat "SYNC_B_INSIDE" 40s
+
+expect_entities mannequin == 1 10s
+expect_entity_meta mannequin name true all 2s
+expect_entity_meta mannequin name_visible true all
+expect_entity_meta mannequin description false all 5s
+console tellraw @a "SYNC_A_SEEN"
+
+expect_chat "SYNC_B_INVISIBLE" 20s
+expect_entity_meta mannequin flag:invisible true all 4s
+expect_entity_meta mannequin name_visible false all 1s
+expect_entity_meta mannequin name false all 1s
+console tellraw @a "SYNC_A_INVISIBLE"
+expect_chat "SYNC_B_VISIBLE" 20s
+expect_entity_meta mannequin flag:invisible false all 4s
+expect_entity_meta mannequin name true all 1s
+expect_entity_meta mannequin name_visible true all 1s
+console tellraw @a "SYNC_A_VISIBLE"
+
+expect_chat "SYNC_B_COW" 20s
+expect_entities cow == 1 10s
+expect_entity_meta cow name true all 3s
+expect_entity_meta cow name_visible true all
+console tellraw @a "SYNC_A_DONE"
+wait 1s
+expect_no_log "ERROR"

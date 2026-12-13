@@ -1256,6 +1256,14 @@ async fn reader_loop(
             } else if id == id_entity_metadata {
                 let eid = s.get_var_int().map_err(|e| e.to_string())?.0;
                 let mut st = lock(&state);
+                // Every entity but block displays: name, label, pose and flags (plan 17 phase 5).
+                if st.entities.get(&eid).is_some_and(|e| e.ty != block_display_type) {
+                    // (stops at the first serializer the bot does not know: item stacks, ...)
+                    let (seen, _) = entities::scan_meta(s);
+                    if let Some(e) = st.entities.get_mut(&eid) {
+                        e.seen.merge(&seen);
+                    }
+                }
                 // Mannequins: remember whether (and with which bytes) the profile arrived.
                 if st.entities.get(&eid).is_some_and(|e| e.ty == mannequin_type) {
                     match entities::scan_mannequin_profile(s) {

@@ -41,6 +41,8 @@ pub struct TrackedEntity {
     pub profile: Option<Vec<u8>>,
     /// Number of position updates (relative moves, position syncs) applied after the spawn.
     pub moves: u32,
+    /// What the metadata packets said about name, label, pose and flags (plan 17 phase 5).
+    pub seen: MetaSeen,
 }
 
 impl TrackedEntity {
@@ -60,6 +62,7 @@ impl TrackedEntity {
             scale_attr: None,
             profile: None,
             moves: 0,
+            seen: MetaSeen::default(),
         }
     }
 
@@ -318,18 +321,64 @@ pub enum ProfileScan {
 /// parsing its layout (`ProfileImpl::serialize`: partial profile with optional name / UUID, the
 /// properties and four optional patch fields), so a wrong byte shows up as an error here.
 pub fn scan_mannequin_profile(bytes: &[u8]) -> ProfileScan {
+    scan_meta(bytes).1
+}
+
+/// The common entries of an entity's metadata a scenario checks (plan 17 phase 5): what a client
+/// would show over or on the entity. `None`: not in the packets seen so far.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MetaSeen {
+    /// Shared flags byte (index 0): 0x01 burning, 0x02 sneaking, 0x08 sprinting, 0x10 swimming,
+    /// 0x20 invisible, 0x40 glowing, 0x80 gliding.
+    pub flags: Option<u8>,
+    /// A custom name is set (index 2).
+    pub name: Option<bool>,
+    /// The custom name is always shown (index 3).
+    pub name_visible: Option<bool>,
+    /// Pose id (index 6): 0 standing, 1 fall flying, 2 sleeping, 3 swimming, 5 crouching.
+    pub pose: Option<i32>,
+    /// Mannequin: a description label is set (index 19).
+    pub description: Option<bool>,
+}
+
+impl MetaSeen {
+    /// Overwrites what `newer` carries.
+    pub fn merge(&mut self, newer: &MetaSeen) {
+        if newer.flags.is_some() {
+            self.flags = newer.flags;
+        }
+        if newer.name.is_some() {
+            self.name = newer.name;
+        }
+        if newer.name_visible.is_some() {
+            self.name_visible = newer.name_visible;
+        }
+        if newer.pose.is_some() {
+            self.pose = newer.pose;
+        }
+        if newer.description.is_some() {
+            self.description = newer.description;
+        }
+    }
+}
+
+/// Walks a metadata packet (the serializers mannequins and common mobs use) and returns the
+/// common entries ([`MetaSeen`], everything before an unknown serializer) and the profile scan.
+pub fn scan_meta(bytes: &[u8]) -> (MetaSeen, ProfileScan) {
     use pumpkin_data::tracked_data::mannequin as m;
     let mut r = Reader { b: bytes };
     let profile_index = m::DATA_PROFILE.id.0;
+    let mut seen = MetaSeen::default();
+    let mut profile: Option<Vec<u8>> = None;
     loop {
         let Ok(index) = r.u8() else {
-            return ProfileScan::Unknown("missing 0xFF terminator".into());
+            return (seen, ProfileScan::Unknown("missing 0xFF terminator".into()));
         };
         if index == 0xFF {
-            return ProfileScan::Absent;
+            return (seen, profile.map_or(ProfileScan::Absent, ProfileScan::Found));
         }
         let Ok(ty) = r.varint() else {
-            return ProfileScan::Unknown("bad serializer id".into());
+            return (seen, ProfileScan::Unknown("bad serializer id".into()));
         };
         let before = r.b;
         let res: Result<(), String> = (|| {
@@ -337,7 +386,10 @@ pub fn scan_mannequin_profile(bytes: &[u8]) -> ProfileScan {
                 0 | 8 => {
                     r.u8()?;
                 }
-                1 | 12 | 14 | 20 | 42 => {
+                // int, direction, block state, pose, humanoid arm; registry holders of mob variants
+                // (cow, cow sound, pig, pig sound, ...: a registry id), optional unsigned int and the
+                // enum states
+                1 | 12 | 14 | 19 | 20 | 21..=32 | 34..=38 | 42 | 43 => {
                     r.varint()?;
                 }
                 3 => {
@@ -400,14 +452,24 @@ pub fn scan_mannequin_profile(bytes: &[u8]) -> ProfileScan {
             Ok(())
         })();
         if let Err(e) = res {
-            return ProfileScan::Unknown(format!("index {index}: {e}"));
+            return (seen, ProfileScan::Unknown(format!("index {index}: {e}")));
+        }
+        let used = before.len().saturating_sub(r.b.len());
+        let value = before.get(..used).unwrap_or_default();
+        let first = value.first().copied();
+        match (index, ty) {
+            (0, 0) => seen.flags = first,
+            (2, 6) => seen.name = first.map(|b| b == 1),
+            (3, 8) => seen.name_visible = first.map(|b| b == 1),
+            (6, 20) => seen.pose = Reader { b: value }.varint().ok(),
+            (19, 6) => seen.description = first.map(|b| b == 1),
+            _ => {}
         }
         if index == profile_index {
             if ty != 41 {
-                return ProfileScan::Unknown(format!("index {index} has serializer {ty}"));
+                return (seen, ProfileScan::Unknown(format!("index {index} has serializer {ty}")));
             }
-            let used = before.len().saturating_sub(r.b.len());
-            return ProfileScan::Found(before.get(..used).unwrap_or_default().to_vec());
+            profile = Some(value.to_vec());
         }
     }
 }

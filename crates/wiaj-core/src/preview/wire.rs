@@ -289,6 +289,14 @@ pub fn mannequin_skin_metadata(profile: &ProfileSpec<'_>) -> Vec<u8> {
         .finish()
 }
 
+/// Metadata of the per-viewer label packet of a mannequin without a skin to send: only "no
+/// description label" (index 19). The host has no call to hide the description (its only path is
+/// the `hide_description` NBT key read when an entity is loaded or merged with `/data`).
+#[must_use]
+pub fn mannequin_label_metadata() -> Vec<u8> {
+    MetaWriter::new().no_component(mannequin::DESCRIPTION).finish()
+}
+
 /// A light level pair for the brightness override of a display (each `0..=15`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Light {
@@ -582,6 +590,8 @@ mod tests {
         // A name over 16 bytes is omitted (option byte 0), an empty or oversized texture is refused.
         let long = ProfileSpec::new("ABCDEFGHIJKLMNOPQ", (1, 2), "V", None).unwrap();
         assert_eq!(&mannequin_skin_metadata(&long)[..4], &[0x11, 0x29, 0x00, 0x00]);
+        // Without a skin: index 19, optional component (6), absent, end.
+        assert_eq!(mannequin_label_metadata(), vec![0x13, 0x06, 0x00, 0xFF]);
         assert!(ProfileSpec::new("A", (1, 2), "", None).is_none());
         let huge = "x".repeat(MAX_PROFILE_STRING + 1);
         assert!(ProfileSpec::new("A", (1, 2), &huge, None).is_none());

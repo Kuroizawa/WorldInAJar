@@ -6,6 +6,7 @@ pub mod break_;
 pub mod detach;
 pub mod interact;
 pub mod isolation;
+pub mod mirror_look;
 pub mod place;
 pub mod protect;
 
@@ -31,6 +32,7 @@ pub fn register_events(context: &Context) -> Result<(), String> {
     interact::register_events(context)?;
     protect::register_events(context)?;
     isolation::register_events(context)?;
+    mirror_look::register_events(context)?;
     Ok(())
 }
 

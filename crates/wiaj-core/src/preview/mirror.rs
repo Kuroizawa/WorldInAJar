@@ -300,6 +300,212 @@ pub fn in_box(p: [f64; 3], min: [f64; 3], max: [f64; 3]) -> bool {
         .all(|(v, (lo, hi))| v >= lo && v < hi)
 }
 
+// ---------------------------------------------------------------------------------------------
+// The visible state of a mirrored player (plan 17 phase 5)
+// ---------------------------------------------------------------------------------------------
+
+/// Body poses a mannequin can show (vanilla `Mannequin.VALID_POSES`); every other pose of a source
+/// is shown as [`BodyPose::Standing`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub enum BodyPose {
+    /// Upright.
+    #[default]
+    Standing,
+    /// Sneaking (or forced to crouch under a low ceiling).
+    Crouching,
+    /// Swimming, or crawling through a one block gap.
+    Swimming,
+    /// Gliding with an elytra.
+    FallFlying,
+    /// Lying in a bed.
+    Sleeping,
+}
+
+/// What a viewer can see of a player, read from the source and copied to its mirror.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub struct Look {
+    /// Body pose (the host's own pose of the player, so a forced crouch counts too).
+    pub pose: BodyPose,
+    /// Sneaking flag (dims the name tag on the client).
+    pub sneaking: bool,
+    /// Sprinting flag.
+    pub sprinting: bool,
+    /// Swimming flag.
+    pub swimming: bool,
+    /// Elytra flag.
+    pub gliding: bool,
+    /// Invisible (potion or `/effect`).
+    pub invisible: bool,
+    /// Glowing outline.
+    pub glowing: bool,
+    /// Burning.
+    pub burning: bool,
+}
+
+impl Look {
+    /// The look a mirror in direction `dir` shows for a source that looks like `self`.
+    ///
+    /// A miniature (`Dir::Out`) never sprints: the client spawns sprint particles at full size at
+    /// the feet of a sprinting entity, which would bury a mirror at scale `1/S`.
+    #[must_use]
+    pub fn for_mirror(self, dir: Dir) -> Self {
+        Self {
+            sprinting: self.sprinting && dir == Dir::In,
+            ..self
+        }
+    }
+}
+
+/// Which setters a mirror needs to go from `old` (what it shows, `None` for a fresh entity that
+/// shows the defaults) to `new`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct LookChange {
+    /// `set-pose`.
+    pub pose: bool,
+    /// The entity flags (`set-sneaking`, `set-sprinting`, `set-swimming`, `set-fall-flying`,
+    /// `set-invisible`, `set-glowing`), each only when it differs.
+    pub sneaking: bool,
+    /// See [`LookChange::sneaking`].
+    pub sprinting: bool,
+    /// See [`LookChange::sneaking`].
+    pub swimming: bool,
+    /// See [`LookChange::sneaking`].
+    pub gliding: bool,
+    /// See [`LookChange::sneaking`].
+    pub invisible: bool,
+    /// See [`LookChange::sneaking`].
+    pub glowing: bool,
+    /// Fire (`set-fire-ticks`): the host recomputes the burning flag from the fire ticks every
+    /// tick, so a burning mirror is given fire ticks, not the flag.
+    pub burning: bool,
+}
+
+impl LookChange {
+    /// Number of setters to call.
+    #[must_use]
+    pub fn count(&self) -> u32 {
+        [
+            self.pose,
+            self.sneaking,
+            self.sprinting,
+            self.swimming,
+            self.gliding,
+            self.invisible,
+            self.glowing,
+            self.burning,
+        ]
+        .iter()
+        .map(|b| u32::from(*b))
+        .sum()
+    }
+
+    /// Whether nothing has to be called.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.count() == 0
+    }
+}
+
+/// The setters between two looks (see [`LookChange`]).
+#[must_use]
+pub fn look_change(old: Option<Look>, new: Look) -> LookChange {
+    let o = old.unwrap_or_default();
+    LookChange {
+        pose: o.pose != new.pose,
+        sneaking: o.sneaking != new.sneaking,
+        sprinting: o.sprinting != new.sprinting,
+        swimming: o.swimming != new.swimming,
+        gliding: o.gliding != new.gliding,
+        invisible: o.invisible != new.invisible,
+        glowing: o.glowing != new.glowing,
+        burning: o.burning != new.burning,
+    }
+}
+
+/// Fire ticks given to the mirror of a burning source on each refresh (longer than the refresh
+/// period, so the flames do not flicker between two refreshes; `0` puts them out).
+pub const MIRROR_FIRE_TICKS: i32 = 40;
+
+/// Whether the name of a mirrored player is shown over its mirror: only when the server owner
+/// turned names on (`preview.markers.names`), and never for an invisible player (a floating name
+/// over an invisible body would give the player away, as a hologram does).
+#[must_use]
+pub fn name_shown(names_enabled: bool, look: Look) -> bool {
+    names_enabled && !look.invisible
+}
+
+/// Ticks after an event (sneak, sprint, glide, swim, held item) at which the state of the source
+/// is read again. The host changes the pose in the player's own tick after the event, so one
+/// read right after the event could still see the old pose; the second one catches it.
+pub const EVENT_RECHECK_TICKS: [u64; 2] = [1, 4];
+
+/// Sources whose visible state changed, by the tick at which they should be read again (filled by
+/// the event handlers, emptied by the mirror tick within its budget).
+#[derive(Clone, Debug)]
+pub struct RecheckQueue<K: std::hash::Hash + Eq + Copy> {
+    due: HashMap<K, Vec<u64>>,
+}
+
+impl<K: std::hash::Hash + Eq + Copy> Default for RecheckQueue<K> {
+    fn default() -> Self {
+        Self { due: HashMap::new() }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Copy + Ord> RecheckQueue<K> {
+    /// Schedules the reads of [`EVENT_RECHECK_TICKS`] after `now` (a mark while reads are pending
+    /// replaces them, so a burst of events costs two reads, not two per event).
+    pub fn mark(&mut self, key: K, now: u64) {
+        self.due
+            .insert(key, EVENT_RECHECK_TICKS.iter().map(|d| now.saturating_add(*d)).collect());
+    }
+
+    /// Up to `cap` keys with a read due at `now` (smallest key first, stable), each read
+    /// consumed. Keys over the cap stay due for the next tick.
+    pub fn take_due(&mut self, now: u64, cap: usize) -> Vec<K> {
+        let mut keys: Vec<K> = self
+            .due
+            .iter()
+            .filter(|(_, t)| t.iter().any(|x| *x <= now))
+            .map(|(k, _)| *k)
+            .collect();
+        keys.sort_unstable();
+        keys.truncate(cap);
+        for k in &keys {
+            if let Some(t) = self.due.get_mut(k) {
+                // One read covers every read due by now.
+                t.retain(|x| *x > now);
+                if t.is_empty() {
+                    self.due.remove(k);
+                }
+            }
+        }
+        keys
+    }
+
+    /// Forgets `key`.
+    pub fn forget(&mut self, key: &K) {
+        self.due.remove(key);
+    }
+
+    /// Number of keys with pending reads.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.due.len()
+    }
+
+    /// Whether nothing is pending.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.due.is_empty()
+    }
+}
+
+/// Range (blocks) within which a client draws name tags; players this close to a mannequin in
+/// its world get the per-viewer metadata packet that hides its label, viewers or not.
+pub const LABEL_RANGE: f64 = 64.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +642,65 @@ mod tests {
         let mut r = Registry::from_json(legacy).unwrap();
         let orphans = r.drain();
         assert_eq!(orphans.first().map(|e| e.world.as_str()), Some("world|minecraft:overworld"));
+    }
+    #[test]
+    fn a_miniature_never_sprints_and_the_change_lists_only_what_differs() {
+        let src = Look {
+            pose: BodyPose::Crouching,
+            sneaking: true,
+            sprinting: true,
+            ..Look::default()
+        };
+        assert!(!src.for_mirror(Dir::Out).sprinting);
+        assert!(src.for_mirror(Dir::In).sprinting);
+        // A fresh mirror shows the defaults: only the differing setters are called.
+        let c = look_change(None, src.for_mirror(Dir::Out));
+        assert!(c.pose && c.sneaking && !c.sprinting && !c.burning);
+        assert_eq!(c.count(), 2);
+        assert!(look_change(Some(src), src).is_empty());
+        let burning = Look { burning: true, ..src };
+        let c = look_change(Some(src), burning);
+        assert_eq!(c.count(), 1);
+        assert!(c.burning);
+        assert!(look_change(None, Look::default()).is_empty(), "a standing idle player costs no setter");
+    }
+
+    #[test]
+    fn names_are_off_by_default_and_never_shown_over_an_invisible_player() {
+        let seen = Look::default();
+        let hidden = Look {
+            invisible: true,
+            ..Look::default()
+        };
+        assert!(!name_shown(false, seen));
+        assert!(name_shown(true, seen));
+        assert!(!name_shown(true, hidden));
+        assert!(!name_shown(false, hidden));
+    }
+
+    #[test]
+    fn recheck_queue_reads_twice_after_an_event_and_respects_the_cap() {
+        let mut q: RecheckQueue<u32> = RecheckQueue::default();
+        q.mark(7, 100);
+        assert!(q.take_due(100, 8).is_empty(), "nothing on the event's own tick");
+        assert_eq!(q.take_due(101, 8), vec![7]);
+        assert!(q.take_due(102, 8).is_empty());
+        assert_eq!(q.take_due(104, 8), vec![7]);
+        assert!(q.is_empty());
+        // A burst of events: still two reads.
+        q.mark(1, 10);
+        q.mark(1, 10);
+        q.mark(1, 11);
+        assert_eq!(q.take_due(12, 8), vec![1]);
+        assert_eq!(q.take_due(15, 8), vec![1]);
+        assert!(q.is_empty());
+        // Over the cap: the rest is read on the next tick.
+        for k in 0..5 {
+            q.mark(k, 0);
+        }
+        assert_eq!(q.take_due(1, 3), vec![0, 1, 2]);
+        assert_eq!(q.take_due(2, 3), vec![3, 4]);
+        q.forget(&0);
+        assert_eq!(q.len(), 4);
     }
 }

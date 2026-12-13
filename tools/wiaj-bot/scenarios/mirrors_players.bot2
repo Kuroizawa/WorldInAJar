@@ -1,0 +1,67 @@
+# The OCCUPANT (WiajBot2) of mirrors_players.scn. See there.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+console tellraw @a "SYNC_B_READY"
+anchor
+expect_chat "SYNC_A_PLACED" 60s
+cmd gamemode survival
+move ~0.5 ~ ~0.5
+wait 10t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 20t
+console tellraw @a "SYNC_B_INSIDE"
+expect_chat "SYNC_A_SEEN" 40s
+
+sneak on
+wait 3t
+console tellraw @a "SYNC_B_SNEAK"
+expect_chat "SYNC_A_CROUCH" 20s
+sneak off
+wait 3t
+console tellraw @a "SYNC_B_STAND"
+expect_chat "SYNC_A_STAND" 20s
+
+cmd effect give @s minecraft:fire_resistance 120 0 true
+wait 3t
+cmd setblock ~ ~ ~ minecraft:fire
+wait 10t
+console tellraw @a "SYNC_B_FIRE"
+expect_chat "SYNC_A_FIRE" 20s
+cmd setblock ~ ~ ~ minecraft:air
+wait 3t
+console tellraw @a "SYNC_B_FIRE_OUT"
+expect_chat "SYNC_A_FIRE_OUT" 30s
+
+cmd effect give @s minecraft:invisibility 60 0 true
+wait 3t
+console tellraw @a "SYNC_B_INVISIBLE"
+expect_chat "SYNC_A_INVISIBLE" 20s
+cmd effect clear @s minecraft:invisibility
+wait 3t
+console tellraw @a "SYNC_B_VISIBLE"
+expect_chat "SYNC_A_VISIBLE" 20s
+
+cmd gamemode spectator
+wait 3t
+console tellraw @a "SYNC_B_SPECTATOR"
+expect_chat "SYNC_A_SPECTATOR" 20s
+cmd gamemode survival
+wait 3t
+console tellraw @a "SYNC_B_SURVIVAL"
+expect_chat "SYNC_A_SURVIVAL" 20s
+
+expect_chat "SYNC_A_AWAY" 30s
+sneak on
+wait 3t
+console tellraw @a "SYNC_B_SNEAK_AWAY"
+expect_chat "SYNC_A_BACK" 30s
+sneak off
+
+cmd summon minecraft:cow ~2 ~ ~ {NoAI:1b,CustomName:'"Daisy"',CustomNameVisible:1b}
+wait 5t
+console tellraw @a "SYNC_B_COW"
+expect_chat "SYNC_A_DONE" 40s
+expect_connected 1s

@@ -518,6 +518,11 @@ impl EventHandler<PlayerGamemodeChangeEvent> for GamemodeHandler {
     async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerGamemodeChangeEvent>) {
         let Ok(event) = wiaj_event.get() else { return };
         let wiaj_out: PlayerGamemodeChangeEvent = async move {
+        // A player in spectator mode is never mirrored (plan 17 phase 5).
+        crate::preview::mirrors::note_spectator(
+            pid_of(&event.player),
+            matches!(event.new_gamemode, pumpkin_plugin_api::common::GameMode::Spectator),
+        );
         // Spectators are hidden from the lore: recompute once the mode actually changed.
         if let Some(jar) = interior::session_jar(pid_of(&event.player)) {
             tick::run_later(1, Job::RefreshLore(jar));
@@ -651,6 +656,7 @@ impl EventHandler<PlayerLeaveEvent> for SessionHandler {
         let previous = interior::session_jar(pid);
         hooks::spectator::on_quit(&server, pid).await;
         hooks::preview::forget(pid);
+        crate::preview::mirrors::forget_player(pid);
         transfer::players::forget_player(pid);
         carrier::forget_player(pid);
         if let Some(jar) = previous {
