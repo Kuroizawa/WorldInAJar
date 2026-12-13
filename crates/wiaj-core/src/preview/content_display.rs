@@ -459,6 +459,25 @@ pub fn content_displays(form: &ContentForm, content: &Content, block_light: Opti
     }
 }
 
+/// Item names of a drawn content that the id table does not know (newer server data, a modded
+/// item): the block's own item (banner, head, pot) and the items in it. Such an item is not drawn
+/// (§5); the plugin logs each name once.
+#[must_use]
+pub fn unknown_item_names(form: &ContentForm, content: &Content) -> Vec<String> {
+    let mut names: Vec<&str> = Vec::new();
+    match content {
+        Content::Sign { .. } => {}
+        Content::Banner { .. } | Content::Head { .. } => names.extend(form.item.as_deref()),
+        Content::Pot { sherds } => {
+            names.extend(form.item.as_deref());
+            names.extend(sherds.iter().flatten().map(String::as_str));
+        }
+        Content::Campfire { items } => names.extend(items.iter().flatten().map(|i| i.id.as_str())),
+        Content::Lectern { book } => names.push(book.id.as_str()),
+    }
+    names.into_iter().filter(|n| item_id(n).is_none()).map(str::to_owned).collect()
+}
+
 /// The contents of one drawn block, before the content cap.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlockContents<K> {
@@ -730,6 +749,20 @@ mod tests {
         assert!(!within_text_range([11.0, 71.0, 11.0], lo, hi, 8.0), "6,2,6 away: 8.7 blocks");
         assert!(!within_text_range([2.0, 65.0, 2.0], lo, hi, 0.0), "0 = never");
         assert!(!within_text_range([2.0, 65.0, 2.0], lo, hi, f64::NAN));
+    }
+
+    #[test]
+    fn unknown_items_are_named() {
+        use crate::preview::content::ItemRef;
+        let item = |id: &str| Some(ItemRef { id: id.to_owned(), dyed_color: None, glint: false });
+        let campfire = ContentForm { kind: ContentKind::Campfire, yaw16: 0, item: None };
+        let c = Content::Campfire { items: [item("minecraft:beef"), None, item("mod:gadget"), item("cod")] };
+        assert_eq!(unknown_item_names(&campfire, &c), vec!["mod:gadget".to_owned()]);
+        let pot = ContentForm { kind: ContentKind::Pot, yaw16: 0, item: Some("minecraft:decorated_pot".to_owned()) };
+        let c = Content::Pot { sherds: [Some("minecraft:future_sherd".to_owned()), None, None, None] };
+        assert_eq!(unknown_item_names(&pot, &c), vec!["minecraft:future_sherd".to_owned()]);
+        let c = Content::Lectern { book: ItemRef { id: "minecraft:writable_book".to_owned(), dyed_color: None, glint: false } };
+        assert!(unknown_item_names(&ContentForm { kind: ContentKind::Lectern, yaw16: 0, item: None }, &c).is_empty());
     }
 
     #[test]

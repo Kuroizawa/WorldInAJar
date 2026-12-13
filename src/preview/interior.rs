@@ -1714,6 +1714,7 @@ fn refresh_contents(jar: JarId, interior_world: &str) {
         .zip(forms)
         .filter_map(|(f, form)| {
             let form = form?;
+            content_entities::note_unknown_items(&form, &f.content);
             let [x, y, z] = f.d.map(f64::from);
             Some(BlockContents {
                 key: f.d,

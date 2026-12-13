@@ -2,13 +2,36 @@
 //! holds and the diff that brings the layer in line with a new list. Pure bookkeeping over the
 //! layer (no host call); the previews decide what the list is.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
 
+use tracing::warn;
 use wiaj_core::ids::PlayerId;
 use wiaj_core::preview::Layer;
-use wiaj_core::preview::content_display::{ContentDisplay, Payload};
+use wiaj_core::preview::content::Content;
+use wiaj_core::preview::content_display::{ContentDisplay, Payload, unknown_item_names};
+use wiaj_core::preview::form::ContentForm;
 
 use crate::preview::virtual_::{EntityData, EntityKind, SceneId};
+
+/// Item names already logged as unknown (plan 18 §5: once per name and server run).
+static LOGGED_ITEMS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Logs, once per name, the items of a drawn content that the id table does not know: they are
+/// not drawn (the block keeps its own display).
+pub fn note_unknown_items(form: &ContentForm, content: &Content) {
+    let names = unknown_item_names(form, content);
+    if names.is_empty() {
+        return;
+    }
+    let fresh: Vec<String> = match LOGGED_ITEMS.lock() {
+        Ok(mut seen) => names.into_iter().filter(|n| seen.insert(n.clone())).collect(),
+        Err(_) => Vec::new(),
+    };
+    for name in fresh {
+        warn!("Preview: item '{name}' is not in the item table of this build; that content is not drawn.");
+    }
+}
 
 /// A content display: the block (scene-local position or offset) and the part of it.
 pub type ContentKey = ([i32; 3], u8);

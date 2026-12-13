@@ -945,6 +945,7 @@ fn content_list(
         .into_iter()
         .filter_map(|(i, form, parsed)| {
             let sample = samples.get(i)?;
+            contents::note_unknown_items(&form, &parsed);
             let local = sample.local;
             let [cx, cy, cz] = exterior_point(local, [0.5; 3], scale);
             let [ox, oy, oz] = origin;
