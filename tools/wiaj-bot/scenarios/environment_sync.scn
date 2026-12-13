@@ -1,0 +1,137 @@
+# Plan 17 phase 4: a player inside a jar sees the time of day and the weather of the world the jar
+# stands in, and gets back what they had on the way out.
+#
+#   the bot sets its own time (absolute 18000, as another plugin might) -> outside: noon, rain ->
+#   enter: noon and rain at once -> the interior world's clock is set (its broadcast overwrites
+#   the occupant's time): re-applied within a check -> the outside clock jumps (/time set):
+#   followed -> thunder, then clear: fades within a few seconds -> death inside, respawn inside:
+#   the new client level starts clear, the rain is sent again -> /jar exit: the own time 18000 is
+#   back, the overworld's rain comes with the world change -> the same through the portal and with
+#   /jar admin exit -> enter again, relog inside: restored
+#   session, time and weather follow; exit: the host forgot the own time with the player object,
+#   the client follows the overworld clock.
+#
+# Console commands act on the first world (the overworld, where the jar stands).
+# config: transfer.players=true
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 10t
+move ~0.5 ~ ~0.5
+save_pos outside
+console time set 6000
+console weather rain
+wait 10t
+expect_daytime 6000 300 3s
+
+# --- another plugin's own time for the player
+cmd jar selftest ptime
+expect_log "ptime: own time Some(18000) relative false" 3s
+expect_daytime 18000 300 3s
+
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 10t
+
+# --- in (walking through the portal face): the outside's noon and rain at once
+move ~0.5 ~ ~1.5
+wait 5t
+walk ~0.5 ~ ~-1.9 0.2
+expect_world_change
+expect_daytime 6000 300 5s
+expect_weather rain == 1 5s
+expect_weather thunder == 0
+cmd jar selftest ptime_log
+expect_log "ptime: own time Some(6" 3s
+
+# --- the interior world's clock is set: its broadcast overwrites every occupant's time; the
+# watcher sees the jump and re-applies the outside time
+cmd time set 18000
+expect_log "time re-applied to 1 occupant(s) after a clock jump" 3s
+expect_daytime 6000 300 3s
+
+# --- the outside clock jumps (sleep, /time set): followed within a check
+console time set 13000
+expect_log "outside [\"" 3s
+expect_daytime 13000 300 3s
+
+# --- the outside weather changes: thunder, then clear (fades at the vanilla speed, 5 s)
+console weather thunder
+expect_weather thunder == 1 8s
+expect_weather rain == 1
+console weather clear
+expect_weather rain == 0 8s
+expect_weather thunder == 0
+console weather rain
+expect_weather rain == 1 8s
+
+# --- death inside, respawn inside: a new client level starts clear; the rain is sent again
+wait 10t
+cmd kill {bot}
+expect_dead
+wait 10t
+respawn
+expect_world_change 5s
+expect_weather rain == 1 5s
+expect_daytime 13000 600 3s
+
+# --- out: the own time the bot had before entry is back; the overworld's rain comes with the
+# world change
+cmd jar exit
+expect_world_change 5s
+cmd jar selftest ptime_log
+expect_log "ptime: own time Some(18000) relative false" 3s
+expect_daytime 18000 600 3s
+expect_weather rain == 1 5s
+
+# --- in again through the portal face, out through it again (walk-through, as jar_portal): the
+# same restore
+move ~0.5 ~ ~1.5
+wait 5t
+walk ~0.5 ~ ~-1.9 0.2
+expect_world_change
+expect_daytime 13000 600 5s
+save_pos walk_in
+wait 1s
+walk $walk_in:0,0,0.25 0.1
+expect_world_change
+cmd jar selftest ptime_log
+expect_log "ptime: own time Some(18000) relative false" 3s
+expect_daytime 18000 600 3s
+expect_weather rain == 1 5s
+
+# --- in again, out with /jar admin exit: the same restore
+move $outside:0,0,0
+use_on ~0 ~ ~-2 south
+expect_world_change
+expect_daytime 13000 600 5s
+cmd jar admin exit
+expect_world_change 5s
+cmd jar selftest ptime_log
+expect_log "ptime: own time Some(18000) relative false" 3s
+expect_daytime 18000 600 3s
+expect_weather rain == 1 5s
+
+# --- in again, relog inside: the restored session gets the time and the weather again
+move $outside:0,0,0
+use_on ~0 ~ ~-2 south
+expect_world_change
+expect_daytime 13000 600 5s
+reconnect 1s
+expect_world_change 8s
+expect_daytime 13000 600 8s
+expect_weather rain == 1 8s
+# --- out: the host forgot the own time with the player object; the client follows the overworld
+cmd jar exit
+expect_world_change 5s
+cmd jar selftest ptime_log
+expect_log "ptime: own time None relative true" 3s
+expect_daytime 13000 600 3s

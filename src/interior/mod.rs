@@ -2,6 +2,7 @@
 //! sessions, and enter/exit service (Plan 03 B–C, Plan 04 B–D).
 
 pub mod content;
+pub mod environment;
 pub mod generator;
 pub mod materialize;
 pub mod palette;

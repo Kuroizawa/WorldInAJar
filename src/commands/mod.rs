@@ -100,6 +100,8 @@ pub async fn register_all(context: &Context) -> Result<(), String> {
                 CommandNode::literal("light_probe")
                     .execute(selftest::LiveCheckHandler { content: false, light: true }),
             )
+            .then(CommandNode::literal("ptime").execute(selftest::PlayerTimeHandler { set: true }))
+            .then(CommandNode::literal("ptime_log").execute(selftest::PlayerTimeHandler { set: false }))
             .then(CommandNode::literal("legacy").execute(selftest::LegacyHandler))
             .then(CommandNode::literal("styled_item").execute(selftest::StyledItemHandler))
             .then(CommandNode::literal("restore_giveup").execute(selftest::RestoreGiveUpHandler))

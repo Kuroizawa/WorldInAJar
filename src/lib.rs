@@ -82,6 +82,8 @@ impl Plugin for WorldInAJar {
 
     async fn on_unload(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
         tick::stop();
+        // Occupants stay online on a plugin unload: their own time and weather go back.
+        interior::environment::reset_all(&context.get_server());
         preview::mirrors::on_unload(&context.get_server());
         preview::flush_all(&context.get_server()).await;
         spectator::on_unload();

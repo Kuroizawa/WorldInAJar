@@ -175,3 +175,49 @@ room, and also 2 blocks above and below the shell. Pumpkin's interior world give
 full sky light: the barrier cap and shell let sky light through (barrier light opacity 0), and the
 interior world is a void world with nothing above the cells. The inside of a jar is **not** dark by
 construction; nothing to fix in how interiors are built. (Run.)
+
+### 8.5 Time and weather of the outside world for occupants
+
+Pure logic in `wiaj-core/src/environment.rs` (clock jump detection, the restore decision, the
+weather fade); glue in `src/interior/environment.rs`. Config `[interior.environment]`
+`sync-time = true`, `sync-weather = true` (names as proposed; an old config without the table gets
+both on).
+
+| Case | Decision | Proof |
+|---|---|---|
+| How the time is set | `set-player-time(outside time of day, relative = false)`. In Pumpkin 0.3.0 an absolute player time is sent as the clock's total and the client advances it at the world's rate, so the occupant's sky moves with the outside without further packets. (The overflow of 0.2.2, W5, is gone.) | run: bot `environment_sync` (`expect_daytime`) |
+| How the weather is set | `set-player-weather` in 0.3.0 only stores a value and sends nothing, so the plugin sends the vanilla weather game events itself through the native `java-player.send-game-event` (begin/end raining, rain level, thunder level). No raw packet. Changes fade at the vanilla speed (0.01 per tick), one step per check. Thunder only together with rain, as vanilla shows it. | run: `weather_*` unit tests; bot `environment_sync` (`expect_weather` rain/thunder/clear) |
+| Which world's time | The world the jar really stands in: its placement world; a carried jar's holder's world; a jar placed inside another jar's interior is followed out up to 8 levels (a ring gives up: nothing applied). | code; run: `environment_sync` (placed jar) |
+| Outside `/time set`, sleeping skips the night | A check every 10 ticks reads each watched world's time of day and age (one read per world, not per player). A jump (time moved differently from the age, or the age went back) re-applies the time to that world's occupants. Bounded delay: 10 ticks. | run: `clock_jump_*` unit tests; bot (console `time set 13000` followed) |
+| `/time set` inside the interior world (or its sleep skip) | Pumpkin's world clock broadcast overwrites every occupant's own time. The interior world's clock is watched too; its jump re-applies everybody's time within 10 ticks. | run: bot (`cmd time set 18000` in the interior: re-applied, back to outside 6000) |
+| Outside weather changes | Read every 10 ticks per watched world, faded as vanilla does. | run: bot |
+| Weather of the interior world itself | Kept clear: the interior world gets the longest clear-weather duration when it is set up; rain or thunder started there anyway (`/weather` from the console acts on the first world only, but another plugin could) is stopped, and 40 ticks later (the world's own fade-out broadcasts end) every occupant's weather is sent again. This replaces Java's locked interior weather with the outside weather per player. | code |
+| Jar carried, moved, combined while occupied | The world is resolved again on every re-apply (every 100 ticks per occupant and after every respawn or world change); a different world gives that world's time and weather at once (no fade). | code |
+| Another plugin set the player's time | Saved once on entry with `get-player-time` / `is-player-time-relative` and put back on exit (`Set`); no own time before → `reset-player-time` (follow the world clock). A plugin that sets the time while the player is inside is overruled until exit (documented). Weather: the host has no per-player weather that reaches the client (see above), so the client is given the weather of the world the player stands in after exit. | run: `time_restore_*` unit test; bot (own time 18000 restored after each exit; none → follows the overworld) |
+| Host sends no time and no weather on a world change | Pumpkin sends a world's weather and its clock on join only (`spawn_java_player`), not on a world change (`send_world_info`): after an exit the client would keep the interior clock and clear weather. A player who leaves while still in the interior world is watched for 100 ticks; once they stand in another world the time restore is repeated there and that world's weather sent. Upstream gap, noted in `UPSTREAM.md`. | run: bot (rain and time correct after every exit path) |
+| Bedrock players | Time is set (the host's call covers them); weather events exist only for Java clients, so Bedrock occupants keep clear weather. Nothing breaks: `as-java` is `None`, no call. | code |
+| Both flags off | Nothing is applied, nothing restored, the tick returns after one check. | code |
+| Cost | Nobody inside: one lock per tick, no host call. Otherwise per 10 ticks: ~5 calls per watched world + 3 for the interior world, and per occupant only when something changed (a jump or a fade step). Counted in the host-call budget. | code |
+
+**Every way out of a jar** (read from the code) and what resets the time and weather:
+
+| Exit path | Where | Reset by |
+|---|---|---|
+| `/jar exit` (door) | `service::exit` → `forget` | `reset` (+ landing follow-up) |
+| Right-click on the exit wall | `listener/interact.rs` → `service::exit` | same |
+| Portal walk-out (players transfer) | `transfer/players.rs` → `interior::forget` | same |
+| `/jar admin exit` / admin moves | `commands/admin.rs` → `interior::forget` | same |
+| Teleport out by anything else (`/tp`, another plugin) | world change → `sync_player_now`: outside verdict `Drop` | same |
+| Stray position inside the interior world (left the cell) | `sync_player_now` / session sync `env_reset` | same |
+| Death, respawn inside the jar | respawn → `run_after_transition` → `invalidate` → re-apply on the next sync (the client starts a new level, clear) | `apply` again |
+| Death, respawn outside (respawns off, jar gone) | `run_respawn_inside_jar` → `interior::forget` + spawn | `reset` |
+| Session cannot be restored (jar gone, world gone) | `strand_to_fallback` / give-up path | `reset` |
+| Jar destroyed / deleted with players inside | `service::destroy` evicts each occupant | `reset` |
+| Spectator view (carried jar) starts / ends | `spectator.rs` → `interior::forget`; the return re-enters through the normal session sync | `reset`, then `apply` |
+| Combine / relocation of an occupied cell | position stays in a session (`is_relocating_position`), re-applied by the sync | `apply` |
+| Quit / kick inside | `InteriorLeaveHandler` → `drop_player` (the host drops the player's own time with the player object; nothing to send) | host |
+| Rejoin inside (session restore) | the session sync re-applies on arrival | `apply` |
+| Plugin unload / reload | `on_unload` → `reset_all` | `reset` |
+| Server stop | players are disconnected (quit path); nothing persisted | host |
+| Crash, next join | the host does not keep a player's own time across a restart; the session restore re-applies if the player is put back inside, otherwise the player follows their world's clock | host / `apply` |
+| Entry teleport failed | no session is confirmed, nothing applied | — |

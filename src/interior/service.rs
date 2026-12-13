@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 
 use pumpkin_plugin_api::events::{EventHandler, EventPriority, PlayerJoinEvent, PlayerLeaveEvent};
-use pumpkin_plugin_api::player::PlayerWeather;
 use pumpkin_plugin_api::world::BlockPos;
 use pumpkin_plugin_api::{Context, Player, Server};
 use tracing::warn;
@@ -32,8 +31,6 @@ const REJOIN_RESTORE_DELAY_TICKS: u64 = 10;
 const REJOIN_RETRY_DELAY_TICKS: u64 = 20;
 /// Maximum number of rejoin restore retries before giving up.
 const REJOIN_MAX_ATTEMPTS: u8 = 10;
-/// Full Minecraft day length in ticks.
-const DAY_TICKS: u64 = 24_000;
 
 /// Result of attempting a normal player exit via `/jar exit` or portal walk-out (spec02 §3.9.4).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -317,7 +314,7 @@ pub fn sync_player_now(server: &Server, player: &Player) -> Option<JarRecord> {
             {
                 maybe_finalize_if_empty(server, old_jar, old_cell);
             }
-            maybe_apply_environment(server, player, player_id, jar.world(), now);
+            maybe_apply_environment(server, player, player_id, &jar, now);
             Some(jar)
         }
         None => {
@@ -362,7 +359,7 @@ pub async fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
     }
 
     let interior_world = world::world_name();
-    let mut env_refresh: Vec<(PlayerId, String)> = Vec::new();
+    let mut env_refresh: Vec<(PlayerId, JarRecord)> = Vec::new();
     let mut env_reset: Vec<PlayerId> = Vec::new();
     let mut lore_dirty: Vec<Option<JarId>> = Vec::new();
     let mut currently_occupied: HashMap<JarId, i32> = HashMap::new();
@@ -389,7 +386,6 @@ pub async fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                 Some(jar) => {
                     let jar_id = jar.id();
                     let cell = jar.cell();
-                    let outside_world = jar.world().to_owned();
                     let prev_jar = state::with_sessions(|sessions| {
                         let prev = sessions.get(snap.id).map(|s| s.jar);
                         sessions.insert(
@@ -420,7 +416,7 @@ pub async fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
                     policy::mark_arrived(snap.id);
                     currently_occupied.insert(jar_id, cell);
                     if env_refresh_due(snap.id, now) {
-                        env_refresh.push((snap.id, outside_world));
+                        env_refresh.push((snap.id, jar.clone()));
                     }
                 }
                 None => {
@@ -509,9 +505,9 @@ pub async fn sync_sessions_tick(server: &Server, budget: &mut Budget) {
         }
     }
 
-    for (player_id, outside_world) in env_refresh {
+    for (player_id, jar) in env_refresh {
         if let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(player_id)) {
-            apply_environment(server, &player, &outside_world);
+            apply_environment(server, &player, &jar);
             record_env_applied(player_id, now);
         }
     }
@@ -616,29 +612,18 @@ async fn apply_isolation_followups(
 }
 
 // UPSTREAM W4: game rules/spawn are shared by all worlds: per-player weather/time (missing)
-// UPSTREAM W5 (kept, plan 16 phase 4): set_player_time still adds unchecked
-// (`entity/player.rs:4686`, `:4721`): offset kept in 0..24000
-/// Applies clear weather and the outside world's relative time of day to `player` (Plan 03 C5).
-pub fn apply_environment(server: &Server, player: &Player, outside_world_name: &str) {
-    player.set_player_weather(PlayerWeather::Clear);
-    let interior_name = world::world_name();
-    let outside = crate::worlds::by_key(server, outside_world_name);
-    let interior = crate::worlds::by_key(server, &interior_name);
-    if let (Some(out_w), Some(int_w)) = (outside, interior) {
-        // Use a non-negative offset in 0..24000 so host `(world_time + offset)` never overflows u64.
-        let out_day = out_w.get_time_of_day() % DAY_TICKS;
-        let int_day = int_w.get_time_of_day() % DAY_TICKS;
-        let offset = (DAY_TICKS + out_day - int_day) % DAY_TICKS;
-        player.set_player_time(offset, true);
-    } else {
-        player.reset_player_time();
-    }
+// UPSTREAM W5 (plan 17): the time is set absolute (`custom_time as i64`, no addition), so the
+// unchecked `world_time + offset` of a relative time is never reached.
+/// Applies the time of day and the weather of the world `jar` stands in to `player` (Plan 03 C5,
+/// plan 17 phase 4: [`super::environment::apply`]).
+pub fn apply_environment(server: &Server, player: &Player, jar: &JarRecord) {
+    super::environment::apply(server, player, jar);
 }
 
-/// Resets per-player weather and time overrides back to world defaults (Plan 03 C5).
+/// Puts back the player's own time and the weather of their world (Plan 03 C5, plan 17 phase 4:
+/// [`super::environment::reset`]).
 pub fn reset_environment(player: &Player) {
-    player.reset_player_weather();
-    player.reset_player_time();
+    super::environment::reset(player);
 }
 
 /// Removes `player`'s session and resets their per-player environment (spec02 §3.9.6 `forget`).
@@ -731,6 +716,8 @@ impl EventHandler<PlayerLeaveEvent> for InteriorLeaveHandler {
         let wiaj_out: PlayerLeaveEvent = async move {
         crate::voice::mark_dirty_soon();
         let player_id = state::player_id_from_uuid(event.player.get_id());
+        // The host drops the player's own time with the player object (plan 17).
+        super::environment::drop_player(player_id);
         let interior_world = world::world_name();
         let current_world = crate::worlds::key_of(&event.player.get_world());
         // The session is kept for the rejoin restore (Plan 03 C7, replaces Java `interiors.forget`):
@@ -1145,6 +1132,12 @@ fn void_rescue_target(player: PlayerId, pos: [f64; 3], now: u64) -> Option<Place
     Some((session.pos, session.yaw, session.pitch))
 }
 
+/// The jar whose cell contains the interior-world position `pos` (see [`resolve_jar_at_position`]).
+#[must_use]
+pub fn jar_at_position(pos: [f64; 3]) -> Option<JarRecord> {
+    resolve_jar_at_position(pos)
+}
+
 fn resolve_jar_at_position(pos: [f64; 3]) -> Option<JarRecord> {
     if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
         return None;
@@ -1201,11 +1194,11 @@ fn maybe_apply_environment(
     server: &Server,
     player: &Player,
     player_id: PlayerId,
-    outside_world: &str,
+    jar: &JarRecord,
     now: u64,
 ) {
     if env_refresh_due(player_id, now) {
-        apply_environment(server, player, outside_world);
+        apply_environment(server, player, jar);
         record_env_applied(player_id, now);
     }
 }

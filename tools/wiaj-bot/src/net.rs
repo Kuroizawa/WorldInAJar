@@ -26,6 +26,7 @@ use pumpkin_protocol::java::client::play::{
     CSetContainerSlot, CCloseContainer, COpenScreen, CSetHealth, CSetPlayerInventory, CSetSelectedSlot, CSpawnEntity,
     CStartConfiguration, CSystemChatMessage, CTakeItemEntity, CActionBar, CTitleText,
     CEntityPositionSync, CGameEvent, CSetCamera, CUpdateAttributes, CUpdateEntityPos, CUpdateEntityPosRot,
+    CUpdateTime,
 };
 use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
 use pumpkin_protocol::java::packet_encoder::TCPNetworkEncoder;
@@ -206,6 +207,19 @@ pub struct State {
     pub gamemode: u8,
     /// Game-mode change events received (`CGameEvent` event 3), and every value in order.
     pub gamemode_log: Vec<u8>,
+    /// Day time of the last clock update (`CUpdateTime` with a clock entry): total ticks, rate
+    /// and when it arrived (the client keeps advancing it at that rate).
+    pub day_clock: Option<(i64, f32, std::time::Instant)>,
+    /// Clock updates received (packets with a clock entry).
+    pub time_packets: u32,
+    /// Rain level, thunder level and raining flag as the vanilla client keeps them from the
+    /// weather game events (begin-raining: raining, level 0; end-raining: not raining, level 1;
+    /// rain/thunder level change: the level). Reset by a respawn / world change (a new level).
+    pub rain: f32,
+    pub thunder: f32,
+    pub raining: bool,
+    /// Weather game events received.
+    pub weather_events: u32,
     /// Entity id of the last `CSetCamera` packet (`None` = none yet; the bot's own id = reset).
     pub camera: Option<i32>,
     /// `CSetCamera` packets received.
@@ -829,6 +843,7 @@ async fn reader_loop(
     let id_start_config = id_of::<CStartConfiguration>();
     let id_game_event = id_of::<CGameEvent>();
     let id_set_camera = id_of::<CSetCamera>();
+    let id_update_time = id_of::<CUpdateTime>();
     let item_type = i32::from(EntityType::ITEM.id);
     let block_display_type = entities::block_display_type();
     let id_entity_metadata = id_of::<CSetEntityMetadata>();
@@ -922,6 +937,10 @@ async fn reader_loop(
                 st.gamemode = r.player_spawn_info.game_mode;
                 st.needs_loaded = true;
                 st.dead = false;
+                // A new client level starts without weather.
+                st.rain = 0.0;
+                st.thunder = 0.0;
+                st.raining = false;
                 // Plan 09 B4: the client forgets virtual entities on a world change / respawn.
                 let forgotten = st.entities.len();
                 st.entities.clear();
@@ -941,6 +960,43 @@ async fn reader_loop(
                     st.gamemode = value as u8;
                     st.gamemode_log.push(value as u8);
                     tr.log(&format!("<< game mode change #{} -> {}", st.gamemode_log.len(), value as u8));
+                } else if matches!(event, 1 | 2 | 7 | 8) {
+                    let mut st = lock(&state);
+                    match event {
+                        1 => {
+                            st.raining = true;
+                            st.rain = 0.0;
+                        }
+                        2 => {
+                            st.raining = false;
+                            st.rain = 1.0;
+                        }
+                        7 => st.rain = value.clamp(0.0, 1.0),
+                        _ => st.thunder = value.clamp(0.0, 1.0),
+                    }
+                    st.weather_events += 1;
+                    tr.log(&format!(
+                        "<< weather event {event} ({value:.2}): rain {:.2} thunder {:.2} raining {}",
+                        st.rain, st.thunder, st.raining
+                    ));
+                }
+            } else if id == id_update_time {
+                // Game time, then (26.1+) the clock updates: id, total ticks, partial tick, rate.
+                let _game_time = s.get_i64_be().map_err(|e| e.to_string())?;
+                let n = s.get_var_int().map_err(|e| e.to_string())?.0;
+                let mut first: Option<(i64, f32)> = None;
+                for _ in 0..n.clamp(0, 16) {
+                    let _clock = s.get_var_int().map_err(|e| e.to_string())?.0;
+                    let total = s.get_var_long().map_err(|e| e.to_string())?.0;
+                    let _partial = s.get_f32_be().map_err(|e| e.to_string())?;
+                    let rate = s.get_f32_be().map_err(|e| e.to_string())?;
+                    first.get_or_insert((total, rate));
+                }
+                if let Some((total, rate)) = first {
+                    let mut st = lock(&state);
+                    st.day_clock = Some((total, rate, std::time::Instant::now()));
+                    st.time_packets += 1;
+                    tr.log(&format!("<< time #{}: day time {total} ({}), rate {rate}", st.time_packets, total.rem_euclid(24_000)));
                 }
             } else if id == id_set_camera {
                 let eid = s.get_var_int().map_err(|e| e.to_string())?.0;
@@ -1278,5 +1334,17 @@ async fn reader_loop(
                 return e;
             }
         }
+    }
+}
+
+impl State {
+    /// The day time (0..24000) the client shows now: the last clock update advanced by the time
+    /// since at its rate (20 ticks per second).
+    #[must_use]
+    pub fn day_time(&self) -> Option<i64> {
+        let (total, rate, at) = self.day_clock?;
+        #[allow(clippy::cast_possible_truncation)]
+        let advanced = (at.elapsed().as_secs_f64() * 20.0 * f64::from(rate)) as i64;
+        Some(total.saturating_add(advanced).rem_euclid(24_000))
     }
 }

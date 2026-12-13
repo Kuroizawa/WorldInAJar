@@ -108,6 +108,13 @@ mob-spawning = true
 combination-blocks-per-tick = 2048
 combination-max-millis-per-tick = 2.0
 
+[interior.environment]
+# A player inside a jar sees the time of day of the world the jar stands in (per player; the
+# interior world itself keeps its own clock). Restored on every way out.
+sync-time = true
+# ... and its weather (rain, thunderstorm), per player. The interior world itself is kept clear.
+sync-weather = true
+
 [preview]
 # Viewer visibility and full entity-state reconciliation run on this interval.
 # Movement of previewed entities and player markers is synced every server tick.
@@ -386,6 +393,26 @@ pub struct InteriorConfig {
     pub combination_blocks_per_tick: i32,
     /// Wall-clock cap per tick (`interior.combination-max-millis-per-tick`, default `2.0`, `>= 0.25`).
     pub combination_max_millis_per_tick: f64,
+    /// `[interior.environment]` (plan 17).
+    pub environment: EnvironmentConfig,
+}
+
+/// `[interior.environment]`: what occupants see of the world their jar stands in.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentConfig {
+    /// `sync-time` (default `true`): the outside time of day, per player.
+    pub sync_time: bool,
+    /// `sync-weather` (default `true`): the outside rain and thunder, per player.
+    pub sync_weather: bool,
+}
+
+impl Default for EnvironmentConfig {
+    fn default() -> Self {
+        Self {
+            sync_time: true,
+            sync_weather: true,
+        }
+    }
 }
 
 impl Default for InteriorConfig {
@@ -398,6 +425,7 @@ impl Default for InteriorConfig {
             mob_spawning: true,
             combination_blocks_per_tick: 2048,
             combination_max_millis_per_tick: 2.0,
+            environment: EnvironmentConfig::default(),
         }
     }
 }
@@ -946,6 +974,25 @@ fn parse_interior(tbl: &Table, out: &mut InteriorConfig, warnings: &mut Vec<Stri
                     warnings,
                 )
                 .max(0.25);
+            }
+            "environment" => {
+                if let Some(sub) = expect_table(v, "interior.environment", warnings) {
+                    for (k2, v2) in sub {
+                        match k2.as_str() {
+                            "sync-time" => {
+                                out.environment.sync_time =
+                                    parse_bool(v2, "interior.environment.sync-time", true, warnings);
+                            }
+                            "sync-weather" => {
+                                out.environment.sync_weather =
+                                    parse_bool(v2, "interior.environment.sync-weather", true, warnings);
+                            }
+                            other => warnings.push(format!(
+                                "Unknown config key 'interior.environment.{other}'; ignoring."
+                            )),
+                        }
+                    }
+                }
             }
             other => warnings.push(format!("Unknown config key 'interior.{other}'; ignoring.")),
         }
@@ -1661,6 +1708,20 @@ viewer-scan-ticks = 99
     }
 
     /// Plan 17: `[preview.lighting]` defaults, clamps, modes, and a file without the section.
+    #[test]
+    fn interior_environment_defaults_and_overrides() {
+        let (cfg, warnings) = Config::from_toml("").unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.interior.environment, EnvironmentConfig { sync_time: true, sync_weather: true });
+        let (cfg, warnings) = Config::from_toml("[interior.environment]\nsync-time = false\nbogus = 1\n").unwrap();
+        assert!(!cfg.interior.environment.sync_time);
+        assert!(cfg.interior.environment.sync_weather);
+        assert_eq!(warnings.len(), 1);
+        let (cfg, warnings) = Config::from_toml(DEFAULT_CONFIG_TOML).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.interior.environment, EnvironmentConfig::default());
+    }
+
     #[test]
     fn lighting_defaults_clamps_and_warnings() {
         let (cfg, w) = Config::from_toml("").unwrap();

@@ -287,3 +287,41 @@ impl CommandHandler for DhHandler {
         Ok(1)
     }
 }
+
+/// `/jar selftest ptime` (sets the sender's own time to the absolute day time 18000, as another
+/// plugin might) and `/jar selftest ptime_log` (logs the sender's own time): plan 17 proves that
+/// a jar puts back what the player had before entry.
+pub struct PlayerTimeHandler {
+    /// Set the time (`ptime`) instead of logging it (`ptime_log`).
+    pub set: bool,
+}
+
+/// The time `ptime` sets.
+pub const PTIME_TICKS: u64 = 18_000;
+
+impl CommandHandler for PlayerTimeHandler {
+    async fn handle(
+        &self,
+        sender: CommandSender,
+        _server: Server,
+        _args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        if !permissions::sender_has(&sender, perm::ADMIN).await {
+            text::send_sender(&sender, msg::NO_PERMISSION);
+            return Ok(1);
+        }
+        let Some(player) = sender.as_player() else {
+            text::send_sender(&sender, msg::PLAYERS_ONLY);
+            return Ok(1);
+        };
+        if self.set {
+            player.set_player_time(PTIME_TICKS, false);
+        }
+        tracing::info!(
+            "SELFTEST INFO ptime: own time {:?} relative {}",
+            player.get_player_time(),
+            player.is_player_time_relative()
+        );
+        Ok(1)
+    }
+}

@@ -1041,6 +1041,75 @@ impl Ctx {
                     None => Outcome::Fail("bot did not die".into()),
                 })
             }
+            "expect_daytime" => {
+                // expect_daytime <ticks> [tolerance] [timeout]: the day time the client shows
+                // (mod 24000, advanced since the last clock update) is within `tolerance` (default
+                // 200) of `ticks` (mod 24000).
+                let usage = "expect_daytime <ticks> [tolerance] [timeout]";
+                let want: i64 = a.first().ok_or(usage)?.parse().map_err(|_| "bad ticks")?;
+                let tol: i64 = a.get(1).map_or(Ok(200), |v| v.parse().map_err(|_| "bad tolerance"))?;
+                let t = Self::timeout_arg(&a, 2, 3.0)?;
+                let want = want.rem_euclid(24_000);
+                let dist = |d: i64| {
+                    let x = (d - want).rem_euclid(24_000);
+                    x.min(24_000 - x)
+                };
+                let found = self
+                    .poll(t, |c| {
+                        let d = lock(&c.bot.state).day_time()?;
+                        (dist(d) <= tol).then_some(d)
+                    })
+                    .await;
+                let st = lock(&self.bot.state);
+                Ok(match found {
+                    Some(d) => Outcome::Pass(format!("day time {d} ({} clock updates)", st.time_packets)),
+                    None => Outcome::Fail(format!(
+                        "day time {:?}, wanted {want} +-{tol} ({} clock updates)",
+                        st.day_time(),
+                        st.time_packets
+                    )),
+                })
+            }
+            "expect_weather" => {
+                // expect_weather <rain|thunder> <cmp> <level> [timeout]: the client's level (0..1,
+                // compared with a 0.05 tolerance for == and !=).
+                let usage = "expect_weather <rain|thunder> <cmp> <level> [timeout]";
+                let what = a.first().ok_or(usage)?.clone();
+                if what != "rain" && what != "thunder" {
+                    return Err(usage.into());
+                }
+                let cmp = Cmp::parse(a.get(1).ok_or(usage)?)?;
+                let want: f32 = a.get(2).ok_or(usage)?.parse().map_err(|_| "bad level")?;
+                let t = Self::timeout_arg(&a, 3, 3.0)?;
+                let level = |st: &State| if what == "rain" { st.rain } else { st.thunder };
+                let holds = |got: f32| match cmp {
+                    Cmp::Eq => (got - want).abs() <= 0.05,
+                    Cmp::Ne => (got - want).abs() > 0.05,
+                    Cmp::Ge => got >= want,
+                    Cmp::Le => got <= want,
+                    Cmp::Gt => got > want,
+                    Cmp::Lt => got < want,
+                };
+                let found = self
+                    .poll(t, |c| {
+                        let l = level(&lock(&c.bot.state));
+                        holds(l).then_some(l)
+                    })
+                    .await;
+                let st = lock(&self.bot.state);
+                Ok(match found {
+                    Some(l) => Outcome::Pass(format!("{what} {l:.2} ({} weather events)", st.weather_events)),
+                    None => Outcome::Fail(format!(
+                        "{what} {:.2}, wanted {} {want} (rain {:.2} thunder {:.2} raining {}, {} weather events)",
+                        level(&st),
+                        cmp.name(),
+                        st.rain,
+                        st.thunder,
+                        st.raining,
+                        st.weather_events
+                    )),
+                })
+            }
             "expect_health" => {
                 let min: f32 = a.first().ok_or("expect_health <min>")?.parse().map_err(|_| "bad number")?;
                 let h = lock(&self.bot.state).health;

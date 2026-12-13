@@ -84,6 +84,8 @@ pub struct InteriorState {
     pub in_flight_teleports: HashMap<PlayerId, u64>,
     /// Last tick on which `apply_environment` ran for each player (throttled to 100 ticks).
     pub env_applied_tick: HashMap<PlayerId, u64>,
+    /// Plan 17: the time and weather set for occupants.
+    pub environment: crate::interior::environment::EnvState,
 }
 
 impl Default for InteriorState {
@@ -99,6 +101,7 @@ impl Default for InteriorState {
             last_ensure_attempt_tick: None,
             in_flight_teleports: HashMap::new(),
             env_applied_tick: HashMap::new(),
+            environment: crate::interior::environment::EnvState::default(),
         }
     }
 }

@@ -32,6 +32,7 @@ pub mod deferred;
 pub mod dh_wire;
 pub mod doomed;
 pub mod doorway;
+pub mod environment;
 pub mod error;
 pub mod face;
 pub mod holder;

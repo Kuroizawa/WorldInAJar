@@ -162,9 +162,10 @@ async fn ensure_world(server: &Server, from_on_load: bool) -> bool {
 }
 
 async fn apply_world_settings(world: &pumpkin_plugin_api::World) {
-    // Spec02 §3.3 + PARITY D9: clear weather only; do NOT mutate global game rules.
-    world.set_raining(false).await;
-    world.set_thundering(false).await;
+    // Spec02 §3.3 + PARITY D9: clear weather only; do NOT mutate global game rules. Plan 17: a
+    // long clear-weather duration keeps the world's own cycle from starting rain (occupants get
+    // the weather of the world their jar stands in, per player).
+    super::environment::keep_interior_clear(world).await;
 }
 
 fn log_mob_spawning_notice(mob_spawning: bool) {

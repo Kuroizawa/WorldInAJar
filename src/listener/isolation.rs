@@ -698,6 +698,8 @@ pub fn run_after_transition(server: &Server, pid: PlayerId, jars: &[JarId]) {
         lore::request_refresh_many(&jars.iter().map(|j| Some(*j)).collect::<Vec<_>>());
         return;
     };
+    // A respawn or world change gave the client a new level (clear weather): re-apply at once.
+    interior::environment::invalidate(pid);
     let current = interior::sync_player_now(server, &player).map(|j| j.id());
     let mut ids: Vec<Option<JarId>> = jars.iter().map(|j| Some(*j)).collect();
     ids.push(current);

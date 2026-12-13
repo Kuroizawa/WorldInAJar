@@ -218,7 +218,10 @@ async fn run_phase(index: usize, server: &Server, budget: &mut Budget) {
         1 => interior::policy::tick_expire(server, budget),
         2 => transfer::players::tick_walkthrough(server, budget).await,
         3 => spectator::tick(server, budget).await,
-        4 => interior::sync_sessions_tick(server, budget).await,
+        4 => {
+            interior::sync_sessions_tick(server, budget).await;
+            interior::environment::tick(server).await;
+        }
         5 => transfer::items::tick(server, budget).await,
         6 => transfer::mobs::tick(server, budget).await,
         7 => preview::mirrors::tick(server, budget).await,
