@@ -97,6 +97,9 @@ pub enum Job {
     PurgeStale { player: PlayerId, jar: JarId, container: bool },
     /// Marks the voice routing table dirty (a join or quit has settled).
     VoiceDirty,
+    /// Two ticks after a right click on a block: reads it and queues a preview rescan when it
+    /// changed (plan 18 3.4 rule 3: doors, levers and buttons change without a place event).
+    ProbeBlock { world: String, pos: [i32; 3] },
 }
 
 /// Queue entry ordered as a min-heap on `(due_tick, seq)` inside `BinaryHeap`.
@@ -527,6 +530,9 @@ async fn run_job(server: &Server, budget: &mut Budget, job: Job) {
             }
             Job::IntegrityJar(jar) => {
                 listener::protect::integrity_jar(server, jar).await;
+            }
+            Job::ProbeBlock { world, pos } => {
+                interior::scanner::probe_block(server, &world, pos);
             }
             Job::CheckDeleted(id) => {
                 doomed::check_deleted(server, id).await;

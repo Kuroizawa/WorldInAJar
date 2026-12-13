@@ -1,0 +1,56 @@
+# The OCCUPANT (WiajBot2) of preview_states_live.scn. See there.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+console tellraw @a "SYNC_B_READY"
+anchor
+expect_chat "SYNC_A_PLACED" 60s
+cmd gamemode survival
+move ~0.5 ~ ~0.5
+wait 10t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 20t
+# Inside, facing the room (north). One single chest facing south two blocks ahead and one to the
+# east, a closed door two blocks to the west.
+anchor
+cmd clear {bot}
+cmd setblock ~1 ~ ~-2 minecraft:chest[facing=south,type=single]
+cmd setblock ~-2 ~ ~-2 minecraft:oak_door[facing=south,half=lower]
+cmd setblock ~-2 ~1 ~-2 minecraft:oak_door[facing=south,half=upper]
+wait 3t
+cmd give {bot} minecraft:chest 1
+hotbar_find chest
+wait 10t
+console tellraw @a "SYNC_B_INSIDE"
+expect_chat "SYNC_A_SEEN" 40s
+
+# Let the interior go quiet first: the scanner's round robin then waits up to 2 s between passes,
+# so only the rescans an edit queues can meet the 1 s of the other bot.
+wait 4s
+# A chest placed looking north faces south: it pairs with the one to the east.
+use_on ~0 ~-1 ~-2 up
+wait 2t
+console tellraw @a "SYNC_B_CHEST"
+expect_chat "SYNC_A_CHEST" 20s
+
+# The hand is empty now: a click opens the door (after another quiet spell).
+wait 4s
+use_on ~-2 ~ ~-2 south
+wait 2t
+console tellraw @a "SYNC_B_DOOR"
+expect_chat "SYNC_A_DOOR" 20s
+
+# A chest by hand takes 3.75 s.
+break ~0 ~ ~-2 south 90
+wait 2t
+console tellraw @a "SYNC_B_BREAK"
+expect_chat "SYNC_A_BREAK" 20s
+
+# The outside door, as the interior preview shows it.
+expect_display_state birch_door[open=false] == 2 10s
+console tellraw @a "SYNC_B_SEES_DOOR"
+expect_chat "SYNC_A_OPENED" 20s
+expect_display_state birch_door[open=true] == 2 1s
+console tellraw @a "SYNC_B_DONE"

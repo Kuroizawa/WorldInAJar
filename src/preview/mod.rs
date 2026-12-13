@@ -64,6 +64,18 @@ pub fn interior_active() -> bool {
     interior::is_active() || outside::wants_events()
 }
 
+/// Whether an interior scene samples the outside block `pos` (plan 18 3.4 rule 3).
+#[must_use]
+pub fn interior_samples_block(world: &str, pos: [i32; 3]) -> bool {
+    interior::samples_block(world, pos)
+}
+
+/// Whether a scene that samples `pos` last saw another state there (plan 18 3.4 rule 3).
+#[must_use]
+pub fn interior_probe_changed(world: &str, pos: [i32; 3], state_id: u16) -> bool {
+    interior::probe_changed(world, pos, state_id)
+}
+
 /// `PreviewService.transportBlock`: an outside block changed.
 pub fn transport_block(world: &str, pos: [i32; 3]) {
     interior::transport_block(world, pos);

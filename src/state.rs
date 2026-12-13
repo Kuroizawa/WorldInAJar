@@ -148,6 +148,9 @@ pub struct JarScanCursor {
     pub section_idx: usize,
     pub hot: VecDeque<[i16; 3]>,
     pub hot_set: HashSet<[i16; 3]>,
+    /// Sections an event queued, due for a second look (plan 18 3.4 rule 2: the place event
+    /// fires before the block is written).
+    pub recheck: wiaj_core::hot_sections::RecheckQueue,
     pub pending_be: VecDeque<[i32; 3]>,
     /// A section changed since the round-robin pass began (plan 13 F quiet backoff).
     pub pass_changed: bool,
@@ -333,6 +336,9 @@ pub struct DropState {
 pub struct ListenerState {
     /// Last handled right-click-block `(tick, cancelled)` per player (Plan 05 E1).
     pub interact_dedupe: HashMap<PlayerId, (u64, bool)>,
+    /// Positions probed this tick (plan 18 3.4 rule 3: one probe per position per tick, a click
+    /// fires the event up to four times): `(tick, positions)`.
+    pub probed: (u64, Vec<[i32; 3]>),
     /// Round-robin cursor into `sweep_ids` for the periodic glass integrity sweep (Plan 05 F3).
     pub integrity_cursor: usize,
     /// Placed jar ids of the current integrity-sweep cycle (refilled when exhausted).

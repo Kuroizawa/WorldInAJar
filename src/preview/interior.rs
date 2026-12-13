@@ -531,6 +531,43 @@ pub fn transport_block(world: &str, pos: [i32; 3]) {
     });
 }
 
+/// Whether a non-sealed scene samples the outside block `pos` (the interaction probe of plan 18
+/// 3.4 rule 3 reads the block only then).
+pub fn samples_block(world: &str, pos: [i32; 3]) -> bool {
+    let radius = state::config().preview.interior.outside_radius;
+    state::with_preview(|p| p.interior.scenes.values().any(|s| s.contains_block(world, pos, radius)))
+        .unwrap_or(false)
+}
+
+/// Whether the outside block `pos` now reads `state_id` while a scene that samples it last saw
+/// another state there (or has not finished a read yet). The interaction probe then calls
+/// [`transport_block`]; an unchanged block costs nothing more.
+pub fn probe_changed(world: &str, pos: [i32; 3], state_id: u16) -> bool {
+    let radius = state::config().preview.interior.outside_radius;
+    state::with_preview(|p| {
+        let InteriorPreview { scenes, offsets, .. } = &mut p.interior;
+        scenes.values().any(|s| {
+            if !s.contains_block(world, pos, radius) {
+                return false;
+            }
+            let Some(prev) = s.prev_states.as_ref() else {
+                return true;
+            };
+            let a = &s.assembly;
+            let index = offsets.index(radius, a.width(), a.height(), a.depth());
+            let d = [
+                pos[0].saturating_sub(s.origin[0]),
+                pos[1].saturating_sub(s.origin[1]),
+                pos[2].saturating_sub(s.origin[2]),
+            ];
+            // The read entries are the offsets in list order (then the floor cells), so the
+            // offset index is the index into the stored states.
+            index.get(d).and_then(|i| prev.get(i)).is_none_or(|&old| old != state_id)
+        })
+    })
+    .unwrap_or(false)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Tick phases
 // ---------------------------------------------------------------------------------------------

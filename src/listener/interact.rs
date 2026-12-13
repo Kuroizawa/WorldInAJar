@@ -108,9 +108,48 @@ impl EventHandler<PlayerInteractEvent> for JarInteractHandler {
         event
     }
         .await;
+        if matches!(wiaj_out.action, pumpkin_plugin_api::events_wit::InteractAction::RightClickBlock)
+            && !wiaj_out.cancelled
+            && let Some(clicked) = wiaj_out.clicked_pos
+        {
+            queue_probe(&wiaj_out.player, [clicked.x, clicked.y, clicked.z]);
+        }
         let _ = wiaj_event.set(wiaj_out);
     }
 }
+
+/// Plan 18 3.4 rule 3: a click that was not cancelled can open a door or pull a lever, which
+/// changes a block without a place or break event. Two ticks later (the host has written the
+/// block by then) the block is read once and a preview rescan queued when it changed. Only when
+/// a preview could show the block: an occupied jar (the miniature) or an interior scene.
+fn queue_probe(player: &Player, pos: [i32; 3]) {
+    let miniature = state::with_scanner(|s| !s.occupied_jars.is_empty()).unwrap_or(false);
+    if !miniature && !hooks::preview::active() {
+        return;
+    }
+    let tick = state::current_tick();
+    let fresh = state::with_listener(|l| {
+        if l.probed.0 != tick {
+            l.probed = (tick, Vec::new());
+        }
+        if l.probed.1.contains(&pos) || l.probed.1.len() >= MAX_PROBES_PER_TICK {
+            return false;
+        }
+        l.probed.1.push(pos);
+        true
+    })
+    .unwrap_or(false);
+    if !fresh {
+        return;
+    }
+    let world = crate::worlds::key_of(&player.get_world());
+    crate::tick::run_later(PROBE_DELAY_TICKS, crate::tick::Job::ProbeBlock { world, pos });
+}
+
+/// Ticks between a click and the probe of the clicked block.
+const PROBE_DELAY_TICKS: u64 = 2;
+/// Most probes queued per tick (a click storm costs at most this many reads two ticks later).
+const MAX_PROBES_PER_TICK: usize = 32;
 
 /// Returns the cancel decision already taken for `player` in `tick`, if any (Plan 05 E1: the
 /// 2nd..4th events of one physical click repeat the first decision).

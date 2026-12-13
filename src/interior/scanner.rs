@@ -10,6 +10,7 @@ use pumpkin_plugin_api::events::{
 use pumpkin_plugin_api::world::BlockPos;
 use pumpkin_plugin_api::{Context, Server, World};
 use tracing::debug;
+use wiaj_core::hot_sections;
 use wiaj_core::ids::JarId;
 use wiaj_core::interior_geo::CellGeo;
 use wiaj_core::layout;
@@ -178,13 +179,48 @@ fn mark_block_hot(pos: BlockPos) {
     if materialize::is_writing() || crate::drop::is_temp_block([pos.x, pos.y, pos.z]) {
         return;
     }
-    let active_layout = world::active_layout();
-    let pitch = active_layout.pitch();
-    let Some(cell_idx) = layout::index_at(pos.x, pos.z, pitch) else {
+    let target = locate([pos.x, pos.y, pos.z]).and_then(|t| {
+        // Plan 18 3.4 rule 1: a block on a section border also queues the section across it
+        // (the partner of a chest or door half can sit there).
+        let keys = hot_sections::sections_for_block(t.local, &Snapshot::section_keys_for_geo(&t.geo));
+        (!keys.is_empty()).then_some((t.jar, keys))
+    });
+
+    let Some((jar_id, keys)) = target else {
         return;
     };
 
-    let target = state::with_repo(|repo| {
+    let due = state::current_tick().saturating_add(hot_sections::RECHECK_DELAY_TICKS);
+    state::with_scanner(|s| {
+        if !s.occupied_jars.contains(&jar_id) {
+            return;
+        }
+        let cursor = s.cursors.entry(jar_id).or_default();
+        for key in keys {
+            if cursor.hot.len() < HOT_QUEUE_CAP && cursor.hot_set.insert(key) {
+                cursor.hot.push_back(key);
+            }
+            // Rule 2: a second look once the block is written.
+            cursor.recheck.push(key, due);
+        }
+    });
+}
+
+/// A block of the interior world inside a placed jar's cell.
+struct Located {
+    jar: JarId,
+    cell: i32,
+    geo: CellGeo,
+    /// Cell-local coordinate (from `geo.min`).
+    local: [i32; 3],
+}
+
+/// The placed jar whose interior cell contains the interior-world block `pos` (no host call).
+fn locate(pos: [i32; 3]) -> Option<Located> {
+    let active_layout = world::active_layout();
+    let [x, y, z] = pos;
+    let cell_idx = layout::index_at(x, z, active_layout.pitch())?;
+    state::with_repo(|repo| {
         let rec = repo.by_cell(cell_idx)?;
         let geo = CellGeo::from_record_with_layout(
             rec,
@@ -192,33 +228,74 @@ fn mark_block_hot(pos: BlockPos) {
             active_layout.gap,
             active_layout.base_y,
         );
-        if !geo.contains_block(pos.x, pos.y, pos.z) {
+        if !geo.contains_block(x, y, z) {
             return None;
         }
-        let lx = pos.x - geo.min[0];
-        let ly = pos.y - geo.min[1];
-        let lz = pos.z - geo.min[2];
-        if lx < 0 || ly < 0 || lz < 0 {
-            return None;
-        }
-        let sx = i16::try_from(lx >> 4).ok()?;
-        let sy = i16::try_from(ly >> 4).ok()?;
-        let sz = i16::try_from(lz >> 4).ok()?;
-        Some((rec.id(), [sx, sy, sz]))
+        let local = [
+            x.saturating_sub(geo.min[0]),
+            y.saturating_sub(geo.min[1]),
+            z.saturating_sub(geo.min[2]),
+        ];
+        Some(Located { jar: rec.id(), cell: rec.cell(), geo, local })
     })
-    .flatten();
+    .flatten()
+}
 
-    let Some((jar_id, sec_key)) = target else {
-        return;
-    };
-
-    state::with_scanner(|s| {
-        if !s.occupied_jars.contains(&jar_id) {
+/// The interaction probe (plan 18 3.4 rule 3), two ticks after a right click on `pos` in
+/// `world_key`: a door, trapdoor, gate, lever, button or repeater changes its state without a
+/// place or break event. Reads the one block (chunk-loaded check first) and, when it differs
+/// from what a preview last saw, queues the rescan a place or break would have queued.
+pub fn probe_block(server: &Server, world_key: &str, pos: [i32; 3]) {
+    let interior = world_key == world::world_name();
+    // Decide relevance before any host call: an occupied jar's cell, or a sampled outside block.
+    let target = if interior {
+        let Some(t) = locate(pos) else { return };
+        if !state::with_scanner(|s| s.occupied_jars.contains(&t.jar)).unwrap_or(false) {
             return;
         }
-        let cursor = s.cursors.entry(jar_id).or_default();
-        if cursor.hot.len() < HOT_QUEUE_CAP && cursor.hot_set.insert(sec_key) {
-            cursor.hot.push_back(sec_key);
+        Some(t)
+    } else {
+        if !crate::hooks::preview::active() || !crate::preview::interior_samples_block(world_key, pos) {
+            return;
+        }
+        None
+    };
+    let Some(world) = crate::worlds::by_key(server, world_key) else {
+        return;
+    };
+    let [x, y, z] = pos;
+    if !world.is_chunk_loaded(x >> 4, z >> 4) {
+        return;
+    }
+    let now = world.get_block_state_id(BlockPos { x, y, z });
+    match target {
+        Some(t) => {
+            let seen = state::with_snapshots(|c| c.entries.get(&t.cell).map(|e| e.snapshot.get(t.local)))
+                .flatten();
+            if seen != Some(now) {
+                mark_block_hot(BlockPos { x, y, z });
+            }
+        }
+        None => {
+            if crate::preview::interior_probe_changed(world_key, pos, now) {
+                crate::hooks::preview::transport_block(world_key, pos);
+            }
+        }
+    }
+}
+
+/// Moves the sections whose second look is due into the hot queues (plan 18 3.4 rule 2).
+fn promote_rechecks(now: u64) {
+    state::with_scanner(|s| {
+        for cursor in s.cursors.values_mut() {
+            if cursor.recheck.is_empty() {
+                continue;
+            }
+            for key in cursor.recheck.take_due(now) {
+                if cursor.hot.len() < HOT_QUEUE_CAP && cursor.hot_set.insert(key) {
+                    cursor.hot.push_back(key);
+                }
+            }
         }
     });
 }
@@ -300,6 +377,8 @@ pub fn tick_scan(server: &Server, budget: &mut Budget) {
     if crate::drop::any_in_flight() {
         return;
     }
+
+    promote_rechecks(state::current_tick());
 
     let interior_world_name = world::world_name();
     let Some(interior_world) = crate::worlds::by_key(server, &interior_world_name) else {

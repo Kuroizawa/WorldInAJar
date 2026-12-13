@@ -1,0 +1,70 @@
+# Plan 18 phase 5: fresh neighbour states (3.4). Two bots: this one stays OUTSIDE and watches the
+# miniature; the occupant (WiajBot2) plays preview_states_live.bot2.
+#
+#   * the occupant places a second chest beside a single one with `use_on`: within 1 s the
+#     miniature shows a `type=left` and a `type=right` half and no single chest (the place event
+#     fires before the write: rule 2, the second look, catches the partner's new state);
+#   * the occupant opens a door by right-clicking it (no place or break event): within 1 s both
+#     halves are `open=true` (rule 3, the interaction probe; the round robin alone can take
+#     seconds);
+#   * the occupant breaks the chest it placed: within 1 s one single chest is left;
+#   * this bot opens a door outside the jar: within 1 s the occupant's view of the outside shows
+#     it open (rule 3 for the interior preview, whose periodic re-read is every 5 s).
+#
+# J = the jar block = anchor + (0, 0, -2) (command position = J + (0, 0, 2)).
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+expect_chat "SYNC_B_READY" 30s
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+# A closed door beside the jar, for the occupant's view of the outside.
+cmd setblock ~2 ~ ~-2 minecraft:birch_door[facing=south,half=lower]
+cmd setblock ~2 ~1 ~-2 minecraft:birch_door[facing=south,half=upper]
+wait 5t
+console tellraw @a "SYNC_A_PLACED"
+expect_chat "SYNC_B_INSIDE" 40s
+
+# --- the starting state: one single chest, a closed door
+expect_display_state chest[type=single] == 1 10s
+expect_display_state oak_door[open=false] == 2 5s
+console tellraw @a "SYNC_A_SEEN"
+
+# --- a second chest placed beside it: a pair at once
+expect_chat "SYNC_B_CHEST" 20s
+expect_display_state chest[type=left] == 1 1s
+expect_display_state chest[type=right] == 1 1s
+expect_display_state chest[type=single] == 0 1s
+console tellraw @a "SYNC_A_CHEST"
+
+# --- the door opened by a click
+expect_chat "SYNC_B_DOOR" 20s
+expect_display_state oak_door[open=true] == 2 1s
+console tellraw @a "SYNC_A_DOOR"
+
+# --- one chest broken: the other one is single again
+expect_chat "SYNC_B_BREAK" 20s
+expect_display_block chest == 1 1s
+expect_display_state chest[type=single] == 1 1s
+console tellraw @a "SYNC_A_BREAK"
+
+# --- the outside door, opened by this bot, seen from inside
+expect_chat "SYNC_B_SEES_DOOR" 30s
+use_on ~2 ~ ~-2 south
+console tellraw @a "SYNC_A_OPENED"
+expect_chat "SYNC_B_DONE" 20s
+wait 1s
+expect_no_log "ERROR"

@@ -41,6 +41,7 @@ pub mod ids;
 pub mod interaction;
 pub mod interior_geo;
 pub mod item_codec;
+pub mod hot_sections;
 pub mod item_track;
 pub mod layout;
 pub mod legacy;
