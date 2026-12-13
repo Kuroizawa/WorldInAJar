@@ -30,7 +30,7 @@ use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::interior_geo::CellGeo;
 use wiaj_core::config::LightingMode;
 use wiaj_core::preview::LightPolicy;
-use wiaj_core::preview::content_display::content_displays;
+use wiaj_core::preview::content_display::{BlockContents, cap_contents, content_displays};
 use wiaj_core::preview::form::ContentForm;
 use wiaj_core::preview::interior::interior_block_transform;
 use wiaj_core::preview::wire::Light;
@@ -1708,20 +1708,35 @@ fn refresh_contents(jar: JarId, interior_world: &str) {
         state::with_palette(|pl| found.iter().map(|f| pl.facts.forms.content(f.state).cloned()).collect())
             .unwrap_or_default();
     let unit = f64::from(scale);
+    // Nearest to the jar first, the order the blocks are selected in (plan 18 §3.6.3).
+    let blocks: Vec<BlockContents<[i32; 3]>> = found
+        .iter()
+        .zip(forms)
+        .filter_map(|(f, form)| {
+            let form = form?;
+            let [x, y, z] = f.d.map(f64::from);
+            Some(BlockContents {
+                key: f.d,
+                dist2: x * x + y * y + z * z,
+                kind: form.kind,
+                displays: content_displays(&form, &f.content, f.light, &switches),
+            })
+        })
+        .collect();
     let mut list: Vec<(ContentKey, EntityData)> = Vec::new();
     let mut replaced: HashSet<[i32; 3]> = HashSet::new();
-    for (f, form) in found.iter().zip(forms) {
-        let Some(form) = form else { continue };
-        let (corner, _) = interior_block_transform(f.d, scale, size);
-        for disp in content_displays(&form, &f.content, f.light, &switches) {
+    for b in cap_contents(blocks, switches.max_entities) {
+        let d = b.key;
+        let (corner, _) = interior_block_transform(d, scale, size);
+        for disp in b.displays {
             if disp.replaces_block {
-                replaced.insert(f.d);
+                replaced.insert(d);
             }
             let map = |p: [f64; 3]| {
                 let at = |i: usize| (f64::from(corner.get(i).copied().unwrap_or(0.0)) + p.get(i).copied().unwrap_or(0.0) * unit) as f32;
                 [at(0), at(1), at(2)]
             };
-            list.push(((f.d, disp.part), content_entities::entity(center, &disp, &map, unit)));
+            list.push(((d, disp.part), content_entities::entity(center, &disp, &map, unit)));
         }
     }
     state::with_preview(|p| {

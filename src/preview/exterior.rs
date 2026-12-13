@@ -17,7 +17,7 @@ use wiaj_core::face::Face;
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::preview::fluid_mesh::{Quad, QuadKey, fluid_light, shaded_argb};
 use wiaj_core::preview::content as be;
-use wiaj_core::preview::content_display::{ContentSwitches, content_displays, within_text_range};
+use wiaj_core::preview::content_display::{BlockContents, ContentSwitches, cap_contents, content_displays, within_text_range};
 use wiaj_core::preview::form::{ContentForm, FluidKind};
 use wiaj_core::preview::transform::{exterior_point, exterior_quad_transform, exterior_unit, portal_transform};
 use wiaj_core::preview::viewer::chunk_of;
@@ -858,9 +858,13 @@ pub fn tick_sample(_server: &Server, budget: &mut Budget) {
             let (mut samples, quads) = job.finish_all();
             let capped = maximum > 0 && samples.len().saturating_add(quads.len()) >= maximum;
             let switches = cfg.preview.content.switches();
-            let origin = state::with_preview(|p| p.scenes.get(&jid).map(|s| exterior_origin(&s.jar))).flatten();
-            let (content_list, replaced) =
-                origin.map(|o| content_list(cell, scale, o, &samples, &switches)).unwrap_or_default();
+            let seen = state::with_preview(|p| {
+                p.scenes.get(&jid).map(|s| (exterior_origin(&s.jar), s.viewer_pos.values().copied().collect::<Vec<_>>()))
+            })
+            .flatten();
+            let (content_list, replaced) = seen
+                .map(|(o, viewers)| content_list(cell, scale, o, &viewers, &samples, &switches))
+                .unwrap_or_default();
             // A banner, head or pot drawn as its item is not drawn as a block as well.
             if !replaced.is_empty() {
                 samples.retain(|s| !replaced.contains(&s.local));
@@ -902,11 +906,13 @@ pub fn tick_sample(_server: &Server, budget: &mut Budget) {
 
 /// The content displays of a finished sample list (plan 18 §3.6.2): every drawn block with a
 /// content form whose block entity data in the snapshot parses, mapped like its block display;
-/// and the blocks whose display an item replaces.
+/// and the blocks whose display an item replaces. The extra displays are capped by
+/// `max-entities`, nearest to a viewer first (to the jar when nobody looks, §3.6.3).
 fn content_list(
     cell: i32,
     scale: i32,
     origin: [f64; 3],
+    viewers: &[[f64; 3]],
     samples: &[Sample],
     sw: &ContentSwitches,
 ) -> (Vec<(ContentKey, EntityData)>, HashSet<[i32; 3]>) {
@@ -935,12 +941,27 @@ fn content_list(
             .collect()
     });
     let unit = exterior_unit(scale);
+    let blocks: Vec<BlockContents<[i32; 3]>> = parsed
+        .into_iter()
+        .filter_map(|(i, form, parsed)| {
+            let sample = samples.get(i)?;
+            let local = sample.local;
+            let [cx, cy, cz] = exterior_point(local, [0.5; 3], scale);
+            let [ox, oy, oz] = origin;
+            let at = [ox + f64::from(cx), oy + f64::from(cy), oz + f64::from(cz)];
+            let dist2 = if viewers.is_empty() {
+                dist2(at, origin)
+            } else {
+                viewers.iter().map(|v| dist2(at, *v)).fold(f64::INFINITY, f64::min)
+            };
+            Some(BlockContents { key: local, dist2, kind: form.kind, displays: content_displays(&form, &parsed, sample.light, sw) })
+        })
+        .collect();
     let mut out: Vec<(ContentKey, EntityData)> = Vec::new();
     let mut replaced: HashSet<[i32; 3]> = HashSet::new();
-    for (i, form, parsed) in parsed {
-        let Some(sample) = samples.get(i) else { continue };
-        let local = sample.local;
-        for d in content_displays(&form, &parsed, sample.light, sw) {
+    for b in cap_contents(blocks, sw.max_entities) {
+        let local = b.key;
+        for d in b.displays {
             if d.replaces_block {
                 replaced.insert(local);
             }
@@ -949,6 +970,11 @@ fn content_list(
         }
     }
     (out, replaced)
+}
+
+/// Squared distance.
+fn dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a.iter().zip(b.iter()).map(|(x, y)| (x - y) * (x - y)).sum()
 }
 
 /// Brings `jar`'s content displays in line with `list` (text only to the viewers in range).

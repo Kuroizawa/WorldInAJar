@@ -83,11 +83,13 @@ pub struct ContentSwitches {
     pub lecterns: bool,
     /// A sign side whose component is larger is sent as plain text cut to 4 x 64 characters.
     pub max_text_bytes: usize,
+    /// Extra displays per scene (text displays, campfire and lectern items), nearest first.
+    pub max_entities: usize,
 }
 
 impl Default for ContentSwitches {
     fn default() -> Self {
-        Self { signs: true, banners: true, heads: true, pots: true, campfires: true, lecterns: true, max_text_bytes: 1024 }
+        Self { signs: true, banners: true, heads: true, pots: true, campfires: true, lecterns: true, max_text_bytes: 1024, max_entities: 128 }
     }
 }
 
@@ -457,6 +459,58 @@ pub fn content_displays(form: &ContentForm, content: &Content, block_light: Opti
     }
 }
 
+/// The contents of one drawn block, before the content cap.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockContents<K> {
+    /// The block's key in its scene.
+    pub key: K,
+    /// Squared distance that orders the blocks (miniature: to the nearest viewer; interior
+    /// preview: to the jar).
+    pub dist2: f64,
+    /// The block's content kind.
+    pub kind: ContentKind,
+    /// Its displays (`content_displays`).
+    pub displays: Vec<ContentDisplay>,
+}
+
+/// Order among equally near contents (plan 18 §3.6.3): signs, then campfires, then lecterns.
+/// Banners, heads and pots replace their block and are never capped (rank 3).
+#[must_use]
+pub const fn cap_rank(kind: ContentKind) -> u8 {
+    match kind {
+        ContentKind::Sign { .. } => 0,
+        ContentKind::Campfire => 1,
+        ContentKind::Lectern => 2,
+        ContentKind::Banner { .. } | ContentKind::Head { .. } | ContentKind::Pot => 3,
+    }
+}
+
+/// Applies `preview.content.max-entities` (plan 18 §3.6.3): the blocks are taken nearest first
+/// (ties: [`cap_rank`], then the key), each with all of its extra displays (those that do not
+/// replace their block) while they fit in `max`; a block whose extras do not fit loses them
+/// all (a sign is never drawn with one side only), and a farther block with fewer may still
+/// fit. Displays that replace their block are always kept: they cost no entity. The result is in
+/// that order.
+#[must_use]
+pub fn cap_contents<K: Ord>(mut blocks: Vec<BlockContents<K>>, max: usize) -> Vec<BlockContents<K>> {
+    blocks.sort_by(|a, b| {
+        a.dist2
+            .total_cmp(&b.dist2)
+            .then(cap_rank(a.kind).cmp(&cap_rank(b.kind)))
+            .then(a.key.cmp(&b.key))
+    });
+    let mut left = max;
+    for b in &mut blocks {
+        let extra = b.displays.iter().filter(|d| !d.replaces_block).count();
+        if extra <= left {
+            left -= extra;
+        } else {
+            b.displays.retain(|d| d.replaces_block);
+        }
+    }
+    blocks
+}
+
 /// An item display that stands for its block (context `NONE`, unit scale).
 fn block_item(point: [f64; 3], rotation: [f32; 4], light: Option<Light>, stack: Vec<u8>) -> ContentDisplay {
     ContentDisplay {
@@ -676,6 +730,49 @@ mod tests {
         assert!(!within_text_range([11.0, 71.0, 11.0], lo, hi, 8.0), "6,2,6 away: 8.7 blocks");
         assert!(!within_text_range([2.0, 65.0, 2.0], lo, hi, 0.0), "0 = never");
         assert!(!within_text_range([2.0, 65.0, 2.0], lo, hi, f64::NAN));
+    }
+
+    #[test]
+    fn the_content_cap_takes_the_nearest_blocks_whole() {
+        let disp = |part: u8, replaces_block: bool| ContentDisplay {
+            part,
+            point: [0.5; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            light: None,
+            payload: Payload::Text(Arc::new(Vec::new())),
+            replaces_block,
+        };
+        let sign = ContentKind::Sign { wall: false, hanging: false };
+        let block = |key: i32, dist2: f64, kind: ContentKind, n: u8| BlockContents {
+            key,
+            dist2,
+            kind,
+            displays: (0..n).map(|p| disp(p, false)).collect(),
+        };
+        let kept = |blocks: &[BlockContents<i32>]| -> Vec<(i32, usize)> {
+            blocks.iter().filter(|b| !b.displays.is_empty()).map(|b| (b.key, b.displays.len())).collect()
+        };
+        // 20 one-sided signs, cap 5: the five nearest, whatever the input order.
+        let signs: Vec<_> = (0..20).rev().map(|i| block(i, f64::from(i * i), sign, 1)).collect();
+        assert_eq!(kept(&cap_contents(signs, 5)), vec![(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]);
+        // Equal distance: signs, then campfires, then lecterns.
+        let tie = vec![
+            block(1, 4.0, ContentKind::Lectern, 1),
+            block(2, 4.0, ContentKind::Campfire, 2),
+            block(3, 4.0, sign, 1),
+        ];
+        assert_eq!(kept(&cap_contents(tie.clone(), 3)), vec![(3, 1), (2, 2)]);
+        assert_eq!(kept(&cap_contents(tie, 4)), vec![(3, 1), (2, 2), (1, 1)]);
+        // A two-sided sign that does not fit loses both sides; a farther one-sided one fits.
+        let mixed = vec![block(1, 1.0, sign, 2), block(2, 2.0, sign, 2), block(3, 3.0, sign, 1)];
+        assert_eq!(kept(&cap_contents(mixed, 3)), vec![(1, 2), (3, 1)]);
+        // Displays that replace their block cost nothing and survive a cap of 0.
+        let mut head = block(9, 0.0, ContentKind::Head { wall: false }, 0);
+        head.displays.push(disp(0, true));
+        let out = cap_contents(vec![head, block(1, 1.0, sign, 1)], 0);
+        assert_eq!(kept(&out), vec![(9, 1)]);
+        assert_eq!(cap_rank(ContentKind::Pot), 3);
     }
 
     fn close(a: [f64; 3], b: [f64; 3]) -> bool {

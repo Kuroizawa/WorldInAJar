@@ -1,0 +1,141 @@
+# config: preview.content.max-entities=5
+# Plan 18 phase 9: the content cap. 20 oak signs with front text only (one text display each) in
+# two rows of 10: with `max-entities = 5` a preview draws all 20 sign blocks and exactly 5 texts.
+#
+# Outside (seen from inside the jar, from the cache): J = the jar block = anchor + (0, 0, -2);
+# row A at J + (dx, 0, -2), row B at J + (dx, 0, -4), dx = -4..5. The interior preview orders by
+# the distance to the jar, so the five are A-2..A2 (squared distances 8, 5, 4, 5, 8; the next is
+# 13). Inside (seen in the miniature) the same grid relative to the bot: the miniature orders by
+# the distance to the nearest viewer, only the counts are asserted there.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-7 ~-1 ~-9 ~7 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-7 ~ ~-9 ~7 ~6 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_chat "Created a blank World Jar."
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+cmd setblock ~-4 ~ ~-4 minecraft:oak_sign[rotation=8]
+cmd setblock ~-3 ~ ~-4 minecraft:oak_sign[rotation=8]
+cmd setblock ~-2 ~ ~-4 minecraft:oak_sign[rotation=8]
+cmd setblock ~-1 ~ ~-4 minecraft:oak_sign[rotation=8]
+cmd setblock ~0 ~ ~-4 minecraft:oak_sign[rotation=8]
+cmd setblock ~1 ~ ~-4 minecraft:oak_sign[rotation=8]
+cmd setblock ~2 ~ ~-4 minecraft:oak_sign[rotation=8]
+cmd setblock ~3 ~ ~-4 minecraft:oak_sign[rotation=8]
+cmd setblock ~4 ~ ~-4 minecraft:oak_sign[rotation=8]
+cmd setblock ~5 ~ ~-4 minecraft:oak_sign[rotation=8]
+cmd setblock ~-4 ~ ~-6 minecraft:oak_sign[rotation=8]
+cmd setblock ~-3 ~ ~-6 minecraft:oak_sign[rotation=8]
+cmd setblock ~-2 ~ ~-6 minecraft:oak_sign[rotation=8]
+cmd setblock ~-1 ~ ~-6 minecraft:oak_sign[rotation=8]
+cmd setblock ~0 ~ ~-6 minecraft:oak_sign[rotation=8]
+cmd setblock ~1 ~ ~-6 minecraft:oak_sign[rotation=8]
+cmd setblock ~2 ~ ~-6 minecraft:oak_sign[rotation=8]
+cmd setblock ~3 ~ ~-6 minecraft:oak_sign[rotation=8]
+cmd setblock ~4 ~ ~-6 minecraft:oak_sign[rotation=8]
+cmd setblock ~5 ~ ~-6 minecraft:oak_sign[rotation=8]
+wait 3t
+cmd data merge block ~-4 ~ ~-4 {front_text:{messages:['A-4','','','']}}
+cmd data merge block ~-3 ~ ~-4 {front_text:{messages:['A-3','','','']}}
+cmd data merge block ~-2 ~ ~-4 {front_text:{messages:['A-2','','','']}}
+cmd data merge block ~-1 ~ ~-4 {front_text:{messages:['A-1','','','']}}
+cmd data merge block ~0 ~ ~-4 {front_text:{messages:['A0','','','']}}
+cmd data merge block ~1 ~ ~-4 {front_text:{messages:['A1','','','']}}
+cmd data merge block ~2 ~ ~-4 {front_text:{messages:['A2','','','']}}
+cmd data merge block ~3 ~ ~-4 {front_text:{messages:['A3','','','']}}
+cmd data merge block ~4 ~ ~-4 {front_text:{messages:['A4','','','']}}
+cmd data merge block ~5 ~ ~-4 {front_text:{messages:['A5','','','']}}
+cmd data merge block ~-4 ~ ~-6 {front_text:{messages:['B-4','','','']}}
+cmd data merge block ~-3 ~ ~-6 {front_text:{messages:['B-3','','','']}}
+cmd data merge block ~-2 ~ ~-6 {front_text:{messages:['B-2','','','']}}
+cmd data merge block ~-1 ~ ~-6 {front_text:{messages:['B-1','','','']}}
+cmd data merge block ~0 ~ ~-6 {front_text:{messages:['B0','','','']}}
+cmd data merge block ~1 ~ ~-6 {front_text:{messages:['B1','','','']}}
+cmd data merge block ~2 ~ ~-6 {front_text:{messages:['B2','','','']}}
+cmd data merge block ~3 ~ ~-6 {front_text:{messages:['B3','','','']}}
+cmd data merge block ~4 ~ ~-6 {front_text:{messages:['B4','','','']}}
+cmd data merge block ~5 ~ ~-6 {front_text:{messages:['B5','','','']}}
+wait 10t
+
+# --- in: 20 sign blocks, the 5 texts nearest to the jar
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 20t
+expect_display_block oak_sign == 20 30s
+expect_text == 5 "*" 10s
+expect_text == 1 "A-2"
+expect_text == 1 "A-1"
+expect_text == 1 "A0"
+expect_text == 1 "A1"
+expect_text == 1 "A2"
+wait 1s
+expect_text == 5 "*"
+expect_display_block oak_sign == 20
+
+# --- the same grid inside the jar
+anchor
+cmd setblock ~-4 ~ ~-3 minecraft:oak_sign[rotation=8]
+cmd setblock ~-3 ~ ~-3 minecraft:oak_sign[rotation=8]
+cmd setblock ~-2 ~ ~-3 minecraft:oak_sign[rotation=8]
+cmd setblock ~-1 ~ ~-3 minecraft:oak_sign[rotation=8]
+cmd setblock ~0 ~ ~-3 minecraft:oak_sign[rotation=8]
+cmd setblock ~1 ~ ~-3 minecraft:oak_sign[rotation=8]
+cmd setblock ~2 ~ ~-3 minecraft:oak_sign[rotation=8]
+cmd setblock ~3 ~ ~-3 minecraft:oak_sign[rotation=8]
+cmd setblock ~4 ~ ~-3 minecraft:oak_sign[rotation=8]
+cmd setblock ~5 ~ ~-3 minecraft:oak_sign[rotation=8]
+cmd setblock ~-4 ~ ~-5 minecraft:oak_sign[rotation=8]
+cmd setblock ~-3 ~ ~-5 minecraft:oak_sign[rotation=8]
+cmd setblock ~-2 ~ ~-5 minecraft:oak_sign[rotation=8]
+cmd setblock ~-1 ~ ~-5 minecraft:oak_sign[rotation=8]
+cmd setblock ~0 ~ ~-5 minecraft:oak_sign[rotation=8]
+cmd setblock ~1 ~ ~-5 minecraft:oak_sign[rotation=8]
+cmd setblock ~2 ~ ~-5 minecraft:oak_sign[rotation=8]
+cmd setblock ~3 ~ ~-5 minecraft:oak_sign[rotation=8]
+cmd setblock ~4 ~ ~-5 minecraft:oak_sign[rotation=8]
+cmd setblock ~5 ~ ~-5 minecraft:oak_sign[rotation=8]
+wait 3t
+cmd data merge block ~-4 ~ ~-3 {front_text:{messages:['A-4','','','']}}
+cmd data merge block ~-3 ~ ~-3 {front_text:{messages:['A-3','','','']}}
+cmd data merge block ~-2 ~ ~-3 {front_text:{messages:['A-2','','','']}}
+cmd data merge block ~-1 ~ ~-3 {front_text:{messages:['A-1','','','']}}
+cmd data merge block ~0 ~ ~-3 {front_text:{messages:['A0','','','']}}
+cmd data merge block ~1 ~ ~-3 {front_text:{messages:['A1','','','']}}
+cmd data merge block ~2 ~ ~-3 {front_text:{messages:['A2','','','']}}
+cmd data merge block ~3 ~ ~-3 {front_text:{messages:['A3','','','']}}
+cmd data merge block ~4 ~ ~-3 {front_text:{messages:['A4','','','']}}
+cmd data merge block ~5 ~ ~-3 {front_text:{messages:['A5','','','']}}
+cmd data merge block ~-4 ~ ~-5 {front_text:{messages:['B-4','','','']}}
+cmd data merge block ~-3 ~ ~-5 {front_text:{messages:['B-3','','','']}}
+cmd data merge block ~-2 ~ ~-5 {front_text:{messages:['B-2','','','']}}
+cmd data merge block ~-1 ~ ~-5 {front_text:{messages:['B-1','','','']}}
+cmd data merge block ~0 ~ ~-5 {front_text:{messages:['B0','','','']}}
+cmd data merge block ~1 ~ ~-5 {front_text:{messages:['B1','','','']}}
+cmd data merge block ~2 ~ ~-5 {front_text:{messages:['B2','','','']}}
+cmd data merge block ~3 ~ ~-5 {front_text:{messages:['B3','','','']}}
+cmd data merge block ~4 ~ ~-5 {front_text:{messages:['B4','','','']}}
+cmd data merge block ~5 ~ ~-5 {front_text:{messages:['B5','','','']}}
+wait 10t
+
+# --- out: the miniature, 20 sign blocks and 5 texts
+cmd jar exit
+expect_world_change
+wait 10t
+move $outside
+expect_display_block oak_sign == 20 30s
+expect_text == 5 "*" 10s
+wait 1s
+expect_text == 5 "*"
+expect_display_block oak_sign == 20
+expect_no_log "ERROR"

@@ -565,6 +565,7 @@ impl ContentConfig {
             campfires: self.campfires,
             lecterns: self.lecterns,
             max_text_bytes: usize::try_from(self.max_text_bytes.max(0)).unwrap_or(0),
+            max_entities: usize::try_from(self.max_entities.max(0)).unwrap_or(0),
         }
     }
 }
