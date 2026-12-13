@@ -97,10 +97,87 @@ pub fn outside_offsets(radius: i32, width: i32, height: i32, depth: i32) -> Arc<
 /// `(radius, width, height, depth)`.
 type OffsetKey = (i32, i32, i32, i32);
 
-/// Memo of [`outside_offsets`] per `(radius, width, height, depth)` (Java `outsideOffsets` map).
+/// A dense grid over the bounding box of an offset list: offset -> index in the list (plan 18
+/// 3.2, the pair rule looks up the partner of a block in O(1)). About 62 KB at radius 12.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OffsetIndex {
+    min: [i32; 3],
+    size: [i32; 3],
+    /// `u32::MAX` = not sampled.
+    idx: Vec<u32>,
+}
+
+impl OffsetIndex {
+    /// Builds the index of `offsets` (empty for an empty list or a list too large to index).
+    #[must_use]
+    pub fn new(offsets: &[[i32; 3]]) -> Self {
+        let Some(first) = offsets.first() else {
+            return Self::default();
+        };
+        let (mut min, mut max) = (*first, *first);
+        for o in offsets {
+            min = [min[0].min(o[0]), min[1].min(o[1]), min[2].min(o[2])];
+            max = [max[0].max(o[0]), max[1].max(o[1]), max[2].max(o[2])];
+        }
+        let size = [
+            max[0].saturating_sub(min[0]).saturating_add(1),
+            max[1].saturating_sub(min[1]).saturating_add(1),
+            max[2].saturating_sub(min[2]).saturating_add(1),
+        ];
+        let cells = size
+            .iter()
+            .try_fold(1usize, |acc, &n| usize::try_from(n).ok().and_then(|n| acc.checked_mul(n)));
+        let Some(cells) = cells.filter(|&c| c <= (1 << 24)) else {
+            return Self::default();
+        };
+        let mut out = Self { min, size, idx: vec![u32::MAX; cells] };
+        for (i, o) in offsets.iter().enumerate() {
+            let (Some(slot), Ok(i)) = (out.slot(*o), u32::try_from(i)) else {
+                continue;
+            };
+            if let Some(cell) = out.idx.get_mut(slot) {
+                *cell = i;
+            }
+        }
+        out
+    }
+
+    fn slot(&self, d: [i32; 3]) -> Option<usize> {
+        let axis = |v: i32, min: i32, size: i32| -> Option<usize> {
+            let rel = v.checked_sub(min)?;
+            if rel < 0 || rel >= size {
+                return None;
+            }
+            usize::try_from(rel).ok()
+        };
+        let [x, y, z] = d;
+        let [mx, my, mz] = self.min;
+        let [_, sy, sz] = self.size;
+        let (ax, ay, az) = (axis(x, mx, self.size[0])?, axis(y, my, sy)?, axis(z, mz, sz)?);
+        let (sy, sz) = (usize::try_from(sy).ok()?, usize::try_from(sz).ok()?);
+        ax.checked_mul(sy)?.checked_add(ay)?.checked_mul(sz)?.checked_add(az)
+    }
+
+    /// The index of offset `d` in the list, `None` when `d` is not sampled.
+    #[must_use]
+    pub fn get(&self, d: [i32; 3]) -> Option<usize> {
+        let v = *self.idx.get(self.slot(d)?)?;
+        (v != u32::MAX).then(|| usize::try_from(v).ok()).flatten()
+    }
+
+    /// Whether the index holds nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.idx.is_empty()
+    }
+}
+
+/// Memo of [`outside_offsets`] per `(radius, width, height, depth)` (Java `outsideOffsets` map),
+/// with the [`OffsetIndex`] of each list.
 #[derive(Debug, Default)]
 pub struct OffsetCache {
     map: HashMap<OffsetKey, Arc<[[i32; 3]]>>,
+    index: HashMap<OffsetKey, Arc<OffsetIndex>>,
 }
 
 impl OffsetCache {
@@ -110,6 +187,16 @@ impl OffsetCache {
             self.map
                 .entry((radius, width, height, depth))
                 .or_insert_with(|| outside_offsets(radius, width, height, depth)),
+        )
+    }
+
+    /// The (memoized) index of the same offsets.
+    pub fn index(&mut self, radius: i32, width: i32, height: i32, depth: i32) -> Arc<OffsetIndex> {
+        let offsets = self.get(radius, width, height, depth);
+        Arc::clone(
+            self.index
+                .entry((radius, width, height, depth))
+                .or_insert_with(|| Arc::new(OffsetIndex::new(&offsets))),
         )
     }
 
@@ -561,6 +648,10 @@ pub struct JobParams {
     pub key: u64,
     /// Read the real light of the outside (`preview.lighting.mode = "real"`, plan 17).
     pub light: bool,
+    /// `preview.blocks.keep-pairs` (plan 18): promotion and stand-alone rewrite of pair halves.
+    pub keep_pairs: bool,
+    /// The index of `offsets` ([`OffsetCache::index`]); built by the job when `None` and needed.
+    pub index: Option<Arc<OffsetIndex>>,
 }
 
 /// Stage of an [`InteriorJob`].
@@ -702,6 +793,8 @@ pub struct InteriorJob {
     light_reads: usize,
     /// No light is read (the area is not live and the cache had none, or the chunks went away).
     light_skip: bool,
+    /// The floor states after the pair rule (`None`: as read).
+    floor_states: Option<Vec<u16>>,
 }
 
 impl InteriorJob {
@@ -737,6 +830,7 @@ impl InteriorJob {
             after_light: Stage::Select,
             light_reads: 0,
             light_skip: false,
+            floor_states: None,
             p: params,
         }
     }
@@ -1169,6 +1263,8 @@ impl InteriorJob {
     /// Spec04 §8.6 `sampleOutside` + `sampleFloor`.
     fn select(&mut self, facts: &StateFacts) {
         let total = self.p.offsets.len();
+        let pairs = self.pairs_wanted(facts);
+        let visible = self.visible.clone();
         let end = self.select_cursor.saturating_add(PURE_UNIT).min(total);
         while self.select_cursor < end {
             let i = self.select_cursor;
@@ -1184,8 +1280,8 @@ impl InteriorJob {
                 continue;
             }
             let state = self.off_state(i);
-            let shown = match self.visible.as_ref() {
-                Some(v) => v.get(i).copied().unwrap_or(false),
+            let shown = match visible.as_ref() {
+                Some(v) => v.get(i).copied().unwrap_or(false) || (pairs && self.promoted(facts, d, state, v)),
                 None => facts.is_renderable_interior(state) && self.exposed(d),
             };
             if shown {
@@ -1198,8 +1294,97 @@ impl InteriorJob {
             }
         }
         if self.select_cursor >= total {
+            self.pair_rewrite(facts);
             self.stage = Stage::Done;
         }
+    }
+
+    /// The pair rule is on and some state has a link: the offset index is wanted.
+    fn pairs_wanted(&mut self, facts: &StateFacts) -> bool {
+        if !self.p.keep_pairs || facts.forms.is_empty() {
+            return false;
+        }
+        if self.p.index.is_none() {
+            self.p.index = Some(Arc::new(OffsetIndex::new(&self.p.offsets)));
+        }
+        true
+    }
+
+    /// Plan 18 3.2 promotion: a pair half hidden by occlusion culling is drawn when its partner
+    /// is visible (both halves of a double chest, door or bed look whole).
+    fn promoted(&self, facts: &StateFacts, d: [i32; 3], state: u16, visible: &[bool]) -> bool {
+        let Some((offset, _)) = facts.forms.link(state) else {
+            return false;
+        };
+        if !facts.is_renderable_interior(state) {
+            return false;
+        }
+        let partner = crate::preview::form::add(d, offset);
+        let Some(j) = self.p.index.as_ref().and_then(|ix| ix.get(partner)) else {
+            return false;
+        };
+        let b = self.off_state(j);
+        facts.forms.mutual(offset, b) && facts.is_renderable_interior(b) && visible.get(j).copied().unwrap_or(false)
+    }
+
+    /// Plan 18 3.2 stand-alone rewrite, after the last block is selected: a selected half whose
+    /// partner is not selected (cap, outside the offsets or the world height, a skipped offset)
+    /// is drawn as its stand-alone state when the partner exists or cannot be known. The floor
+    /// stands for one block: a linked floor state is always drawn stand-alone.
+    fn pair_rewrite(&mut self, facts: &StateFacts) {
+        if !self.pairs_wanted(facts) {
+            return;
+        }
+        let selected: std::collections::HashSet<[i32; 3]> = self
+            .blocks
+            .iter()
+            .filter(|b| facts.forms.link(b.state).is_some())
+            .map(|b| b.d)
+            .collect();
+        if !selected.is_empty() {
+            let index = self.p.index.clone();
+            let mut rewrites: Vec<(usize, u16)> = Vec::new();
+            for (k, b) in self.blocks.iter().enumerate() {
+                let Some((offset, Some(alone))) = facts.forms.link(b.state) else {
+                    continue;
+                };
+                let partner = crate::preview::form::add(b.d, offset);
+                if selected.contains(&partner) {
+                    continue; // the pair is whole
+                }
+                let j = index.as_ref().and_then(|ix| ix.get(partner));
+                let known = j.filter(|&j| self.position(j).is_some());
+                let cut = match known {
+                    Some(j) => facts.forms.mutual(offset, self.off_state(j)),
+                    None => true, // outside the radius or the world height: cannot be known
+                };
+                if cut {
+                    rewrites.push((k, alone));
+                }
+            }
+            for (k, alone) in rewrites {
+                if let Some(b) = self.blocks.get_mut(k) {
+                    b.state = alone;
+                }
+            }
+        }
+        let n = self.p.offsets.len();
+        let floor: Vec<u16> = (0..self.floor_cells.len())
+            .map(|i| {
+                let s = self.off_state(n.saturating_add(i));
+                match facts.forms.link(s) {
+                    Some((_, Some(alone))) => alone,
+                    _ => s,
+                }
+            })
+            .collect();
+        self.floor_states = Some(floor);
+    }
+
+    /// Test hook: a hand-made occlusion result (one bit per offset), used instead of the trace.
+    #[cfg(test)]
+    pub(crate) fn set_visible(&mut self, visible: Vec<bool>) {
+        self.visible = Some(Arc::new(visible));
     }
 
     /// At least one of the six neighbours does not occlude (outside the grid counts as air).
@@ -1230,7 +1415,10 @@ impl InteriorJob {
                 .enumerate()
                 .map(|(i, c)| FloorSample {
                     cell: *c,
-                    state: self.states.get(n.saturating_add(i)).copied().unwrap_or(AIR_STATE),
+                    state: match self.floor_states.as_ref() {
+                        Some(f) => f.get(i).copied().unwrap_or(AIR_STATE),
+                        None => self.states.get(n.saturating_add(i)).copied().unwrap_or(AIR_STATE),
+                    },
                 })
                 .collect()
         };
@@ -1286,6 +1474,8 @@ mod tests {
             occlusion: occlusion.then_some((15, 128)),
             offsets,
             light: false,
+            keep_pairs: true,
+            index: None,
         }
     }
 
@@ -1662,6 +1852,189 @@ mod tests {
         assert_eq!(out.floor, vec![FloorSample { cell: [0, 0, 0], state: STONE }]);
         // nearest first
         assert_eq!(out.blocks.first().map(|b| b.d[0].abs() + b.d[2].abs()), Some(1));
+    }
+
+    // --- plan 18: the pair rule -----------------------------------------------------------------
+
+    const LEFT: u16 = 10;
+    const RIGHT: u16 = 11;
+    const SINGLE: u16 = 12;
+
+    /// A chest-like pair along +x: `LEFT` at `p`, `RIGHT` at `p + x`, both stand alone as `SINGLE`.
+    fn pair_facts() -> StateFacts {
+        use crate::preview::form::Form;
+        let mut f = facts();
+        for s in [LEFT, RIGHT, SINGLE] {
+            f.record_preview(s, false, false);
+            f.record_renderable_interior(s, true);
+        }
+        let form = |o: [i8; 3]| Form { link: Some((o, Some(SINGLE))), ..Form::default() };
+        f.forms.record(LEFT, form([1, 0, 0]), false);
+        f.forms.record(RIGHT, form([-1, 0, 0]), false);
+        f
+    }
+
+    fn run_with(job: &mut InteriorJob, world: &World, f: &StateFacts) {
+        let mut cache = OcclusionCache::default();
+        while job.stage() == Stage::Read {
+            job.read(READ_UNIT, &mut |p| world.get(&p).copied().unwrap_or(0));
+        }
+        let mut guard = 0;
+        while !job.compute(f, &mut cache, 64) {
+            guard += 1;
+            assert!(guard < 10_000, "job does not terminate");
+        }
+    }
+
+    fn state_at(out: &JobOutput, d: [i32; 3]) -> Option<u16> {
+        out.blocks.iter().find(|b| b.d == d).map(|b| b.state)
+    }
+
+    /// The jar sits at `[0, 64, 0]`; offsets are relative to it.
+    fn at(d: [i32; 3]) -> [i32; 3] {
+        [d[0], d[1] + 64, d[2]]
+    }
+
+    #[test]
+    fn offset_index_maps_every_offset_and_nothing_else() {
+        let offsets = outside_offsets(4, 2, 1, 3);
+        let ix = OffsetIndex::new(&offsets);
+        for (i, o) in offsets.iter().enumerate() {
+            assert_eq!(ix.get(*o), Some(i));
+        }
+        assert_eq!(ix.get([100, 0, 0]), None);
+        assert_eq!(ix.get([-4, -4, -4]), None, "a corner of the box beyond the rounded radius");
+        assert!(OffsetIndex::new(&[]).is_empty());
+        let mut cache = OffsetCache::default();
+        assert!(Arc::ptr_eq(&cache.index(4, 2, 1, 3), &cache.index(4, 2, 1, 3)));
+    }
+
+    #[test]
+    fn a_pair_half_hidden_by_occlusion_is_promoted() {
+        let f = pair_facts();
+        let (l, r) = ([2, 1, 0], [3, 1, 0]);
+        let world: World = [(at(l), LEFT), (at(r), RIGHT)].into_iter().collect();
+        for keep in [true, false] {
+            let mut p = params(4, 4096, true);
+            p.keep_pairs = keep;
+            let ix = OffsetIndex::new(&p.offsets);
+            let mut visible = vec![false; p.offsets.len()];
+            if let Some(i) = ix.get(l) {
+                visible[i] = true; // the hand-made result: only the left half is seen
+            }
+            let mut job = InteriorJob::new(p, None);
+            job.set_visible(visible);
+            run_with(&mut job, &world, &f);
+            let out = job.finish();
+            assert_eq!(state_at(&out, l), Some(LEFT), "keep={keep}");
+            if keep {
+                assert_eq!(state_at(&out, r), Some(RIGHT), "the hidden half is drawn, as the pair");
+                assert_eq!(out.blocks.len(), 2);
+            } else {
+                assert_eq!(state_at(&out, r), None, "keep-pairs off: today's behaviour");
+                assert_eq!(out.blocks.len(), 1);
+            }
+        }
+    }
+
+    /// The layout of the bot scenario `preview_states_interior`: the lower half of a door is
+    /// walled in on every side but its top (the upper half); the real occlusion trace hides it,
+    /// the promotion draws it. A gold block walled in the same way stays hidden.
+    #[test]
+    fn a_walled_in_door_half_is_hidden_by_the_trace_and_promoted() {
+        const LOWER: u16 = 20;
+        const UPPER: u16 = 21;
+        const GOLD: u16 = 3;
+        use crate::preview::form::Form;
+        let mut f = facts();
+        for s in [LOWER, UPPER] {
+            f.record_preview(s, false, false);
+            f.record_renderable_interior(s, true);
+        }
+        f.record_preview(GOLD, true, true);
+        f.record_renderable_interior(GOLD, true);
+        f.forms.record(LOWER, Form { link: Some(([0, 1, 0], None)), ..Form::default() }, false);
+        f.forms.record(UPPER, Form { link: Some(([0, -1, 0], None)), ..Form::default() }, false);
+        let mut world = World::new();
+        for x in -7..=7 {
+            for z in -7..=7 {
+                world.insert(at([x, -1, z]), STONE);
+            }
+        }
+        world.insert(at([3, 0, 0]), LOWER);
+        world.insert(at([3, 1, 0]), UPPER);
+        world.insert(at([3, 0, 3]), GOLD);
+        for c in [[3, 0, 0], [3, 0, 3]] {
+            for n in [[-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1]] {
+                world.insert(at([c[0] + n[0], 0, c[2] + n[2]]), STONE);
+            }
+        }
+        for keep in [true, false] {
+            let mut p = params(6, 4096, true);
+            p.keep_pairs = keep;
+            let mut job = InteriorJob::new(p, None);
+            run_with(&mut job, &world, &f);
+            let out = job.finish();
+            assert_eq!(state_at(&out, [3, 1, 0]), Some(UPPER), "keep={keep}");
+            assert_eq!(state_at(&out, [3, 0, 3]), None, "the walled-in gold block is culled");
+            let lower = state_at(&out, [3, 0, 0]);
+            assert_eq!(lower, keep.then_some(LOWER), "keep={keep}");
+        }
+    }
+
+    #[test]
+    fn a_pair_cut_by_the_interior_cap_is_drawn_alone() {
+        let f = pair_facts();
+        let (l, r) = ([1, 0, 0], [2, 0, 0]);
+        let world: World = [(at(l), LEFT), (at(r), RIGHT)].into_iter().collect();
+        let mut job = InteriorJob::new(params(4, 1, false), None);
+        run_with(&mut job, &world, &f);
+        let out = job.finish();
+        assert!(out.truncated);
+        assert_eq!(out.blocks, vec![OutsideSample { d: l, state: SINGLE }]);
+        // Without the cap both are drawn as they are.
+        let mut job = InteriorJob::new(params(4, 4096, false), None);
+        run_with(&mut job, &world, &f);
+        let out = job.finish();
+        assert_eq!((state_at(&out, l), state_at(&out, r)), (Some(LEFT), Some(RIGHT)));
+        // keep-pairs off: the cut half stays a half.
+        let mut p = params(4, 1, false);
+        p.keep_pairs = false;
+        let mut job = InteriorJob::new(p, None);
+        run_with(&mut job, &world, &f);
+        assert_eq!(job.finish().blocks, vec![OutsideSample { d: l, state: LEFT }]);
+    }
+
+    #[test]
+    fn a_pair_at_the_radius_edge_is_drawn_alone_and_a_lone_half_as_it_is() {
+        let f = pair_facts();
+        // radius 3: [3, 0, 0] is sampled, [4, 0, 0] is not.
+        let edge = [3, 0, 0];
+        // A lone left half whose partner position holds stone (inside the radius).
+        let lone = [0, 0, -2];
+        let world: World =
+            [(at(edge), LEFT), (at([4, 0, 0]), RIGHT), (at(lone), LEFT), (at([1, 0, -2]), STONE)].into_iter().collect();
+        let mut job = InteriorJob::new(params(3, 4096, false), None);
+        run_with(&mut job, &world, &f);
+        let out = job.finish();
+        assert_eq!(state_at(&out, [4, 0, 0]), None);
+        assert_eq!(state_at(&out, edge), Some(SINGLE), "partner beyond the radius cannot be known");
+        assert_eq!(state_at(&out, lone), Some(LEFT), "no partner in the world: drawn as the world has it");
+    }
+
+    #[test]
+    fn a_pair_half_under_the_jar_is_a_stand_alone_floor() {
+        let f = pair_facts();
+        // The support block [0, -1, 0] is the left half; its partner [1, -1, 0] is an ordinary
+        // outside block.
+        let world: World = [(at([0, -1, 0]), LEFT), (at([1, -1, 0]), RIGHT)].into_iter().collect();
+        let mut job = InteriorJob::new(params(3, 4096, false), None);
+        run_with(&mut job, &world, &f);
+        let out = job.finish();
+        assert_eq!(out.floor, vec![FloorSample { cell: [0, 0, 0], state: SINGLE }]);
+        assert_eq!(state_at(&out, [1, -1, 0]), Some(SINGLE), "its partner is a skipped offset");
+        // The states list (the next job's early-exit baseline) keeps the world's states.
+        assert!(out.states.contains(&LEFT));
     }
 
     #[test]

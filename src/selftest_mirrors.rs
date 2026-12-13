@@ -325,6 +325,8 @@ pub fn check_scan_cost(server: &Server) -> Result<(), String> {
         occlusion: Some((15, 128)),
         offsets: Arc::clone(&offsets),
         light: false,
+        keep_pairs: true,
+        index: None,
     };
     let mut job = InteriorJob::new(params, None);
     let started = Instant::now();

@@ -212,7 +212,12 @@ pub const INVISIBLE_BLOCKS: [&str; 2] = ["light", "moving_piston"];
 /// A state the host does not know (`None`) is recorded as neither occluding nor drawn.
 pub fn ensure_preview_facts(states: &[u16]) -> u32 {
     let mut calls: u32 = 0;
-    for &state_id in states {
+    // A pair's stand-alone state is drawn in place of the state read (plan 18 §3.2), so its facts
+    // are recorded too: the work list grows by at most one state per linked state.
+    let mut work: Vec<u16> = states.to_vec();
+    let mut next = 0usize;
+    while let Some(&state_id) = work.get(next) {
+        next = next.saturating_add(1);
         if state_id == 0 {
             continue;
         }
@@ -247,6 +252,11 @@ pub fn ensure_preview_facts(states: &[u16]) -> u32 {
         // properties (cached string, else one more host call) and the host's liquid facts.
         let (form, form_calls) = derive_form(state_id, liquid);
         calls = calls.saturating_add(form_calls);
+        if let Some((_, Some(alone))) = form.link
+            && !work.contains(&alone)
+        {
+            work.push(alone);
+        }
         state::with_palette(|p| {
             p.facts.record_preview(state_id, occluding, renderable);
             p.facts.record_renderable_interior(state_id, renderable_interior);

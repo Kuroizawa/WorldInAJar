@@ -1,0 +1,84 @@
+# config: preview.interior.outside-radius=6
+# Plan 18 phase 3: the pair rule in the interior preview (the outside world seen from inside).
+#
+#   * a double chest in the open: both halves are drawn as the world has them;
+#   * a door whose lower half is walled in on every side but its top: the occlusion trace hides
+#     the lower half, the promotion draws it because the upper half is visible (a gold block
+#     walled in the same way stays hidden: the trace is on);
+#   * a double chest at the radius edge (outside radius 6): the half inside the radius is drawn
+#     as a single chest, the half outside is not drawn;
+#   * a double chest as the block under the jar: the floor display is a single chest and the
+#     other half (an ordinary outside block whose partner is the skipped support block) too.
+#
+# jar scale 32, door facing south. J = the jar block = anchor + (0, 0, -2); every block below is
+# given as an offset from J (command position = J + (0, 0, 2)).
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-9 ~-1 ~-11 ~9 ~-1 ~7 minecraft:stone
+wait 5t
+cmd fill ~-9 ~ ~-11 ~9 ~4 ~7 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+# open pair (-3,0,-3) left, (-3,0,-2) right: facing east, the left half's partner is south (+z)
+cmd setblock ~-3 ~ ~-5 minecraft:chest[facing=east,type=left]
+cmd setblock ~-3 ~ ~-4 minecraft:chest[facing=east,type=right]
+wait 3t
+# radius edge (0,0,-6) left, (0,0,-7) right: facing west, the partner is north (-z)
+cmd setblock ~ ~ ~-8 minecraft:chest[facing=west,type=left]
+cmd setblock ~ ~ ~-9 minecraft:chest[facing=west,type=right]
+wait 3t
+# the walled-in door at (3,0,0) / (3,1,0) and the walled-in gold block at (3,0,3)
+cmd setblock ~2 ~ ~-2 minecraft:stone
+cmd setblock ~4 ~ ~-2 minecraft:stone
+cmd setblock ~3 ~ ~-3 minecraft:stone
+cmd setblock ~3 ~ ~-1 minecraft:stone
+cmd setblock ~2 ~ ~1 minecraft:stone
+cmd setblock ~4 ~ ~1 minecraft:stone
+cmd setblock ~3 ~ ~ minecraft:stone
+cmd setblock ~3 ~ ~2 minecraft:stone
+wait 5t
+cmd setblock ~3 ~ ~-2 minecraft:oak_door[facing=west,half=lower]
+cmd setblock ~3 ~1 ~-2 minecraft:oak_door[facing=west,half=upper]
+cmd setblock ~3 ~ ~1 minecraft:gold_block
+wait 10t
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 10t
+# the support block (0,-1,0) becomes the left half of a pair facing south; its partner is west
+cmd setblock ~ ~-1 ~-2 minecraft:chest[facing=south,type=left]
+cmd setblock ~-1 ~-1 ~-2 minecraft:chest[facing=south,type=right]
+wait 10t
+expect_block ~0 ~ ~-2 glass
+
+# --- in
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 10t
+expect_display_block nether_portal == 1 5s
+expect_display_block stone >= 20 5s
+wait 2s
+# the open pair, as the world has it
+expect_display_state chest[facing=east,type=left] == 1
+expect_display_state chest[facing=east,type=right] == 1
+# the walled-in lower half is promoted; the walled-in gold block stays culled
+expect_display_state oak_door[half=upper] == 1
+expect_display_state oak_door[half=lower] == 1
+expect_display_block gold_block == 0
+# the radius edge: the inner half stands alone, the outer half is not drawn
+expect_display_state chest[facing=west,type=single] == 1
+expect_display_state chest[facing=west,type=left] == 0
+expect_display_state chest[facing=west,type=right] == 0
+# the floor and its partner: both single
+expect_display_state chest[facing=south,type=single] == 2
+expect_display_state chest[facing=south,type=left] == 0
+expect_display_state chest[facing=south,type=right] == 0
+expect_display_block chest == 5

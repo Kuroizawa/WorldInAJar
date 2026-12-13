@@ -764,6 +764,8 @@ mod tests {
             occlusion: occlusion.then_some((15, 128)),
             offsets,
             light: false,
+            keep_pairs: true,
+            index: None,
         }
     }
 

@@ -806,11 +806,13 @@ pub(super) fn make_params(
     min_y: i32,
 ) -> JobParams {
     let radius = cfg.preview.interior.outside_radius;
-    let (offsets, key) = state::with_preview(|p| {
-        let offsets = p.interior.offsets.get(radius, assembly.width(), assembly.height(), assembly.depth());
-        (offsets, occlusion_key(world_name, origin, radius, scale, assembly))
+    let (offsets, index, key) = state::with_preview(|p| {
+        let (w, h, d) = (assembly.width(), assembly.height(), assembly.depth());
+        let offsets = p.interior.offsets.get(radius, w, h, d);
+        let index = cfg.preview.blocks.keep_pairs.then(|| p.interior.offsets.index(radius, w, h, d));
+        (offsets, index, occlusion_key(world_name, origin, radius, scale, assembly))
     })
-    .unwrap_or_else(|| (Arc::from(Vec::new()), 0));
+    .unwrap_or_else(|| (Arc::from(Vec::new()), None, 0));
     let occ = &cfg.preview.interior.occlusion;
     JobParams {
         assembly: assembly.clone(),
@@ -824,6 +826,8 @@ pub(super) fn make_params(
         offsets,
         key,
         light: cfg.preview.lighting.mode == LightingMode::Real,
+        keep_pairs: cfg.preview.blocks.keep_pairs,
+        index,
     }
 }
 
