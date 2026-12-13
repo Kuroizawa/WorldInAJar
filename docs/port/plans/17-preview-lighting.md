@@ -343,3 +343,54 @@ cube `x` from line `x` to line `x+1`.
 | Portal face display | Unchanged (its own transform, 0.2–0.6 from the door plane, scale 1). | run: `preview_exterior` (portal positions) |
 | Non-cubic scales | The scale is one integer per jar; all three axes use the same function. | code |
 | Proof on the wire | Edge `(1 - 0.001)/32` = 0.0312188 for all 28 cubes (tolerance 2e-5, Java's 0.03025 fails it), gold and emerald two cubes apart = exactly two edges (0.0624375, tolerance 3e-5; Java 0.0625). | run: `preview_exterior` 51/51 |
+
+### 8.9 Nobody arrives inside a block (added phase)
+
+Pure search in `wiaj-core/src/arrival.rs` (`find` over an abstract `Blocks` source), glue in
+`src/interior/arrival.rs` (snapshot source, live source, outside-cache source), used by
+`policy::teleport` (every plugin teleport of a player not in spectator mode), by the entries
+(`service::entry_point`), the exits (`service::exit_point`), the session restore, the spectator
+return, the respawn target, mobs (`transfer::mobs::destination`) and items
+(`transfer::items::deliver_drop`).
+
+**Every way something is placed in or out of a jar** (read from the code at `d16d8ae`):
+
+| Way | Point used before | Could land in a block | Now |
+|---|---|---|---|
+| Portal right-click entry (`interior::enter`) | `entry_location`: on the door column's centre line, 1.5 inside the door wall, feet 0.1 above the floor | yes (a build by the door) | search from that point; nothing free: refused with "There is no free place to stand in this jar." |
+| Walk-in (`transfer.players`) | `inside_destination`: 0.55 inside the door wall, floor + 0.05 | yes | the same `entry_point`; nothing free: not entered, the message at most once per transfer cooldown |
+| `/jar admin enter` (`force_enter`) | `entry_location` | yes | search; nothing free: the entry point as before, with a warning (the admin may have come to clear the jar) |
+| Rejoin restore (relog, crash, server stop) | session position if inside the cell, else `entry_location` | yes (built over meanwhile) | search from it; nothing free: as before, with a warning |
+| Return from a teleport allowed world, isolation bounce, void rescue, combine relocation | session position / same spot in the new cell | yes | through `policy::teleport` |
+| Respawn inside a jar (spawn-location event and the corrective teleport) | bed point inside the jar, else `entry_location` | yes | search in `respawn_target`, so both computations agree |
+| Spectator start (inspect, follow, carrier follow) | camera positions | no: the player is in spectator mode (no collision) | unchanged (`policy::teleport` skips spectator-mode players) |
+| Spectator end (`restore_with`) | the saved spot inside the jar, else the fallback outside | yes | searched explicitly (the player is still in spectator mode during that teleport, the mode is restored after it) |
+| `/jar exit`, right-click on the exit wall | `exit_location`: 1.5 out of the door block's centre, feet + 0.2 (the clogged check reads only the feet block) | yes (a block at head height, a slab, lava) | `exit_point`: search around it; nothing free: "The jar door is clogged." |
+| Walk-out | `outside_destination` | yes | `exit_point`; nothing free: stays inside |
+| `/jar admin exit`, teleport redirect, foreign arrival | `real_world_anchor`: top centre of the jar, or the carrier | yes (a block on the jar) | through `policy::teleport` |
+| Destroyed jar eviction, stranding at the fallback | `exit_location` / fallback | yes | through `policy::teleport` |
+| Stray return, default spawn | world spawn | rarely | through `policy::teleport` |
+| Recall, `/jar back` | move the jar item, never a player | n/a | n/a |
+| Mobs through a portal | `inside_destination` / `outside_destination` with the mob's width | yes (suffocation) | search with the mob's own width and height; nothing free: the mob does not go through |
+| Items through a portal (`deliver_drop`) | door + 0.4 inside / the outside destination | yes | search with a 0.25 box and no floor needed; nothing free: as before |
+| Selftest park (raw `player.teleport`) | test tool | n/a | unchanged |
+
+| Question | Decision | Proof |
+|---|---|---|
+| Suitable | The body's box (player 0.6 x 1.8; a mob's own size; an item 0.25) overlaps no collision box of any block (the server's collision shapes per state: slabs, carpets, snow layers, open trapdoors, fences 1.5 high, doors, all by shape, no name list); every block it touches is inside the jar's room (`CellGeo::contains_block`: never the barrier, never another cell) or, outside, within 3 blocks of the point; no touched block (box grown by 0.01, for a cactus) and no block stood on is a hazard; with a floor (players, mobs) a collision top at most 1 block under the feet (the barrier floor is the room's floor). | unit tests `a_free_intended_point_is_kept`, `a_slab_floor_is_stood_on` (slab, fence, carpet), `hazards_are_avoided_and_the_list_is_small`, `unknown_blocks_and_the_room_bounds_are_respected` |
+| Hazards | The server gives no "hurts" property; the list is small and tested: lava (and lava cauldron), fire, soul fire, lit campfires, magma, cactus, sweet berry bush, powder snow, wither rose, nether and end portals, end gateway. Water (and waterlogged blocks) is fine: a flooded room is entered in water, as before. | unit |
+| A one-block crawl space, a room full of water | Refused / accepted. | unit `a_one_block_crawl_space_is_refused`, `a_room_full_of_water_is_entered_in_water` |
+| Search order | The intended point if suitable (a free room changes nothing: every scenario keeps its positions). Else column centres in Chebyshev rings around the start column (a square spiral from the centre), every collision surface of a column as a candidate (feet 0.01 above it). Metric `dx² + dz² + dy²` (column offset in blocks, feet height difference); the search stops when a ring cannot beat the best (`r² > best`). Ties: higher feet (on a build rather than under it), then `dx² + dz²`, then the angle from +x. Deterministic. | unit `the_search_is_deterministic_and_nearest_first`, `only_a_single_free_column`, `a_free_spot_only_above_or_only_below` |
+| Start point per way | The point each way used before (table above): for the portal it is just inside the door facing inward, so the spiral finds the free spot nearest the door, not the centre; for the admin entry and a restore it is the entry point / the remembered spot. | code; run `safe_arrival` |
+| Cost | Inside: the jar's snapshot (plugin memory), no host call per block; block shapes from `get-block-state-by-id` once per state id for the life of the plugin; at most 20 000 lookups per search (a free spot is usually found in the first ring: a few dozen). Outside: live `get-block-state` (the shapes come with it), at most 96 per search; with the chunk not loaded, the jar's outside cache (plugin memory, the 20 000 bound). | unit `the_budget_bounds_a_fully_solid_large_room` (a fully solid 144 x 16 x 144 room stops at the budget with `exhausted`, reads ≤ 20 000) |
+| Budget ends | The best candidate found so far; none: like "nothing free" (with "within the search budget" in the log). A spot beyond ~16 blocks from the door of a fully built-over giant jar is not looked for. | unit |
+| Nothing free at all | Ordinary entries are refused with a message (the player stays outside, nothing is lost); the admin entry and every move that cannot be refused (restore, return, respawn, rescue, relocation, eviction) use the intended point as before, with a warning; an exit counts as a clogged door. No block is ever changed. | run `safe_arrival` (portal refused, admin entry on the entry point) |
+| Snapshot stale | Where a chunk of the room is loaded **and** materialized (somebody is inside), the blocks the chosen body touches are read live once; a difference (a block placed since the last scan) goes back into the search (at most 4 rounds). Unloaded chunks: the snapshot is what they will be built from. | code |
+| Outside chunk not loaded | The player is usually inside the jar, so the outside chunks are unloaded and live reads return air: the jar's outside cache (the copy the view of the outside is drawn from, refreshed by every entry and block change while loaded) is read instead; no cache: unchecked, as before. | run `safe_arrival` step 3 (log "checking against the outside cache") |
+| A block placed between the check and the teleport | The teleport is detached and runs within the tick; the remaining window is accepted. | code |
+| Several players in the same tick | They may share a spot (players do not collide). | code |
+| Riding / with passengers | The player's own box; mobs with a vehicle or passengers never go through a portal (unchanged rule). | code |
+| View direction | The intended yaw and pitch are kept. | run (positions only) |
+| Guards | Inside, candidates are only in the same jar's room, so the isolation guard resolves the same jar; the box never crosses the door plane (the walk-through transfer needs a crossing). Outside, within 3 blocks of the door point, never in the interior world. | run `safe_arrival`, regressions |
+| Combined jars | The room is the jar's own assembly; the joints are open, other cells are walls. | code (`contains_block`) |
+| A jar standing in the air | The exit first looks for a spot with a floor; with no floor within reach it accepts a fall (as before) rather than locking the player in. | code |

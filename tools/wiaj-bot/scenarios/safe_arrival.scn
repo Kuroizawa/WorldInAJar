@@ -1,0 +1,138 @@
+# config: jar.scale=8
+# Plan 17: nobody arrives inside a block.
+#
+#   1. A jar (scale 8, door facing south). Enter, note the arrival point A, leave: both points are
+#      free and kept exactly (A is 1.5 blocks inside the door, on the door column's centre line).
+#   2. Inside, fill the blocks of A (2 wide on x, 2 high) with stone, leave, enter again: the bot
+#      arrives at the nearest free spot (one column further on +x, the first of the ring) and takes
+#      no damage.
+#   3. Outside, a stone block at head height on the exit point: `/jar exit` puts the bot half a
+#      block further out (the centre of the free one of the two columns the point touches), on
+#      the ground, without damage. The outside chunks are not loaded while the bot is inside: the
+#      check reads the jar's outside cache.
+#   4. The whole room filled with stone: the portal refuses the entry with a message; an admin
+#      entry still lands on A (as before; the admin came to clear the jar).
+#
+# jar J = anchor + (0, 0, -2) (the anchor is the block the bot joined in). Exit point = door block
+# centre + 1.5 out = J + (0.5, 0.2, 2.0) = anchor + (0.5, 0.2, 0): on the edge between the blocks
+# anchor + (0, 0, -1) and anchor + (0, 0, 0).
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~6 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~6 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+wait 3t
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 10t
+
+# --- 1. free points are kept exactly
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+save_pos a
+cmd jar admin info
+capture_chat jar_id "Id: "
+cmd jar exit
+expect_world_change
+wait 15t
+expect_near ~0.5 ~0.2 ~0 0.05
+
+# --- 2. the arrival point built over: inside, step 3 blocks back and fill A's blocks
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+expect_near $a 0.05
+move $a
+wait 2t
+walk $a:0,0,-3 0.2
+wait 5t
+# the bot stands at A - 3 on z: A's blocks are x -1..0, z +3, y 0..1 from here
+cmd fill ~-1 ~ ~3 ~0 ~1 ~3 minecraft:stone
+wait 1s
+mark entry2
+cmd jar exit
+expect_world_change
+wait 20t
+use_on ~0 ~ ~-2 south
+expect_world_change
+expect_log "is blocked; arriving at" 5s
+wait 15t
+# one column on +x: A is on the block edge x = 4.0 of the room, the free column centre is 5.5
+expect_near $a:1.5,-0.09,0 0.15
+expect_far $a 1.2
+wait 2s
+expect_health 20
+
+# --- 3. outside: stone at head height on the exit point
+cmd jar exit
+expect_world_change
+wait 15t
+expect_near ~0.5 ~0.2 ~0 0.05
+move ~3.5 ~ ~0.5
+wait 3t
+cmd setblock ~-3 ~1 ~-1 minecraft:stone
+wait 5t
+move ~0.5 ~ ~0.5
+wait 3t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+mark exit3
+cmd jar exit
+expect_world_change
+expect_log "is blocked; arriving at" 5s
+wait 15t
+# the start column (z = anchor) is free: its centre, feet on the ground (y + 0.01)
+expect_near ~0.5 ~0.01 ~0.5 0.15
+wait 2s
+expect_health 20
+
+# --- 4. the whole room filled: no entry through the portal, the admin entry lands on A
+move ~0.5 ~ ~0.5
+wait 3t
+cmd gamemode creative
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+# arrived next to A again (A's blocks are still stone): x +1.5 from A
+expect_near $a:1.5,-0.09,0 0.15
+# the room is x -5..2, z -6..1, y 0..7 from here
+cmd fill ~-5 ~ ~-6 ~2 ~7 ~1 minecraft:stone
+wait 1s
+cmd jar exit
+expect_world_change
+wait 20t
+cmd gamemode survival
+move ~0.5 ~ ~0.5
+wait 3t
+mark full
+use_on ~0 ~ ~-2 south
+expect_chat "There is no free place to stand in this jar."
+expect_no_world_change 2s
+expect_log "no free place to stand"
+expect_health 20
+cmd gamemode creative
+mark admin
+cmd jar admin enter {jar_id}
+expect_world_change
+expect_log "no free place to stand" 5s
+wait 15t
+expect_near $a 0.05
+# clean up: the room empty again, out
+cmd fill ~-4 ~ ~-6 ~3 ~7 ~1 minecraft:air
+wait 1s
+cmd jar exit
+expect_world_change
+wait 10t
+expect_connected 1s

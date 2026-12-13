@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use pumpkin_plugin_api::events::{EventHandler, EventPriority, PlayerJoinEvent, PlayerLeaveEvent};
 use pumpkin_plugin_api::world::BlockPos;
 use pumpkin_plugin_api::{Context, Player, Server};
-use tracing::warn;
+use tracing::{debug, warn};
 use wiaj_core::doorway::{Aabb, DoorwayCollision};
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::interior_geo::{CellGeo, DoorInfo};
@@ -51,7 +51,7 @@ pub async fn enter(server: &Server, player: &Player, jar: &JarRecord) -> bool {
     if !jar.has_portal() {
         return false;
     }
-    enter_inner(server, player, jar).await
+    enter_inner(server, player, jar, false).await
 }
 
 /// The jar's last anchor in the real world: the spot in front of its door, or (a jar without a
@@ -72,10 +72,38 @@ fn note_fallback(sessions: &mut Sessions, player: PlayerId, jar: &JarRecord) {
 /// Admin entry into `jar`, working without a portal and regardless of clogging (spec02 §3.9.2,
 /// Plan 03 C2).
 pub async fn force_enter(server: &Server, player: &Player, jar: &JarRecord) -> bool {
-    enter_inner(server, player, jar).await
+    enter_inner(server, player, jar, true).await
 }
 
-async fn enter_inner(server: &Server, player: &Player, jar: &JarRecord) -> bool {
+/// Plan 17: the arrival point of an entry. A blocked entry point moves to the nearest free spot
+/// of the room; with no free spot at all an ordinary entry is refused with
+/// [`msg::NO_ROOM_INSIDE`] (`None`), an admin entry (`forced`) lands on the entry point as before
+/// (the admin may have come to clear the jar).
+pub fn entry_point(server: &Server, player: &Player, jar: &JarRecord, intended: [f64; 3], forced: bool) -> Option<[f64; 3]> {
+    use super::arrival::Place;
+    match super::arrival::in_jar(server, jar, intended, &wiaj_core::arrival::Body::PLAYER) {
+        Place::Keep => Some(intended),
+        Place::Move(p) => {
+            debug!("entry into jar {}: {intended:?} is blocked; arriving at {p:?}", jar.id());
+            Some(p)
+        }
+        Place::Nowhere { exhausted } => {
+            warn!(
+                "entry into jar {}: no free place to stand{}",
+                jar.id(),
+                if exhausted { " within the search budget" } else { "" }
+            );
+            if forced {
+                Some(intended)
+            } else {
+                text::send_player(player, msg::NO_ROOM_INSIDE);
+                None
+            }
+        }
+    }
+}
+
+async fn enter_inner(server: &Server, player: &Player, jar: &JarRecord, forced: bool) -> bool {
     if !world::ready() || crate::hooks::is_reserved(jar.id()) {
         return false;
     }
@@ -99,7 +127,9 @@ async fn enter_inner(server: &Server, player: &Player, jar: &JarRecord) -> bool 
 
     let player_id = state::player_id_from_uuid(player.get_id());
     let now = state::current_tick();
-    let target_pos = [dest[0], dest[1], dest[2]];
+    let Some(target_pos) = entry_point(server, player, jar, [dest[0], dest[1], dest[2]], forced) else {
+        return false;
+    };
     let target_yaw = dest[3] as f32;
     let target_pitch = dest[4] as f32;
 
@@ -123,7 +153,7 @@ async fn enter_inner(server: &Server, player: &Player, jar: &JarRecord) -> bool 
     crate::hooks::preview::entering(server, jar);
 
     let interior_world = world::world_name();
-    if !policy::teleport(
+    if !policy::teleport_exact(
         server,
         player,
         &interior_world,
@@ -155,12 +185,17 @@ pub async fn exit(server: &Server, player: &Player) -> ExitResult {
     let Some(dest) = CellGeo::exit_location(&jar) else {
         return ExitResult::Clogged;
     };
+    // Plan 17: the spot in front of the door may be built over (a block at head height, a slab,
+    // lava): the nearest free spot within a few blocks, else the door counts as clogged.
+    let Some(dest) = exit_point(server, &jar, [dest[0], dest[1], dest[2]]) else {
+        return ExitResult::Clogged;
+    };
 
-    if !policy::teleport(
+    if !policy::teleport_exact(
         server,
         player,
         jar.world(),
-        [dest[0], dest[1], dest[2]],
+        dest,
         0.0,
         0.0,
     ).await {
@@ -171,6 +206,34 @@ pub async fn exit(server: &Server, player: &Player) -> ExitResult {
     forget(player);
     maybe_finalize_if_empty(server, jar.id(), jar.cell());
     ExitResult::Exited
+}
+
+/// Plan 17: where a player leaving `jar` through its door arrives: `intended` (the spot in front of
+/// the door) when it is free, else the nearest free spot around it, `None` when there is none.
+pub fn exit_point(server: &Server, jar: &JarRecord, intended: [f64; 3]) -> Option<[f64; 3]> {
+    use super::arrival::Place;
+    let player = wiaj_core::arrival::Body::PLAYER;
+    let mut place = super::arrival::outside_of_jar(server, jar, intended, &player);
+    if matches!(place, Place::Nowhere { .. }) {
+        // A jar standing high in the air has no floor in reach: leaving it means a fall, as it
+        // always did; only a spot the body does not fit is refused.
+        let falling = wiaj_core::arrival::Body {
+            needs_support: false,
+            ..player
+        };
+        place = super::arrival::outside_of_jar(server, jar, intended, &falling);
+    }
+    match place {
+        Place::Keep => Some(intended),
+        Place::Move(p) => {
+            debug!("exit from jar {}: {intended:?} is blocked; arriving at {p:?}", jar.id());
+            Some(p)
+        }
+        Place::Nowhere { .. } => {
+            debug!("exit from jar {}: no free place in front of the door", jar.id());
+            None
+        }
+    }
 }
 
 /// Whether `player` is inside a jar that is being combined / detached right now: their session
@@ -933,6 +996,8 @@ pub async fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) 
             let entry = geo.entry_location(DoorInfo::from_record(&jar), session.yaw, session.pitch);
             ([entry[0], entry[1], entry[2]], entry[3] as f32, entry[4] as f32)
         };
+    // Plan 17: the spot may have been built over while the player was away.
+    let target_pos = super::arrival::in_jar(server, &jar, target_pos, &wiaj_core::arrival::Body::PLAYER).or_intended(target_pos);
 
     let now = state::current_tick();
     state::with_sessions(|sessions| {
@@ -949,7 +1014,7 @@ pub async fn restore_session(server: &Server, player_id: PlayerId, attempt: u8) 
         );
     });
 
-    if !policy::teleport(
+    if !policy::teleport_exact(
         server,
         &player,
         &interior_world,

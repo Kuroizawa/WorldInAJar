@@ -58,6 +58,12 @@ use crate::{deferred, drop as item_drop, hooks, items};
 pub const ITEM_WIDTH: f64 = 0.25;
 /// Height of an item entity (vanilla `0.25`).
 pub const ITEM_HEIGHT: f64 = 0.25;
+/// The body of an item entity for the arrival check (plan 17).
+const ITEM_BODY: wiaj_core::arrival::Body = wiaj_core::arrival::Body {
+    half_width: ITEM_WIDTH / 2.0,
+    height: ITEM_HEIGHT,
+    needs_support: false,
+};
 /// An exterior door is searched while an online player in its world is within this distance
 /// (blocks) of its scan box: item entities only move in chunks a player keeps loaded.
 pub const PLAYER_RADIUS: f64 = 128.0;
@@ -601,6 +607,9 @@ pub async fn deliver_drop(
     jar: Option<JarId>,
     now: u64,
 ) -> bool {
+    // Plan 17: an item dropped through a portal into a block moves to the nearest free spot (it
+    // needs no floor); nothing free: dropped where it was meant to go, as before.
+    let pos = crate::interior::arrival::settle_or_keep(server, world_name, pos, &ITEM_BODY, "item through a portal");
     // The persisted fallback is prepared **before** the stack is handed to the host: a
     // failure after that point must still not lose it. (Re-serialization is only used for this
     // persisted path; the live path keeps the original components.)

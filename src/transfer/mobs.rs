@@ -54,6 +54,7 @@ use wiaj_core::transfer::{
     inside_destination, outside_destination, synthetic_previous,
 };
 
+use crate::interior::arrival::Place;
 use crate::interior::world;
 use crate::state::{self, PlayerSnapshot};
 use crate::tick::{self, Budget};
@@ -928,6 +929,16 @@ async fn transfer_mob(
     ok
 }
 
+/// The body of a mob for the arrival check (plan 17): its own width and height.
+fn mob_body(entity: &Entity, width: f64) -> wiaj_core::arrival::Body {
+    let height = f64::from(entity.get_height());
+    wiaj_core::arrival::Body {
+        half_width: width / 2.0,
+        height: if height.is_finite() && height > 0.0 { height } else { 1.0 },
+        needs_support: true,
+    }
+}
+
 /// The destination of a mob going through `door` (spec03 §B.7 / §B.8 living branches).
 fn destination(server: &Server, entity: &Entity, door: &Door, width: f64, stats: &mut PhaseStats) -> Option<Dest> {
     let (yaw, pitch) = (entity.get_yaw(), entity.get_pitch());
@@ -940,6 +951,14 @@ fn destination(server: &Server, entity: &Entity, door: &Door, width: f64, stats:
             let rec = state::with_repo(|r| r.by_id(*jar).cloned()).flatten()?;
             let d = interior_door_of(&rec)?;
             let pos = inside_destination(&d, Some(width), true)?;
+            // Plan 17: never into a block; a jar without room for the mob is not entered.
+            stats.calls(2);
+            let body = mob_body(entity, width);
+            let pos = match crate::interior::arrival::in_jar(server, &rec, pos, &body) {
+                Place::Keep => pos,
+                Place::Move(p) => p,
+                Place::Nowhere { .. } => return None,
+            };
             Some(Dest {
                 world: world::world_name(),
                 pos,
@@ -954,6 +973,13 @@ fn destination(server: &Server, entity: &Entity, door: &Door, width: f64, stats:
                 let pos = outside_destination(face, block, width, true)?;
                 stats.calls(1);
                 crate::worlds::by_key(server, rec.world())?;
+                // Plan 17: the nearest free spot in front of the door; none: the mob stays.
+                stats.calls(5);
+                let pos = match crate::interior::arrival::outside_of_jar(server, &rec, pos, &mob_body(entity, width)) {
+                    Place::Keep => pos,
+                    Place::Move(p) => p,
+                    Place::Nowhere { .. } => return None,
+                };
                 return Some(Dest {
                     world: rec.world().to_owned(),
                     pos,

@@ -356,6 +356,13 @@ async fn transfer_inside(
     let Some(player) = server.get_player_by_uuid(state::uuid_from_player_id(snap.id)) else {
         return;
     };
+    // Plan 17: a built-over arrival spot moves to the nearest free one; a jar without any is not
+    // entered (the message once per cooldown).
+    stats.host_calls = stats.host_calls.saturating_add(1);
+    let Some(dest) = interior::service::entry_point(server, &player, &rec, dest, false) else {
+        state::with_transfer(|t| t.cooldowns.mark(snap.id, now));
+        return;
+    };
     let velocity = velocity.or_else(|| read_velocity_of(&player, stats));
 
     // Session first, with a pending window (the teleport is detached): like `enter`.
@@ -376,7 +383,7 @@ async fn transfer_inside(
     let interior_world = world::world_name();
     // `policy::teleport`: get_world_by_name + get_id + teleport.
     stats.host_calls = stats.host_calls.saturating_add(TELEPORT_CALLS);
-    if !policy::teleport(server, &player, &interior_world, dest, snap.yaw, snap.pitch).await {
+    if !policy::teleport_exact(server, &player, &interior_world, dest, snap.yaw, snap.pitch).await {
         state::with_sessions(|s| {
             s.remove(snap.id);
         });
@@ -418,6 +425,12 @@ async fn transfer_outside(
             warn!("walk-through exit of jar {jar_id}: the jar's outside world is not loaded");
             return;
         }
+        // Plan 17: the nearest free spot in front of the door; none: the door is clogged.
+        stats.host_calls = stats.host_calls.saturating_add(4);
+        let Some(dest) = interior::service::exit_point(server, &rec, dest) else {
+            state::with_transfer(|t| t.cooldowns.mark(snap.id, now));
+            return;
+        };
         (rec.world().to_owned(), dest, snap.yaw, snap.pitch)
     } else {
         // A carried jar has no door to walk out of. Java threw the player out next to the carrier
@@ -441,7 +454,7 @@ async fn transfer_outside(
         return;
     }
     stats.host_calls = stats.host_calls.saturating_add(TELEPORT_CALLS);
-    if !policy::teleport(server, &player, &world_name, dest, yaw, pitch).await {
+    if !policy::teleport_exact(server, &player, &world_name, dest, yaw, pitch).await {
         return;
     }
     finish_transfer(snap.id, velocity, now, stats);

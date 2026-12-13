@@ -4,6 +4,7 @@
 //! cross-world teleport API, which can deadlock when a teleport triggers our own chunk generator.
 
 use pumpkin_plugin_api::{Player, Server};
+use wiaj_core::arrival::Body;
 use wiaj_core::ids::PlayerId;
 
 use crate::state;
@@ -14,12 +15,35 @@ const IN_FLIGHT_EXPIRY_TICKS: u64 = 40;
 /// Minimum age (ticks) of an in-flight marker before an observed arrival may clear it.
 const ARRIVAL_CLEAR_MIN_AGE_TICKS: u64 = 3;
 
-/// Performs a plugin-authorized teleport to `world_name` at `pos` with `(yaw, pitch)`.
+/// Performs a plugin-authorized teleport to `world_name` near `pos` with `(yaw, pitch)`.
+///
+/// Plan 17: the point is checked first (`interior::arrival::settle_or_keep`): when the player
+/// would stand inside a block, in lava or in the air, the nearest suitable point is used instead
+/// (inside the same jar's room for an interior point, within a few blocks outside). A player in
+/// spectator mode has no collision and is moved to `pos` as it is.
 ///
 /// Marks the player in `in_flight_teleports` before teleporting so later isolation guards can
 /// allow the move, and clears the marker either when arrival is observed or 40 ticks later.
 /// Returns `false` if `world_name` is not loaded.
 pub async fn teleport(
+    server: &Server,
+    player: &Player,
+    world_name: &str,
+    pos: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+) -> bool {
+    let pos = if matches!(player.get_gamemode(), pumpkin_plugin_api::common::GameMode::Spectator) {
+        pos
+    } else {
+        crate::interior::arrival::settle_or_keep(server, world_name, pos, &Body::PLAYER, "teleport")
+    };
+    teleport_exact(server, player, world_name, pos, yaw, pitch).await
+}
+
+/// [`teleport`] to exactly `pos`, without the arrival check: for points that were settled
+/// already (entries, restores) and for spectator moves.
+pub async fn teleport_exact(
     server: &Server,
     player: &Player,
     world_name: &str,

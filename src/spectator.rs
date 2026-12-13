@@ -638,6 +638,16 @@ pub async fn restore_with(server: &Server, pid: PlayerId, recovery: &SpectatorRe
     } else {
         return false;
     };
+    // Plan 17: the return point may have been built over meanwhile (the player is still in
+    // spectator mode here, so `policy::teleport` would not check it).
+    let mut destination = destination;
+    destination.pos = crate::interior::arrival::settle_or_keep(
+        server,
+        &destination.world,
+        destination.pos,
+        &wiaj_core::arrival::Body::PLAYER,
+        "spectator return",
+    );
     // 3. `setSpectatorTarget(null)`.
     if matches!(player.get_gamemode(), ApiGameMode::Spectator) {
         player.reset_camera();
@@ -652,7 +662,7 @@ pub async fn restore_with(server: &Server, pid: PlayerId, recovery: &SpectatorRe
         set_pending_session(pid, j, destination.pos, destination.yaw, destination.pitch);
     }
     // 4.
-    if !policy::teleport(
+    if !policy::teleport_exact(
         server,
         &player,
         &destination.world,

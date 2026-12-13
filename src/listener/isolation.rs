@@ -423,26 +423,31 @@ fn is_respawning(pid: PlayerId) -> bool {
 
 /// Where a player who died in `jar` respawns: the saved bed point when it is still inside the
 /// jar, else the jar's entry location (spec03 §A.18 steps 5-6). Returns `(pos, yaw, pitch)`.
-fn respawn_target(jar: JarId, yaw: f32, pitch: f32) -> Option<([f64; 3], f32, f32)> {
+///
+/// Plan 17: a point that was built over moves to the nearest free spot of the room (both callers
+/// get the same answer, so the corrective check compares like with like).
+fn respawn_target(server: &Server, jar: JarId, yaw: f32, pitch: f32) -> Option<([f64; 3], f32, f32)> {
     let layout = world::active_layout();
-    state::with_repo(|r| {
+    let (rec, target) = state::with_repo(|r| {
         let rec = r.by_id(jar)?;
         let geo = CellGeo::from_record_with_layout(rec, layout.stride, layout.gap, layout.base_y);
         if let Some(point) = rec.respawn()
             && geo.contains(point.x(), point.y(), point.z())
         {
-            return Some((point.position(), point.yaw(), 0.0));
+            return Some((rec.clone(), (point.position(), point.yaw(), 0.0)));
         }
         let e = geo.entry_location(DoorInfo::from_record(rec), yaw, pitch);
-        Some(([e[0], e[1], e[2]], e[3] as f32, e[4] as f32))
+        Some((rec.clone(), ([e[0], e[1], e[2]], e[3] as f32, e[4] as f32)))
     })
-    .flatten()
+    .flatten()?;
+    let pos = interior::arrival::in_jar(server, &rec, target.0, &wiaj_core::arrival::Body::PLAYER).or_intended(target.0);
+    Some((pos, target.1, target.2))
 }
 
 struct RespawnHandler;
 
 impl EventHandler<PlayerSpawnLocationEvent> for RespawnHandler {
-    async fn handle(&self, _server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerSpawnLocationEvent>) {
+    async fn handle(&self, server: Server, wiaj_event: pumpkin_plugin_api::events::EventRef<'_, PlayerSpawnLocationEvent>) {
         let Ok(mut event) = wiaj_event.get() else { return };
         let wiaj_out: PlayerSpawnLocationEvent = async move {
         let pid = pid_of(&event.player);
@@ -453,7 +458,7 @@ impl EventHandler<PlayerSpawnLocationEvent> for RespawnHandler {
         let until = state::current_tick().saturating_add(RESPAWN_MARKER_TICKS);
         let enabled = state::config().isolation.respawns;
         let target = if enabled {
-            respawn_target(jar, event.player.get_yaw(), event.player.get_pitch())
+            respawn_target(&server, jar, event.player.get_yaw(), event.player.get_pitch())
         } else {
             None
         };
@@ -518,7 +523,7 @@ pub async fn run_respawn_inside_jar(server: &Server, pid: PlayerId, jar: Option<
     };
     let yaw = player.get_yaw();
     let pitch = player.get_pitch();
-    let Some((target, tyaw, tpitch)) = respawn_target(jar_id, yaw, pitch) else {
+    let Some((target, tyaw, tpitch)) = respawn_target(server, jar_id, yaw, pitch) else {
         if in_interior {
             interior::forget(&player);
             send_to_default_spawn(server, &player).await;
@@ -545,7 +550,7 @@ pub async fn run_respawn_inside_jar(server: &Server, pid: PlayerId, jar: Option<
     });
     if !near {
         debug!("respawn of {pid}: corrective teleport into jar {jar_id} -> {target:?}");
-        policy::teleport(server, &player, &world::world_name(), target, tyaw, tpitch).await;
+        policy::teleport_exact(server, &player, &world::world_name(), target, tyaw, tpitch).await;
     }
     lore::request_refresh(jar_id);
 }

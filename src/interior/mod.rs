@@ -9,6 +9,7 @@ pub mod palette;
 pub mod policy;
 pub mod scanner;
 pub mod service;
+pub mod arrival;
 pub mod trip;
 pub mod world;
 

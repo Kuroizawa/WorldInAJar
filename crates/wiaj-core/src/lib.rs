@@ -21,6 +21,7 @@
     )
 )]
 
+pub mod arrival;
 pub mod assembly;
 pub mod back_menu;
 pub mod boundary;

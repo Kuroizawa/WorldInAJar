@@ -424,6 +424,41 @@ pub fn lookup(jar: JarId, layout: &Layout, offsets: &[[i32; 3]]) -> Option<Cache
     }
 }
 
+/// Sampling offsets (relative to the jar origin) and the cached states, index for index.
+pub type CachedArea = (Arc<[[i32; 3]]>, Arc<Vec<u16>>);
+
+/// The cached outside area of a placed jar for the arrival check (plan 17): the sampling offsets
+/// (relative to the jar origin) and their states, the first `offsets.len()` entries of the cache.
+/// `None` without a cache for the current placement. Host calls: the world lookup and its min y.
+pub fn cached_area(server: &Server, rec: &JarRecord) -> Option<CachedArea> {
+    if !rec.placed() {
+        return None;
+    }
+    let cfg = state::config();
+    let world = crate::worlds::by_key(server, rec.world())?;
+    let min_y = world.get_min_y();
+    drop(world);
+    count_host(2);
+    let params = interior::make_params(&cfg, rec.world(), rec.outside_origin(), rec.scale(), rec.assembly(), min_y);
+    let offsets = Arc::clone(&params.offsets);
+    let radius = params.radius;
+    let scale = params.scale;
+    let key = params.key;
+    let job = InteriorJob::capture(params, None);
+    let layout = Layout {
+        world: rec.world().to_owned(),
+        origin: rec.outside_origin(),
+        radius,
+        scale,
+        size: [rec.assembly().width(), rec.assembly().height(), rec.assembly().depth()],
+        key,
+        entries: job.offsets().len().saturating_add(job.floor_len()),
+    };
+    drop(job);
+    let (states, _) = lookup(rec.id(), &layout, &offsets)?;
+    (states.len() >= offsets.len()).then_some((offsets, states))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Persistence
 // ---------------------------------------------------------------------------------------------

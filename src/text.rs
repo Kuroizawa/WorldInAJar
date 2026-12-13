@@ -67,6 +67,8 @@ pub mod msg {
     pub const BOUNDARY_CANNOT_BE_BROKEN: &str = "§cThe glass boundary of a jar cannot be broken.";
     pub const NO_ENTER_PERMISSION: &str = "§cYou do not have permission to enter jars.";
     pub const DOOR_CLOGGED_ENTER: &str = "§cThe jar door is clogged.";
+    /// Plan 17: every place to stand in the jar is built over.
+    pub const NO_ROOM_INSIDE: &str = "§cThere is no free place to stand in this jar.";
     pub const SPECTATOR_NOT_AVAILABLE: &str = "§cSpectator mode is not available right now.";
     pub const PORTAL_REMOVED: &str = "§aPortal side removed.";
     pub const ALREADY_HAS_PORTAL: &str = "§cThis jar already has a portal side. Remove it first.";
@@ -190,6 +192,7 @@ pub mod msg {
         BOUNDARY_CANNOT_BE_BROKEN,
         NO_ENTER_PERMISSION,
         DOOR_CLOGGED_ENTER,
+        NO_ROOM_INSIDE,
         SPECTATOR_NOT_AVAILABLE,
         PORTAL_REMOVED,
         ALREADY_HAS_PORTAL,
