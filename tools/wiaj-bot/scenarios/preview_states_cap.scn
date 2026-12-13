@@ -1,0 +1,40 @@
+# config: preview.exterior.max-blocks=1
+# Plan 18: a double chest cut by the miniature's block cap.
+#
+# The miniature samples in the order y, x, z and keeps the first `max-blocks` blocks. With a cap
+# of one, only the western half of a north-facing double chest (its `type=left` half) is kept.
+# Phase 1 proved the defect (a lone left half: an open-sided half chest on a real client). Since
+# phase 2 the kept half is drawn as its stand-alone state (`type=single`).
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 10t
+
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+cmd setblock ~-6 ~ ~-6 minecraft:chest[facing=north,type=left]
+cmd setblock ~-5 ~ ~-6 minecraft:chest[facing=north,type=right]
+wait 40t
+cmd jar exit
+expect_world_change
+expect_near $outside 3 5s
+move $outside:0,0,0
+expect_display_block chest == 1 5s
+expect_display_state chest[facing=north,type=left] == 1
+expect_display_state chest[type=right] == 0

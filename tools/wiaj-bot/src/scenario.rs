@@ -1506,6 +1506,75 @@ impl Ctx {
                     (None, None) => Outcome::Fail(format!("{} display(s) of {name}, wanted {} {n}", displays_of_block(&s, ty, &name).len(), cmp.name())),
                 })
             }
+            "expect_display_state" => {
+                // expect_display_state <block[key=value,...]> <cmp> <n> [timeout] (plan 18): the
+                // number of live block displays whose decoded state is that block with at least
+                // the given properties (from the server's own block tables).
+                let usage = "expect_display_state <block[key=value,...]> <cmp> <n> [timeout]";
+                let spec = StateSpec::parse(a.first().ok_or(usage)?)?;
+                let cmp = Cmp::parse(a.get(1).ok_or(usage)?)?;
+                let n: usize = a.get(2).ok_or(usage)?.parse().map_err(|_| "bad count")?;
+                let t = Self::timeout_arg(&a, 3, 3.0)?;
+                let ty = entities::block_display_type();
+                let found = self
+                    .poll(t, |c| {
+                        let s = lock(&c.bot.state);
+                        let count = displays_of_state(&s, ty, &spec).len();
+                        (cmp.holds(count, n) && health(&s).is_none()).then_some(count)
+                    })
+                    .await;
+                let s = lock(&self.bot.state);
+                Ok(match (found, health(&s)) {
+                    (Some(c), _) => Outcome::Pass(format!("{c} display(s) of {}", a.first().map_or("", |v| v.as_str()))),
+                    (None, Some(problem)) => Outcome::Fail(problem),
+                    (None, None) => {
+                        let of_block: Vec<String> = displays_of_block(&s, ty, &spec.name)
+                            .iter()
+                            .take(12)
+                            .map(|e| state_string(e.block_state.unwrap_or(0)))
+                            .collect();
+                        Outcome::Fail(format!(
+                            "{} display(s) of {}, wanted {} {n}; displays of {}: {}",
+                            displays_of_state(&s, ty, &spec).len(),
+                            a.first().map_or("", |v| v.as_str()),
+                            cmp.name(),
+                            spec.name,
+                            of_block.join(" ")
+                        ))
+                    }
+                })
+            }
+            "expect_display_box" => {
+                // expect_display_box <block> <sx> <sy> <sz> [tol=0.001] [timeout] (plan 18): every
+                // live block display of <block> (at least one) has this scale (the size of its box).
+                let usage = "expect_display_box <block> <sx> <sy> <sz> [tol=0.001] [timeout]";
+                let spec = StateSpec::parse(a.first().ok_or(usage)?)?;
+                let mut want = [0.0f32; 3];
+                for (k, slot) in want.iter_mut().enumerate() {
+                    *slot = a.get(1 + k).ok_or(usage)?.parse().map_err(|_| "bad size")?;
+                }
+                let tol: f32 = a.iter().find_map(|t| t.strip_prefix("tol=")).map_or(Ok(0.001), |t| t.parse().map_err(|_| "bad tol"))?;
+                let t = a.iter().skip(4).find(|v| !v.starts_with("tol=")).map_or(Ok(Duration::from_secs(3)), |v| parse_duration(v))?;
+                let ty = entities::block_display_type();
+                let check = |s: &State| -> Result<usize, String> {
+                    let all = displays_of_state(s, ty, &spec);
+                    if all.is_empty() {
+                        return Err(format!("no display of {}", spec.name));
+                    }
+                    for e in &all {
+                        let sc = e.scale_or_default();
+                        if sc.iter().zip(want.iter()).any(|(g, w)| (g - w).abs() > tol) {
+                            return Err(format!("display #{} of {} has scale {:?}, wanted {:?} (tol {tol})", e.id, spec.name, sc, want));
+                        }
+                    }
+                    Ok(all.len())
+                };
+                let found = self.poll(t, |c| check(&lock(&c.bot.state)).ok()).await;
+                Ok(match found {
+                    Some(n) => Outcome::Pass(format!("{n} display(s) of {} with scale {:?}", spec.name, want)),
+                    None => Outcome::Fail(check(&lock(&self.bot.state)).err().unwrap_or_default()),
+                })
+            }
             "expect_display_pos" => {
                 // expect_display_pos <block> <pos> [tol=0.002]: the single display of <block> has its
                 // minimum corner (spawn position + translation) at <pos>.
@@ -1721,6 +1790,64 @@ fn displays_with_scale(s: &State, ty: i32, v: f32, tol: f32) -> usize {
         .values()
         .filter(|e| e.ty == ty && e.scale_or_default().iter().all(|c| (c - v).abs() <= tol))
         .count()
+}
+
+/// A block name with optional required properties: `chest[type=left,facing=east]` (plan 18).
+struct StateSpec {
+    name: String,
+    props: Vec<(String, String)>,
+}
+
+impl StateSpec {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let raw = raw.strip_prefix("minecraft:").unwrap_or(raw);
+        let Some((name, rest)) = raw.split_once('[') else {
+            return Ok(Self { name: raw.to_owned(), props: Vec::new() });
+        };
+        let body = rest.strip_suffix(']').ok_or_else(|| format!("'{raw}': missing ]"))?;
+        let mut props = Vec::new();
+        for kv in body.split(',').filter(|p| !p.is_empty()) {
+            let (k, v) = kv.split_once('=').ok_or_else(|| format!("'{kv}' is not key=value"))?;
+            props.push((k.trim().to_owned(), v.trim().to_owned()));
+        }
+        Ok(Self { name: name.to_owned(), props })
+    }
+}
+
+/// `(key, value)` pairs of a block state from the server's tables.
+fn state_props(state: i32) -> Option<(&'static str, Vec<(&'static str, &'static str)>)> {
+    let id = pumpkin_data::BlockStateId::new(u16::try_from(state).ok()?)?;
+    let block = pumpkin_data::Block::from_state_id(id);
+    let props = block
+        .properties(id)
+        .map(|p| p.to_props().into_iter().map(|q| (q.key_str(), q.value_str())).collect())
+        .unwrap_or_default();
+    Some((block.name, props))
+}
+
+/// `name[k=v,...]` of a state id (failure messages).
+pub(crate) fn state_string(state: i32) -> String {
+    match state_props(state) {
+        Some((name, props)) if props.is_empty() => name.to_owned(),
+        Some((name, props)) => {
+            let p: Vec<String> = props.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            format!("{name}[{}]", p.join(","))
+        }
+        None => format!("state#{state}"),
+    }
+}
+
+fn displays_of_state<'a>(s: &'a State, ty: i32, spec: &StateSpec) -> Vec<&'a TrackedEntity> {
+    s.entities
+        .values()
+        .filter(|e| e.ty == ty)
+        .filter(|e| {
+            let Some((name, props)) = e.block_state.and_then(state_props) else {
+                return false;
+            };
+            name == spec.name && spec.props.iter().all(|(k, v)| props.iter().any(|(pk, pv)| pk == k && pv == v))
+        })
+        .collect()
 }
 
 fn displays_of_block<'a>(s: &'a State, ty: i32, name: &str) -> Vec<&'a TrackedEntity> {

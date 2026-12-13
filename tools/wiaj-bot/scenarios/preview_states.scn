@@ -1,0 +1,149 @@
+# Plan 18: block states in the miniature.
+#
+# Phase 1 (proof): inside a jar, every kind of block whose look depends on its state or on a
+# neighbour is set with /setblock; outside, every state arrives on the wire unchanged (the client
+# draws a block display per state: a `chest[type=left]` display is the left half of a double
+# chest). Then a second jar is attached: the combined jar's new cell is materialized from the
+# snapshot and `jar selftest materialize_states` compares every live block with the snapshot,
+# state for state (writing a cell keeps neighbour-dependent states).
+#
+# jar scale 32, door facing south. Inside, the bot stands 1.5 blocks in front of the door wall;
+# every block below is placed relative to it on the floor (y = 0) of the room.
+
+wait 1s
+console op {bot}
+expect_chat "Made {bot} a server operator"
+cmd gamemode survival
+anchor
+cmd fill ~-5 ~-1 ~-5 ~5 ~-1 ~5 minecraft:stone
+wait 5t
+cmd fill ~-5 ~ ~-5 ~5 ~4 ~5 minecraft:air
+wait 3t
+console kill @e[type=item]
+wait 7t
+move ~0.5 ~ ~0.5
+save_pos outside
+cmd jar create
+expect_held "World in a Jar"
+use_on ~0 ~-1 ~-2 up
+expect_chat "Jar placed."
+wait 10t
+
+# --- in: build every kind
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 15t
+# double chests in the four facings (the left half's partner is clockwise of the facing)
+cmd setblock ~-12 ~ ~-4 minecraft:chest[facing=north,type=left]
+cmd setblock ~-11 ~ ~-4 minecraft:chest[facing=north,type=right]
+wait 3t
+cmd setblock ~-8 ~ ~-4 minecraft:chest[facing=south,type=left]
+cmd setblock ~-9 ~ ~-4 minecraft:chest[facing=south,type=right]
+wait 3t
+cmd setblock ~-12 ~ ~-9 minecraft:chest[facing=east,type=left]
+cmd setblock ~-12 ~ ~-8 minecraft:chest[facing=east,type=right]
+wait 3t
+cmd setblock ~-8 ~ ~-8 minecraft:chest[facing=west,type=left]
+cmd setblock ~-8 ~ ~-9 minecraft:chest[facing=west,type=right]
+wait 3t
+# a trapped pair and a copper pair
+cmd setblock ~-4 ~ ~-4 minecraft:trapped_chest[facing=north,type=left]
+cmd setblock ~-3 ~ ~-4 minecraft:trapped_chest[facing=north,type=right]
+wait 3t
+cmd setblock ~0 ~ ~-9 minecraft:copper_chest[facing=north,type=left]
+cmd setblock ~1 ~ ~-9 minecraft:copper_chest[facing=north,type=right]
+wait 3t
+# a fence run of three
+cmd setblock ~4 ~ ~-4 minecraft:oak_fence
+cmd setblock ~5 ~ ~-4 minecraft:oak_fence
+cmd setblock ~6 ~ ~-4 minecraft:oak_fence
+wait 3t
+# corner stairs: A faces north, B in front of it faces east -> A is outer_right
+cmd setblock ~9 ~ ~-5 minecraft:oak_stairs[facing=north]
+cmd setblock ~9 ~ ~-6 minecraft:oak_stairs[facing=east]
+wait 3t
+# a door (both halves), a bed (both parts), a wall sign on stone, a player head
+cmd setblock ~-4 ~ ~-12 minecraft:oak_door[facing=north,half=lower]
+cmd setblock ~-4 ~1 ~-12 minecraft:oak_door[facing=north,half=upper]
+wait 3t
+cmd setblock ~0 ~ ~-13 minecraft:red_bed[facing=north,part=foot]
+cmd setblock ~0 ~ ~-14 minecraft:red_bed[facing=north,part=head]
+wait 3t
+cmd setblock ~4 ~ ~-13 minecraft:stone
+wait 3t
+cmd setblock ~4 ~ ~-12 minecraft:oak_wall_sign[facing=south]
+wait 3t
+cmd setblock ~8 ~ ~-12 minecraft:player_head[rotation=0]
+wait 3t
+# water and lava, each in a stone ring
+cmd fill ~-13 ~ ~-17 ~-11 ~ ~-15 minecraft:stone
+wait 5t
+cmd setblock ~-12 ~ ~-16 minecraft:water
+wait 3t
+cmd fill ~-9 ~ ~-17 ~-7 ~ ~-15 minecraft:stone
+wait 5t
+cmd setblock ~-8 ~ ~-16 minecraft:lava
+wait 40t
+
+# --- out: every state on the wire
+cmd jar exit
+expect_world_change
+expect_near $outside 3 5s
+move $outside:0,0,0
+expect_display_state chest[facing=north,type=left] == 1 5s
+expect_display_state chest[facing=north,type=right] == 1
+expect_display_state chest[facing=south,type=left] == 1
+expect_display_state chest[facing=south,type=right] == 1
+expect_display_state chest[facing=east,type=left] == 1
+expect_display_state chest[facing=east,type=right] == 1
+expect_display_state chest[facing=west,type=left] == 1
+expect_display_state chest[facing=west,type=right] == 1
+expect_display_state chest[type=single] == 0
+expect_display_state trapped_chest[facing=north,type=left] == 1
+expect_display_state trapped_chest[facing=north,type=right] == 1
+expect_display_state copper_chest[facing=north,type=left] == 1
+expect_display_state copper_chest[facing=north,type=right] == 1
+expect_display_state oak_fence[east=true,west=true] == 1
+expect_display_state oak_fence[east=true,west=false] == 1
+expect_display_state oak_fence[east=false,west=true] == 1
+expect_display_state oak_stairs[facing=north,shape=outer_right] == 1
+expect_display_state oak_stairs[facing=east,shape=straight] == 1
+expect_display_state oak_door[facing=north,half=lower] == 1
+expect_display_state oak_door[facing=north,half=upper] == 1
+expect_display_state red_bed[facing=north,part=foot] == 1
+expect_display_state red_bed[facing=north,part=head] == 1
+expect_display_state oak_wall_sign[facing=south] == 1
+expect_display_state player_head[rotation=0] == 1
+# a miniature cube: edge (1 - 2 * 0.0005) / 32
+expect_display_box chest 0.0312188 0.0312188 0.0312188 tol=0.00002
+# today's defects (plan 18 phase 1, against the unchanged plugin): a display of water and of lava
+# that draws nothing, no sign text, no item display
+expect_display_block water == 1
+expect_display_block lava == 1
+expect_entities text_display == 0
+expect_entities item_display == 0
+
+# --- materialization keeps every state: attach a second jar east of the first (new cell, built
+# from the snapshot), enter, compare the live blocks with the snapshot
+cmd jar create
+expect_held "World in a Jar"
+move ~1.5 ~ ~-0.5
+wait 3t
+sneak on
+wait 2t
+use_on ~0 ~ ~-2 east
+expect_chat "Jar attached. Its interior is being prepared in the background."
+sneak off
+wait 2s
+hotbar 5
+expect_held_empty
+move ~0.5 ~ ~0.5
+wait 3t
+use_on ~0 ~ ~-2 south
+expect_world_change
+wait 80t
+cmd jar admin info
+expect_chat "Size: 2x1x1"
+mark
+cmd jar selftest materialize_states
+expect_log "SELFTEST OK materialize_states" 10s

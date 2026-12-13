@@ -120,12 +120,25 @@ pub fn run_shell(server: &Server, player: &pumpkin_plugin_api::Player) {
 /// `/jar selftest content`: every non-air block of the cell's snapshot that lies in a loaded chunk
 /// is present in the live world.
 pub fn run_content(server: &Server, player: &pumpkin_plugin_api::Player) {
+    run_content_named(server, player, "content_live");
+}
+
+/// `/jar selftest materialize_states` (plan 18 phase 1): the same state-for-state comparison of the
+/// live blocks with the snapshot, reported under its own name. Run inside a jar whose cell was
+/// just materialized from a snapshot (a combined jar's new cell), it proves that writing a cell
+/// (`NOTIFY_LISTENERS | SKIP_BLOCK_ADDED_CALLBACK`, neighbour shape updates included) keeps every
+/// neighbour-dependent state (double chests, fences, stairs, doors, beds).
+pub fn run_materialize_states(server: &Server, player: &pumpkin_plugin_api::Player) {
+    run_content_named(server, player, "materialize_states");
+}
+
+fn run_content_named(server: &Server, player: &pumpkin_plugin_api::Player, name: &str) {
     let Some(jar) = interior::sync_player_now(server, player) else {
-        fail("content_live", "the player is not inside a jar");
+        fail(name, "the player is not inside a jar");
         return;
     };
     let Some(world) = crate::worlds::by_key(server, &interior::world_name()) else {
-        fail("content_live", "interior world unavailable");
+        fail(name, "interior world unavailable");
         return;
     };
     let geo = geo_of(&jar);
@@ -133,7 +146,7 @@ pub fn run_content(server: &Server, player: &pumpkin_plugin_api::Player) {
     let max_y = min_y.saturating_add(383);
     let Some(snapshot) = content::with_snapshot(jar.cell(), |s| s.cloned()) else {
         info!(
-            "SELFTEST OK content_live blocks=0 chunks=0 missing=0 (the cell has no snapshot) jar={} cell={}",
+            "SELFTEST OK {name} blocks=0 chunks=0 missing=0 (the cell has no snapshot) jar={} cell={}",
             jar.id(),
             jar.cell()
         );
@@ -172,7 +185,7 @@ pub fn run_content(server: &Server, player: &pumpkin_plugin_api::Player) {
     }
     match first_missing {
         Some(first) => fail(
-            "content_live",
+            name,
             &format!(
                 "jar={} cell={} blocks={blocks} chunks={checked} missing={missing}; first at {first}",
                 jar.id(),
@@ -180,7 +193,7 @@ pub fn run_content(server: &Server, player: &pumpkin_plugin_api::Player) {
             ),
         ),
         None => info!(
-            "SELFTEST OK content_live blocks={blocks} chunks={checked} missing=0 jar={} cell={}",
+            "SELFTEST OK {name} blocks={blocks} chunks={checked} missing=0 jar={} cell={}",
             jar.id(),
             jar.cell()
         ),

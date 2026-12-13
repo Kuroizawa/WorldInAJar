@@ -90,15 +90,19 @@ pub async fn register_all(context: &Context) -> Result<(), String> {
             .then(CommandNode::literal("outside_drop").execute(selftest::OutsideDropHandler))
             .then(
                 CommandNode::literal("shell")
-                    .execute(selftest::LiveCheckHandler { content: false, light: false }),
+                    .execute(selftest::LiveCheckHandler { content: false, light: false, states: false }),
             )
             .then(
                 CommandNode::literal("content")
-                    .execute(selftest::LiveCheckHandler { content: true, light: false }),
+                    .execute(selftest::LiveCheckHandler { content: true, light: false, states: false }),
+            )
+            .then(
+                CommandNode::literal("materialize_states")
+                    .execute(selftest::LiveCheckHandler { content: true, light: false, states: true }),
             )
             .then(
                 CommandNode::literal("light_probe")
-                    .execute(selftest::LiveCheckHandler { content: false, light: true }),
+                    .execute(selftest::LiveCheckHandler { content: false, light: true, states: false }),
             )
             .then(CommandNode::literal("ptime").execute(selftest::PlayerTimeHandler { set: true }))
             .then(CommandNode::literal("ptime_log").execute(selftest::PlayerTimeHandler { set: false }))

@@ -97,6 +97,8 @@ pub struct LiveCheckHandler {
     pub content: bool,
     /// `/jar selftest light_probe` instead of a shell/content check.
     pub light: bool,
+    /// `/jar selftest materialize_states` (plan 18): the content check under its own name.
+    pub states: bool,
 }
 
 impl CommandHandler for LiveCheckHandler {
@@ -114,7 +116,9 @@ impl CommandHandler for LiveCheckHandler {
             text::send_sender(&sender, msg::PLAYERS_ONLY);
             return Ok(1);
         };
-        if self.light {
+        if self.states {
+            crate::selftest_shell::run_materialize_states(&server, &player);
+        } else if self.light {
             crate::selftest_shell::run_light_probe(&server, &player);
         } else if self.content {
             crate::selftest_shell::run_content(&server, &player);
