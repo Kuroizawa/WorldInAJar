@@ -19,6 +19,37 @@ use std::collections::HashMap;
 /// Age (ticks) a concrete sighting must reach before an `Unknown` sighting may replace it.
 pub const UNKNOWN_REPLACE_MIN_AGE_TICKS: u64 = 200;
 
+/// Searches (one per tick, starting one tick after the event) for the item entity of a jar that a
+/// player threw or dropped on death. The event carries no entity (UPSTREAM I3) and the entity may
+/// appear a tick after it; it is found within the first ticks, while it is still close to where
+/// it was thrown.
+pub const DROP_RESOLVE_ATTEMPTS: u8 = 10;
+/// Half extent (blocks) of the box searched around the drop position by each of those searches.
+/// A thrown item covers about 0.3 blocks per tick and falls at most about 2 blocks in
+/// [`DROP_RESOLVE_ATTEMPTS`] ticks.
+pub const DROP_RESOLVE_HALF: f64 = 4.0;
+
+/// The item entity that is the jar dropped at `expected`, among `candidates` (`(uuid, position)`
+/// of item entities that each hold a current-epoch copy of that jar): the nearest one. There is
+/// normally exactly one; `None` when there is none (not spawned yet, already picked up).
+///
+/// Why the entity and not the place matters: a thrown jar keeps moving after the drop (about 3 to
+/// 4 blocks on flat ground, much more off a ledge or down a slope, or pushed by water), so a
+/// search around the drop position later, at recall time, can miss it and leave a stale copy on
+/// the ground. With the uuid the recall removes the entity wherever it went.
+#[must_use]
+pub fn pick_dropped_entity(expected: [f64; 3], candidates: &[(u128, [f64; 3])]) -> Option<(u128, [f64; 3])> {
+    let dist2 = |p: [f64; 3]| {
+        let d = [p[0] - expected[0], p[1] - expected[1], p[2] - expected[2]];
+        d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+    };
+    candidates
+        .iter()
+        .copied()
+        .filter(|(_, p)| p.iter().all(|v| v.is_finite()))
+        .min_by(|a, b| dist2(a.1).total_cmp(&dist2(b.1)))
+}
+
 /// Where a jar item was last seen.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Holder {
@@ -313,6 +344,38 @@ mod tests {
         assert_eq!(idx.get(jar(1)).map(|s| s.holder.clone()), Some(Holder::Player(player(2))));
         // equal tick replaces
         assert!(idx.record(jar(1), Holder::Player(player(4)), 150));
+    }
+
+    #[test]
+    fn pick_dropped_entity_takes_the_nearest_finite_candidate() {
+        let at = [10.0, 70.0, 10.0];
+        assert_eq!(pick_dropped_entity(at, &[]), None);
+        let far = (1u128, [13.0, 69.0, 10.0]);
+        let near = (2u128, [10.5, 70.2, 10.0]);
+        let broken = (3u128, [f64::NAN, 70.0, 10.0]);
+        assert_eq!(pick_dropped_entity(at, &[far, broken, near]), Some(near));
+        assert_eq!(pick_dropped_entity(at, &[far]), Some(far));
+        assert_eq!(pick_dropped_entity(at, &[broken]), None);
+    }
+
+    /// The bot-scenario bug of 1.3.0 (`recall_dropped`): a jar thrown with Q is recorded at the
+    /// throw position without an entity; the entity found a tick later is a newer observation and
+    /// replaces it, also when the carrier scan read the hand in the gap between the drop event and
+    /// the host emptying it (a `Player` sighting of the same tick).
+    #[test]
+    fn a_resolved_drop_replaces_the_throw_position_and_a_scan_in_the_gap() {
+        let thrown = Holder::ItemEntity { world: "w".to_owned(), pos: [0.5, 71.32, 0.5], entity: None };
+        let mut idx = CarrierIndex::new();
+        idx.record(jar(1), Holder::Player(player(1)), 100);
+        assert!(idx.record(jar(1), thrown, 169));
+        // The scan ran between the event and the hand change.
+        assert!(idx.record(jar(1), Holder::Player(player(1)), 169));
+        let found = Holder::ItemEntity { world: "w".to_owned(), pos: [-0.9, 71.6, 0.5], entity: Some(42) };
+        assert!(idx.record(jar(1), found.clone(), 170));
+        assert_eq!(idx.get(jar(1)).map(|s| s.holder.clone()), Some(found.clone()));
+        // The next scan no longer sees the jar: `Unknown` does not replace the young sighting.
+        assert!(!idx.record(jar(1), Holder::Unknown, 180));
+        assert_eq!(idx.get(jar(1)).map(|s| s.holder.clone()), Some(found));
     }
 
     #[test]

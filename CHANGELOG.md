@@ -30,6 +30,12 @@ Requires the same server as 1.3.0 (Pumpkin 0.3.0, Minecraft 26.4). Replace the w
   still goes in); a door with no free spot in front counts as clogged. Mobs and items going
   through a portal get the same check with their own size. No block is ever changed. Scenario
   `safe_arrival`.
+- **A recalled jar no longer leaves a copy on the ground.** Recalling (`/jar back`) a jar that a
+  player had thrown removed the item on the ground only when it had come to rest within 4 blocks
+  of where it was thrown; one that rolled further, or fell from a ledge, stayed there as a dead
+  copy (it could not be used and vanished when picked up). The plugin now finds the thrown jar's
+  item entity right after the throw and removes that entity on recall, wherever it went. Scenario
+  `recall_dropped`.
 
 ### Added
 

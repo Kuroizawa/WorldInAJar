@@ -100,6 +100,10 @@ pub enum Job {
     /// Two ticks after a right click on a block: reads it and queues a preview rescan when it
     /// changed (plan 18 3.4 rule 3: doors, levers and buttons change without a place event).
     ProbeBlock { world: String, pos: [i32; 3] },
+    /// A player threw a jar (or died holding one): looks for its item entity near `pos` and
+    /// records the entity's uuid, so a recall finds the jar wherever it rolled. The position
+    /// travels as raw `f64` bits to keep the job `Eq`.
+    ResolveDrop { jar: JarId, world: String, pos: [u64; 3], attempt: u8 },
 }
 
 /// Queue entry ordered as a min-heap on `(due_tick, seq)` inside `BinaryHeap`.
@@ -533,6 +537,9 @@ async fn run_job(server: &Server, budget: &mut Budget, job: Job) {
             }
             Job::ProbeBlock { world, pos } => {
                 interior::scanner::probe_block(server, &world, pos);
+            }
+            Job::ResolveDrop { jar, world, pos, attempt } => {
+                carrier::run_resolve_drop(server, jar, &world, pos.map(f64::from_bits), attempt).await;
             }
             Job::CheckDeleted(id) => {
                 doomed::check_deleted(server, id).await;

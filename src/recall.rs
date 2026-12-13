@@ -363,7 +363,10 @@ async fn remove_indexed_copy(server: &Server, jar: JarId, next_epoch: u32) -> (u
             let loaded = crate::worlds::by_key(server, &world_name)
                 .filter(|w| w.is_chunk_loaded(floor_chunk(pos[0]), floor_chunk(pos[2])));
             match loaded {
-                Some(w) => (u32::from(remove_item_entity(&w, uuid)), 0),
+                // No item entity under this uuid any more (something the plugin did not see
+                // replaced it): the area search, as for a drop whose entity was never found.
+                Some(w) if remove_item_entity(&w, uuid) => (1, 0),
+                Some(w) => (remove_jar_items_near(&w, pos, jar).await, 0),
                 None => {
                     deferred::push(
                         &world_name,
@@ -438,6 +441,7 @@ async fn remove_jar_items_near(world: &World, pos: [f64; 3], jar: JarId) -> u32 
 pub fn remove_item_entity(world: &World, uuid: u128) -> bool {
     match world.get_entity_by_uuid(state::wit_uuid(uuid)) {
         Some(e) if matches!(e.get_type(), EntityType::Item) => {
+            debug!("item entity {uuid:032x} removed at {:?}", e.get_position());
             e.remove();
             true
         }

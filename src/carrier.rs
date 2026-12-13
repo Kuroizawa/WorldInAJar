@@ -17,9 +17,9 @@
 
 use std::collections::HashSet;
 
-use pumpkin_plugin_api::{Player, Server};
+use pumpkin_plugin_api::{EntityType, Player, Server};
 use tracing::debug;
-use wiaj_core::carrier_index::Holder;
+use wiaj_core::carrier_index::{self, Holder};
 use wiaj_core::ids::{JarId, PlayerId};
 use wiaj_core::holder::{self, Promote};
 use wiaj_core::interior_geo::CellGeo;
@@ -135,8 +135,78 @@ pub async fn on_drop_by_player(server: &Server, player: &Player, jar: JarId) {
         let p = player.get_position();
         [p.0, p.1, p.2]
     };
-    note_item_entity(jar, &crate::worlds::key_of(&player.get_world()), pos, None);
+    let world = crate::worlds::key_of(&player.get_world());
+    note_item_entity(jar, &world, pos, None);
+    expect_dropped_entity(jar, &world, pos);
     crate::hooks::spectator::carrier_dropped(server, state::player_id_from_uuid(player.get_id()), jar).await;
+}
+
+/// The jar `jar` is about to become an item entity near `pos` (a player threw it or died holding
+/// it): its entity is looked for from the next tick on ([`run_resolve_drop`]).
+fn expect_dropped_entity(jar: JarId, world: &str, pos: [f64; 3]) {
+    tick::run_later(
+        1,
+        Job::ResolveDrop {
+            jar,
+            world: world.to_owned(),
+            pos: pos.map(f64::to_bits),
+            attempt: 0,
+        },
+    );
+}
+
+// UPSTREAM I3 (worked around): the drop and death events carry no entity, and the entity may
+// appear only after the event. Without its uuid the recall could only search around the throw
+// position, and a thrown jar keeps moving (bot scenario `recall_dropped`: on flat ground it came to
+// rest 2.7 to 4.0 blocks away, and was missed whenever it rolled past the 4-block search box).
+/// `Job::ResolveDrop`: one native box search (`get-entities-in-box` + `get-item-stack`) around
+/// the drop position for an item entity holding a current copy of `jar`; found, its uuid and
+/// position become the jar's sighting (a newer observation than the throw, and than a scan that
+/// read the hand before the host emptied it). Not found yet: again next tick, at most
+/// [`carrier_index::DROP_RESOLVE_ATTEMPTS`] times; then the recall falls back to the search
+/// around the drop position.
+pub async fn run_resolve_drop(server: &Server, jar: JarId, world_name: &str, pos: [f64; 3], attempt: u8) {
+    let Some(world) = crate::worlds::by_key(server, world_name) else {
+        return;
+    };
+    let (Some(bx), Some(bz)) = (floor_i32(pos[0]), floor_i32(pos[2])) else {
+        return;
+    };
+    let mut found: Vec<(u128, [f64; 3])> = Vec::new();
+    if world.is_chunk_loaded(bx >> 4, bz >> 4) {
+        let h = carrier_index::DROP_RESOLVE_HALF;
+        for e in world.get_entities_in_box((pos[0] - h, pos[1] - h, pos[2] - h), (pos[0] + h, pos[1] + h, pos[2] + h)) {
+            if !matches!(e.get_type(), EntityType::Item) || e.is_dead() {
+                continue;
+            }
+            let Some(stack) = e.get_item_stack() else {
+                continue;
+            };
+            if items::classify(&stack).await == JarClass::Fresh(jar) {
+                let u = e.get_uuid();
+                let p = e.get_position();
+                found.push(((u128::from(u.high) << 64) | u128::from(u.low), [p.0, p.1, p.2]));
+            }
+        }
+    }
+    match carrier_index::pick_dropped_entity(pos, &found) {
+        Some((uuid, at)) => {
+            note_item_entity(jar, world_name, at, Some(uuid));
+            debug!("jar {jar}: dropped item entity {uuid:032x} found at {at:?} ({} tick(s) after the drop)", attempt.saturating_add(1));
+        }
+        None if attempt.saturating_add(1) < carrier_index::DROP_RESOLVE_ATTEMPTS => {
+            tick::run_later(
+                1,
+                Job::ResolveDrop {
+                    jar,
+                    world: world_name.to_owned(),
+                    pos: pos.map(f64::to_bits),
+                    attempt: attempt.saturating_add(1),
+                },
+            );
+        }
+        None => debug!("jar {jar}: no item entity found near the drop at {pos:?}; a recall searches around it"),
+    }
 }
 
 /// A player died: every jar attributed to them is now an item entity at the death position
@@ -154,6 +224,7 @@ pub fn on_death(player: &Player) {
     for (jar, ender) in held {
         if !ender {
             note_item_entity(jar, &world, [p.0, p.1, p.2], None);
+            expect_dropped_entity(jar, &world, [p.0, p.1, p.2]);
         }
     }
 }
